@@ -338,13 +338,15 @@ public sealed class LianLiPluginLightingTests : IDisposable
         Assert.Equal(0, IndexOfSequence(Assert.Single(enumerator.Opened), expected));
     }
 
+    // A TL hub's look as L-Connect saves it is read, but not written: L-Connect places each fan's look
+    // by the hub's real fan count in every group, which the saved look does not carry.
     [Fact]
-    public void Initialize_ReplaysAPerFanTlLook()
+    public void Initialize_LeavesATlHubsLightingAsFound()
     {
         string folder = Path.Combine(_configDir, "tl");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "lighting", SettingFor(TlPath, "Lighting",
-            "{\"LightingConfigs\":[{\"1\":[{\"IsGrouping\":false,\"Configs\":[{\"Mode\":3,\"Speed\":2,\"Direction\":0,\"Brightness\":2,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]}]}]}]}"));
+            "{\"IsMerged\":false,\"LightingConfigs\":[{\"LED\":[{\"IsGrouping\":false,\"Configs\":[{\"Mode\":3,\"Speed\":2,\"Direction\":0,\"Brightness\":2,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]}]}]}]}"));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7372, TlPath, null)) { ConfigureTransport = SeedTlHandshake };
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -352,21 +354,9 @@ public sealed class LianLiPluginLightingTests : IDisposable
         plugin.Initialize();
         plugin.Close();
 
-        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for 9c2f7a3"));
-    }
-
-    [Fact]
-    public void Initialize_SkipsATlLookWithNoPerFanEntries()
-    {
-        WriteSavedLook(); // ports only: nothing a TL hub can address per fan
-        var logger = new FakeLogger();
-        var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7372, TlPath, null)) { ConfigureTransport = SeedTlHandshake };
-        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
-
-        plugin.Initialize();
-        plugin.Close();
-
-        Assert.Contains(logger.Messages, m => m.Contains("lighting skipped for 9c2f7a3: no per-fan TL look saved"));
+        Assert.Contains(logger.Messages, m => m.Contains("Lighting: read 1 L-Connect controller look(s)"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting left as found for 9c2f7a3: a TL hub's saved look cannot yet be placed"));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("lighting applied"));
     }
 
     [Theory]
@@ -399,15 +389,17 @@ public sealed class LianLiPluginLightingTests : IDisposable
         Assert.Contains(logger.Messages, m => m.Contains(expected));
     }
 
+    // L-Connect's service saves an LCD cooler's look under its model name, not its device path, so
+    // the look is matched to the located cooler with that model's product id.
     [Theory]
-    [InlineData(0x7391)]
-    [InlineData(0x7395)]
-    public void Initialize_ReplaysAVisionFanLightAndStaticScreenRing(int productId)
+    [InlineData("Galahad2LCD", 0x7391)]
+    [InlineData("Galahad2LCDV2", 0x7395)]
+    public void Initialize_ReplaysAVisionFanLightAndStaticScreenRing(string deviceKey, int productId)
     {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
-        WriteGzip(folder, "screen", SettingFor(VisionPath, "ScreenLEDLighting", VisionStaticScreenJson));
+        WriteGzip(folder, "fan", SettingFor(deviceKey, "FanLEDLighting", VisionFanJson));
+        WriteGzip(folder, "screen", SettingFor(deviceKey, "ScreenLEDLighting", VisionStaticScreenJson));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, productId, VisionPath, null));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -422,7 +414,63 @@ public sealed class LianLiPluginLightingTests : IDisposable
         Assert.Equal(0, IndexOfSequence(transport, expected));
         Assert.Single(transport.Writes, w => w[1] == 0x85);
         Assert.Single(transport.Writes, w => w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for 9c2f7a3 (2 writes)"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for " + deviceKey + " (2 writes)"));
+    }
+
+    // L-Connect 2.1.29 saves and loads an LCD cooler's look only under its model name, so a look
+    // under the cooler's device path (which it never writes) is not replayed.
+    [Fact]
+    public void Initialize_DoesNotReplayALookSavedUnderAnLcdCoolersPath()
+    {
+        string folder = Path.Combine(_configDir, "vision");
+        Directory.CreateDirectory(folder);
+        WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7391, VisionPath, null));
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        Assert.DoesNotContain(Assert.Single(enumerator.Opened).Writes, w => w[1] == 0x85);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("lighting applied"));
+    }
+
+    [Fact]
+    public void Initialize_NeverGivesAnLcdCoolersLookToAnotherController()
+    {
+        WriteSavedLook();
+        string folder = Path.Combine(_configDir, "a-vision"); // read before the controller's own look
+        Directory.CreateDirectory(folder);
+        WriteGzip(folder, "fan", SettingFor("Galahad2LCD", "FanLEDLighting", VisionFanJson));
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        Assert.Contains(logger.Messages, m => m.Contains("Lighting: read 2 L-Connect controller look(s)"));
+        Assert.Single(logger.Messages, m => m.Contains("lighting applied for"));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("Galahad2LCD"));
+    }
+
+    [Fact]
+    public void Initialize_LeavesAnLcdCoolerUnlit_WhenOnlyAnotherModelsLookWasSaved()
+    {
+        string folder = Path.Combine(_configDir, "vision");
+        Directory.CreateDirectory(folder);
+        WriteGzip(folder, "fan", SettingFor("Galahad2LCD", "FanLEDLighting", VisionFanJson));
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7395, VisionPath, null));
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        Assert.DoesNotContain(transport.Writes, w => w[1] == 0x85);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("lighting applied"));
     }
 
     [Fact]
@@ -430,8 +478,8 @@ public sealed class LianLiPluginLightingTests : IDisposable
     {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
-        WriteGzip(folder, "screen", SettingFor(VisionPath, "ScreenLEDLighting", VisionDynamicScreenJson));
+        WriteGzip(folder, "fan", SettingFor("Galahad2LCD", "FanLEDLighting", VisionFanJson));
+        WriteGzip(folder, "screen", SettingFor("Galahad2LCD", "ScreenLEDLighting", VisionDynamicScreenJson));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7391, VisionPath, null));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -442,8 +490,8 @@ public sealed class LianLiPluginLightingTests : IDisposable
         FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
         Assert.Single(transport.Writes, w => w[1] == 0x85);
         Assert.DoesNotContain(transport.Writes, w => w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("screen ring left as found for 9c2f7a3: its saved look follows a live sensor in L-Connect"));
-        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for 9c2f7a3 (1 writes)"));
+        Assert.Contains(logger.Messages, m => m.Contains("screen ring left as found for Galahad2LCD: its saved look follows a live sensor in L-Connect"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for Galahad2LCD (1 writes)"));
     }
 
     [Fact]
@@ -451,7 +499,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "fan", SettingFor(VisionPath, "FanLEDLighting", VisionFanJson));
+        WriteGzip(folder, "fan", SettingFor("Galahad2LCD", "FanLEDLighting", VisionFanJson));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7391, VisionPath, null));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -462,7 +510,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
         FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
         Assert.Single(transport.Writes, w => w[1] == 0x85);
         Assert.DoesNotContain(transport.Writes, w => w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for 9c2f7a3 (1 writes)"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for Galahad2LCD (1 writes)"));
     }
 
     [Fact]
@@ -470,7 +518,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "screen", SettingFor(VisionPath, "ScreenLEDLighting", VisionStaticScreenJson));
+        WriteGzip(folder, "screen", SettingFor("Galahad2LCD", "ScreenLEDLighting", VisionStaticScreenJson));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7391, VisionPath, null));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -481,7 +529,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
         FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
         Assert.DoesNotContain(transport.Writes, w => w[1] == 0x85);
         Assert.Single(transport.Writes, w => w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for 9c2f7a3 (1 writes)"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for Galahad2LCD (1 writes)"));
     }
 
     [Fact]
@@ -489,7 +537,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     {
         string folder = Path.Combine(_configDir, "vision");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "screen", SettingFor(VisionPath, "ScreenLEDLighting", VisionDynamicScreenJson));
+        WriteGzip(folder, "screen", SettingFor("Galahad2LCD", "ScreenLEDLighting", VisionDynamicScreenJson));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7391, VisionPath, null));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -498,18 +546,18 @@ public sealed class LianLiPluginLightingTests : IDisposable
         plugin.Close();
 
         Assert.DoesNotContain(Assert.Single(enumerator.Opened).Writes, w => w[1] == 0x85 || w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("lighting skipped for 9c2f7a3: no Vision look saved"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting skipped for Galahad2LCD: no Vision look saved"));
     }
 
     [Theory]
-    [InlineData(0x7398)]
-    [InlineData(0x7399)]
-    [InlineData(0x739A)]
-    public void Initialize_ReplaysAHydroShiftLcdFanLight(int productId)
+    [InlineData("HydroShiftLCD", 0x7398)]
+    [InlineData("HydroShiftLCDRGB", 0x7399)]
+    [InlineData("HydroShiftLCDTL", 0x739A)]
+    public void Initialize_ReplaysAHydroShiftLcdFanLight(string deviceKey, int productId)
     {
         string folder = Path.Combine(_configDir, "hydroshift");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "fan", SettingFor(HydroShiftPath, "FanLEDLighting",
+        WriteGzip(folder, "fan", SettingFor(deviceKey, "FanLEDLighting",
             "{\"Mode\":16,\"Brightness\":4,\"Speed\":1,\"Colors\":[{\"R\":9,\"G\":8,\"B\":7}],\"Direction\":2,\"SyncToPump\":false,\"NumberOfLED\":36}"));
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, productId, HydroShiftPath, null));
@@ -523,7 +571,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
             new Galahad2FanLightingState(16, 1, 2, 4, 36, false, new[] { new RgbColor(9, 8, 7) }));
         Assert.Equal(0, IndexOfSequence(transport, expected));
         Assert.DoesNotContain(transport.Writes, w => w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for 9c2f7a3 (1 writes)"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting applied for " + deviceKey + " (1 writes)"));
     }
 
     [Fact]
@@ -531,7 +579,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
     {
         string folder = Path.Combine(_configDir, "hydroshift");
         Directory.CreateDirectory(folder);
-        WriteGzip(folder, "screen", SettingFor(HydroShiftPath, "ScreenLEDLighting", VisionStaticScreenJson)); // not a HydroShift setting, but a look
+        WriteGzip(folder, "screen", SettingFor("HydroShiftLCD", "ScreenLEDLighting", VisionStaticScreenJson)); // not a HydroShift setting, but a look
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7398, HydroShiftPath, null));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
@@ -540,7 +588,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
         plugin.Close();
 
         Assert.DoesNotContain(Assert.Single(enumerator.Opened).Writes, w => w[1] == 0x85 || w[1] == 0x83);
-        Assert.Contains(logger.Messages, m => m.Contains("lighting skipped for 9c2f7a3: no HydroShift LCD fan look saved"));
+        Assert.Contains(logger.Messages, m => m.Contains("lighting skipped for HydroShiftLCD: no HydroShift LCD fan look saved"));
     }
 
     [Fact]
@@ -609,7 +657,7 @@ public sealed class LianLiPluginLightingTests : IDisposable
         string folder = Path.Combine(_configDir, "tl");
         Directory.CreateDirectory(folder);
         WriteGzip(folder, "lighting", SettingFor(TlPath, "Lighting",
-            "{\"LightingConfigs\":[{\"1\":[{\"IsGrouping\":false,\"Configs\":[{\"Mode\":3,\"Speed\":2,\"Direction\":0,\"Brightness\":2,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]}]}]}]}"));
+            "{\"LightingConfigs\":[{\"LED\":[{\"IsGrouping\":false,\"Configs\":[{\"Mode\":3,\"Speed\":2,\"Direction\":0,\"Brightness\":2,\"Colors\":[{\"R\":255,\"G\":0,\"B\":0}]}]}]}]}"));
         WriteMotherboardArgbSync("tl", TlPath);
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(new LocatedDevice(0x0416, 0x7372, TlPath, null)) { ConfigureTransport = SeedTlHandshake };
@@ -740,12 +788,28 @@ public sealed class LianLiPluginLightingTests : IDisposable
     }
 
     [Fact]
-    public void Initialize_ACorruptSavedLook_DisablesLightingButKeepsFanControl()
+    public void Initialize_ACorruptSavedSetting_IsSkipped_AndTheRestOfTheLookIsReplayed()
+    {
+        WriteSavedLook();
+        File.WriteAllText(Path.Combine(_configDir, "controller", "screen.0"), "not gzip");
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        Assert.Contains(logger.Messages, m => m.Contains("Lighting: saved setting unusable, skipped (") && m.Contains("screen.0"));
+        Assert.Contains(logger.Messages, m => m.Contains("Lighting: read 1 L-Connect controller look(s)"));
+    }
+
+    [Fact]
+    public void Initialize_AFaultReadingTheSavedLooks_DisablesLightingButKeepsFanControl()
     {
         string folder = Path.Combine(_configDir, "controller");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "port0.0"), "not gzip");
-        var logger = new FakeLogger();
+        var logger = new FakeLogger { FailOn = "saved setting unusable" };
         var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
         using LianLiPlugin plugin = NewPlugin(enumerator, logger);
 

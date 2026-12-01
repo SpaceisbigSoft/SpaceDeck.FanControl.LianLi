@@ -12,7 +12,7 @@ public class Galahad2ControllerTests {
     private const int FanChannel = 0;
     private const int PumpChannel = 1;
     private const int TrinityProductId = 0x7371;
-    private const int VisionProductId = 0x7391;
+    private const int VisionProductId = 0x7395;
 
     private static (Galahad2Controller controller, FakeDeviceTransport transport, FakeClock clock) NewController() {
         var transport = new FakeDeviceTransport();
@@ -27,8 +27,8 @@ public class Galahad2ControllerTests {
         return (controller, transport);
     }
 
-    // A Vision LCD's handshake reply: the RPM pairs, then the coolant valid flag, whole degrees and tenths.
-    private static byte[] VisionHandshakeReply(int fanRpm, int pumpRpm, byte valid, byte whole, byte tenths) {
+    // An LCD cooler's handshake reply: the RPM pairs, then the coolant valid flag, whole degrees and tenths.
+    private static byte[] CoolerHandshakeReply(int fanRpm, int pumpRpm, byte valid, byte whole, byte tenths) {
         return CommandPacket.Build(
             0x81,
             (byte)((fanRpm >> 8) & 0xFF),
@@ -461,9 +461,12 @@ public class Galahad2ControllerTests {
     [Theory]
     [InlineData(0x7391)]
     [InlineData(0x7395)]
-    public void AVisionLcd_ReportsTheCoolantTemperature_UnderItsOwnId(int productId) {
+    [InlineData(0x7398)]
+    [InlineData(0x7399)]
+    [InlineData(0x739A)]
+    public void AnLcdCooler_ReportsTheCoolantTemperature_UnderItsOwnId(int productId) {
         var (controller, transport) = NewCooler(productId);
-        transport.ReadReplies.Enqueue(VisionHandshakeReply(1440, 2670, 0x01, 37, 8));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2910, 0x01, 21, 6));
 
         Assert.Null(controller.GetTemperature(0)); // not measured until the cooler answers
         controller.PollRpm();
@@ -471,21 +474,22 @@ public class Galahad2ControllerTests {
         Assert.Equal(1, controller.TemperatureCount);
         TemperatureDescriptor coolant = controller.DescribeTemperature(0);
         Assert.Equal("LianLi/0/coolant/temp", coolant.Id);
-        Assert.Equal("Lian Li GA II LCD Coolant", coolant.Name);
-        Assert.Equal(37.8f, controller.GetTemperature(0));
+        // A Vision is named as Lian Li sells it (GA II LCD); a HydroShift LCD keeps the numbered name.
+        Assert.Equal(Galahad2Protocol.HasScreen(productId) ? "Lian Li GA II LCD Coolant" : "Lian Li Galahad #1 Coolant", coolant.Name);
+        Assert.Equal(21.6f, controller.GetTemperature(0));
         Assert.Equal(1440f, controller.GetRpm(FanChannel));
-        Assert.Equal(2670f, controller.GetRpm(PumpChannel));
+        Assert.Equal(2910f, controller.GetRpm(PumpChannel));
     }
 
     // A reply whose valid flag is clear has no coolant reading: the last one is not kept, so a curve
     // on it does not follow a stale value.
     [Fact]
-    public void AVisionLcd_AReplyWithTheValidFlagClear_LeavesTheCoolantNotMeasured() {
+    public void AnLcdCooler_AReplyWithTheValidFlagClear_LeavesTheCoolantNotMeasured() {
         var (controller, transport) = NewCooler();
-        transport.ReadReplies.Enqueue(VisionHandshakeReply(1440, 2670, 0x01, 37, 8));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2910, 0x01, 21, 6));
         controller.PollRpm();
 
-        transport.ReadReplies.Enqueue(VisionHandshakeReply(1440, 2670, 0x00, 37, 8));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2910, 0x00, 21, 6));
         controller.PollRpm();
 
         Assert.Null(controller.GetTemperature(0));
@@ -493,29 +497,30 @@ public class Galahad2ControllerTests {
     }
 
     // A handshake that goes unanswered leaves the coolant as it was, as it does the RPM; forgetting
-    // the readings forgets it too.
+    // the readings, as the plugin does for a cooler that has stopped answering, forgets it too.
     [Fact]
-    public void AVisionLcd_KeepsTheCoolantThroughAMissedHandshake_AndForgetsItWithTheReadings() {
+    public void AnLcdCooler_KeepsTheCoolantThroughAMissedHandshake_AndForgetsItWithTheReadings() {
         var (controller, transport) = NewCooler();
-        transport.ReadReplies.Enqueue(VisionHandshakeReply(1440, 2670, 0x01, 37, 8));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2910, 0x01, 21, 6));
         controller.PollRpm();
 
         controller.PollRpm(); // nothing answers
-        Assert.Equal(37.8f, controller.GetTemperature(0));
+        Assert.Equal(21.6f, controller.GetTemperature(0));
 
         controller.ForgetReadings();
         Assert.Null(controller.GetTemperature(0));
+        Assert.Null(controller.GetRpm(FanChannel));
+        Assert.Null(controller.GetRpm(PumpChannel));
     }
 
-    // The Trinity's reply has bytes where the Vision keeps the coolant, but they are not a
-    // temperature: it gets no temperature sensor, and its reply is never read as one.
+    // The Trinity's reply has bytes where the LCD coolers keep the coolant, but nothing shows they are
+    // a temperature: it gets no temperature sensor, and its reply is never read as one.
     [Theory]
     [InlineData(0x7371)]
     [InlineData(0x7373)]
-    [InlineData(0x7398)]
-    public void ACoolerOtherThanTheVision_ReportsNoTemperature(int productId) {
+    public void ATrinity_ReportsNoTemperature(int productId) {
         var (controller, transport) = NewCooler(productId);
-        transport.ReadReplies.Enqueue(VisionHandshakeReply(1440, 2670, 0x01, 0x01, 0x01));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1440, 2670, 0x01, 0x01, 0x01));
 
         controller.PollRpm();
 
@@ -562,7 +567,7 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
 
         Assert.Equal(2, transport.Writes.Count);
-        Assert.Equal(Galahad2Protocol.EncodeSetFan(motherboardSync: false, dutyPercent: 40), transport.Writes[0]);
+        Assert.Equal(Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40), transport.Writes[0]);
         Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), transport.Writes[1]);
         Assert.Single(logger.Messages, m => m.Contains("follow the motherboard"));
         Assert.Contains("Set G0:fan = 40%", logger.Messages);
@@ -607,7 +612,7 @@ public class Galahad2ControllerTests {
     [Fact]
     public void AVisionLcd_ShowsNoPumpControl_ButKeepsBothSpeedReadings() {
         var (controller, transport, _, _) = NewMotherboardPumpCooler();
-        transport.ReadReplies.Enqueue(VisionHandshakeReply(0, 2910, 0x01, 21, 6));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(0, 2910, 0x01, 21, 6));
         controller.PollRpm();
 
         Assert.True(controller.IsChannelPopulated(FanChannel));
@@ -790,7 +795,7 @@ public class Galahad2ControllerTests {
     [Fact]
     public void ACoolerWithAHandoff_PollsItsStatusAtMostEveryHalfSecond() {
         var (controller, transport, clock, _, _) = NewScreen();
-        transport.ReplyFor = _ => VisionHandshakeReply(1200, 2700, 1, 31, 5);
+        transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2700, 1, 31, 5);
 
         controller.PollRpm();
         controller.PollRpm();
@@ -809,11 +814,11 @@ public class Galahad2ControllerTests {
     [Fact]
     public void FramesAtThirtyASecond_AreAllSent_WhileTheStatusIsPolledAtMostEveryHalfSecond_AndTheDutiesKeepTheirSchedule() {
         var (controller, transport, clock, handoff, _) = NewScreen();
-        transport.ReplyFor = _ => VisionHandshakeReply(1200, 2700, 1, 31, 5);
+        transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2700, 1, 31, 5);
         byte[] handshake = Galahad2Protocol.EncodeHandshakeRequest();
         byte[] pump = Galahad2Protocol.EncodeFollowMotherboardPump();
-        byte[] fanAt40 = Galahad2Protocol.EncodeSetFan(motherboardSync: false, dutyPercent: 40);
-        byte[] fanAt60 = Galahad2Protocol.EncodeSetFan(motherboardSync: false, dutyPercent: 60);
+        byte[] fanAt40 = Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40);
+        byte[] fanAt60 = Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 60);
         int frames = 0;
         var handshakes = new List<int>();
         var fanWrites = new List<int>();
@@ -875,7 +880,7 @@ public class Galahad2ControllerTests {
     // the ticks the status was asked for on, and the frames dropped unsent.
     private static (int Sent, List<TimeSpan> Handshakes, int Dropped) RunFrames(List<TimeSpan> times) {
         var (controller, transport, clock, handoff, _) = NewScreen();
-        transport.ReplyFor = _ => VisionHandshakeReply(1200, 2700, 1, 31, 5);
+        transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2700, 1, 31, 5);
         byte[] handshake = Galahad2Protocol.EncodeHandshakeRequest();
         DateTime start = clock.UtcNow;
         TimeSpan now = TimeSpan.Zero;
@@ -1074,4 +1079,83 @@ public class Galahad2ControllerTests {
         Assert.Equal(1, replays);
     }
 #endif
+    // The HydroShift LCD RGB's fan duty is rescaled as L-Connect rescales it; its pump is not.
+    [Fact]
+    public void ApplyPending_OnAHydroShiftLcdRgb_WritesTheRescaledFanDuty() {
+        var (controller, transport) = NewCooler(0x7399);
+        controller.SetTarget(FanChannel, 100);
+        controller.SetTarget(PumpChannel, 100);
+
+        controller.ApplyPending();
+
+        Assert.Equal(Galahad2Protocol.EncodeSetFan(0x7399, motherboardSync: false, dutyPercent: 100), transport.Writes[0]);
+        Assert.Equal(95, transport.Writes[0][7]);
+        Assert.Equal(100, transport.Writes[1][7]);
+    }
+
+    // Readings refreshed by every answered poll stay current however long the cooler runs; the
+    // thirty-poll lifetime only ever lets go of a reading that has stopped coming.
+    [Fact]
+    public void ReadingsRefreshedEverySecond_StayCurrentPastTheirLifetime() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+
+        for (int second = 0; second < 90; second++) {
+            transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+            controller.PollRpm();
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1200f, controller.GetRpm(FanChannel));
+        Assert.Equal(2800f, controller.GetRpm(PumpChannel));
+        Assert.Equal(30.5f, controller.GetTemperature(0));
+    }
+
+    // A cooler that keeps sending reports but never answers the handshake does not fail a poll, so
+    // the failed-poll count never forgets its readings; they lapse after thirty polls without one,
+    // so a curve on the coolant never follows a frozen value, and come back with the next answer.
+    [Fact]
+    public void ReadingsNotRefreshedForThirtySeconds_ReadNothing_UntilTheCoolerAnswersAgain() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+        controller.PollRpm();
+        transport.ReplyFor = _ => CommandPacket.Build(0x8B, 0x00, 0x32);
+
+        for (int second = 0; second < 30; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            controller.PollRpm();
+        }
+
+        Assert.Equal(30.5f, controller.GetTemperature(0)); // thirty polls old: still shown
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.PollRpm();
+        Assert.Null(controller.GetRpm(FanChannel));
+        Assert.Null(controller.GetRpm(PumpChannel));
+        Assert.Null(controller.GetTemperature(0));
+
+        transport.ReplyFor = null;
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1300, 2900, 1, 31, 0));
+        controller.PollRpm();
+        Assert.Equal(1300f, controller.GetRpm(FanChannel));
+        Assert.Equal(31f, controller.GetTemperature(0));
+    }
+
+    // A reading ages by polls, not by the clock: a sleep makes no polls, so the readings from before it
+    // are still shown through the reopen after the wake, as they always were.
+    [Fact]
+    public void ReadingsAreNotAgedByTimeWithoutPolls_SoASleepKeepsThem() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+        controller.PollRpm();
+
+        clock.Advance(TimeSpan.FromHours(8));
+
+        Assert.Equal(1200f, controller.GetRpm(FanChannel));
+        Assert.Equal(30.5f, controller.GetTemperature(0));
+    }
 }

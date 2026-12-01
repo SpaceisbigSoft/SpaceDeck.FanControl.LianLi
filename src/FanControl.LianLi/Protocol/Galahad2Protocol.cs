@@ -6,9 +6,10 @@ namespace FanControl.LianLi.Protocol;
 /// Pure encoder/decoder for the Galahad II Trinity AIO (vendor 0x0416, pids 0x7371/0x7373) and
 /// the screen-less parts of its HydroShift siblings. Like the Uni Fan TL it speaks the 64-byte
 /// <see cref="CommandPacket"/> protocol and reports RPM via a handshake reply, but it is a single
-/// fan and a pump, not a multi-fan hub. The fan duty is the percent 1:1; the pump duty is
-/// floored for safety (see <see cref="PumpDutyFloor"/>). The Galahad II Vision LCD's reply also
-/// carries the coolant temperature (see <see cref="ReportsCoolant"/>). No I/O and no state.
+/// fan and a pump, not a multi-fan hub. The fan duty is the percent 1:1 except on the HydroShift
+/// LCD RGB, whose duty L-Connect rescales (see <see cref="FanDuty"/>); the pump duty is floored for
+/// safety (see <see cref="PumpDutyFloor"/>). The five LCD coolers' reply also carries the coolant
+/// temperature (see <see cref="IsLcdCooler"/>). No I/O and no state.
 /// </summary>
 internal static class Galahad2Protocol {
     // Command bytes (LConnectCore.Products.Galahad2Trinity.Commands).
@@ -18,22 +19,45 @@ internal static class Galahad2Protocol {
 
     private const int DutyMax = 100;
 
-    // The Galahad II Vision LCD's two product ids, the only ones whose handshake reply carries the
-    // coolant temperature. The Trinity's reply has bytes in the same places that are not one: in a
-    // Trinity owner's raw capture (issue #30) the byte where the Vision keeps its whole degrees
-    // stayed at 0x01.
-    private const int VisionProductId = 0x7391;
-    private const int VisionAlternateProductId = 0x7395;
+    // The LCD coolers: Galahad II Vision (0x7391, 0x7395) and HydroShift LCD (0x7398, 0x7399 RGB,
+    // 0x739A TL). L-Connect's device table (KnownDevices) lists them with no usage-page filter, and
+    // its HandshakeInfo for both families reads the coolant temperature out of the handshake reply.
+    // Their ids are defined here, the lowest layer that needs them, so the Transport layer (which
+    // picks their HID interface), the device catalog and the plugin's lighting all share one copy.
 
-    // The Vision's handshake payload past the two RPM pairs: a valid flag (non-zero when the
-    // cooler has a reading), the whole degrees Celsius, then the tenths. A reply whose declared
-    // payload is shorter carries no coolant fields.
+    /// <summary>Galahad II Vision LCD product id.</summary>
+    public const int VisionProductId = 0x7391;
+
+    /// <summary>Galahad II Vision LCD second product id.</summary>
+    public const int VisionV2ProductId = 0x7395;
+
+    /// <summary>HydroShift LCD product id.</summary>
+    public const int HydroShiftLcdProductId = 0x7398;
+
+    /// <summary>HydroShift LCD RGB product id, the one whose fan duty L-Connect rescales.</summary>
+    public const int HydroShiftLcdRgbProductId = 0x7399;
+
+    /// <summary>HydroShift LCD TL product id.</summary>
+    public const int HydroShiftLcdTlProductId = 0x739A;
+
+    // L-Connect maps the HydroShift LCD RGB's fan duty from 10-100 onto 12-95 before it is written
+    // (HydroShiftLCDController.SendFanConfigRequest: Math.Round(NumberHelper.Map(speed, 10, 100, 12,
+    // 95))). Its fan profile for this cooler has MinSpeed 10 and no start/stop (HydroShiftLCDProfile),
+    // so the lowest speed L-Connect's app ever sends is 12%, and the plugin clamps to 10 first so it never
+    // goes below that either. No other cooler is rescaled.
+    private const double RemapFromLow = 10.0;
+    private const double RemapFromHigh = 100.0;
+    private const double RemapToLow = 12.0;
+    private const double RemapToHigh = 95.0;
+
+    // The handshake payload past the two RPM pairs: a valid flag (non-zero when the cooler has a
+    // reading), the whole degrees Celsius, then the tenths. L-Connect's HandshakeInfo.TryParse needs a
+    // declared payload of at least seven bytes and keeps only the tenths byte modulo 10.
     private const int RpmPayloadLength = 4;
     private const int CoolantPayloadLength = 7;
     private const int CoolantValidIndex = 4;
     private const int CoolantWholeIndex = 5;
     private const int CoolantTenthsIndex = 6;
-    private const int MaxTenths = 9;
 
     /// <summary>
     /// Lowest pump duty this plugin will ever command. L-Connect clamps only the upper bound, so a
@@ -44,22 +68,49 @@ internal static class Galahad2Protocol {
     public const int PumpDutyFloor = 50;
 
     /// <summary>
-    /// Whether a Galahad II product id is the Vision LCD (0x7391 or 0x7395), whose handshake reply
-    /// carries the coolant temperature. The Trinity's (0x7371/0x7373) and the HydroShift LCD's do not
-    /// count: nothing shows the bytes there are a temperature.
+    /// Whether a 0x0416 product id is one of the five LCD coolers (Galahad II Vision 0x7391/0x7395,
+    /// HydroShift LCD 0x7398/0x7399/0x739A): a single HID collection with no usage-page filter, and a
+    /// handshake reply that carries the coolant temperature. The Trinity (0x7371/0x7373) is not one.
     /// </summary>
-    public static bool ReportsCoolant(int productId)
-        => productId == VisionProductId || productId == VisionAlternateProductId;
+    public static bool IsLcdCooler(int productId)
+        => productId == VisionProductId
+            || productId == VisionV2ProductId
+            || productId == HydroShiftLcdProductId
+            || productId == HydroShiftLcdRgbProductId
+            || productId == HydroShiftLcdTlProductId;
 
     /// <summary>
     /// Whether a Galahad II product id has the 480x480 screen the plugin can send frames to: the
-    /// Vision LCD's two ids, the same coolers that report the coolant.
+    /// Vision LCD's two ids. The HydroShift LCDs' screens are not ones this plugin has been tried on.
     /// </summary>
-    public static bool HasScreen(int productId) => ReportsCoolant(productId);
+    public static bool HasScreen(int productId)
+        => productId == VisionProductId || productId == VisionV2ProductId;
 
-    /// <summary>Encode a fan-duty command. <paramref name="dutyPercent"/> is clamped to 0-100, 1:1.</summary>
-    public static byte[] EncodeSetFan(bool motherboardSync, int dutyPercent) {
-        byte duty = (byte)Clamp(dutyPercent, 0, DutyMax);
+    /// <summary>
+    /// The duty byte L-Connect writes for a fan percent on <paramref name="productId"/>. The percent is
+    /// clamped to 0-100 and written 1:1, except on the HydroShift LCD RGB (0x7399), where L-Connect maps
+    /// 10-100 onto 12-95 and rounds to the nearest whole percent (halves to even, as Math.Round does).
+    /// The lowest speed L-Connect's app sends it is 12%, so 0-10 all become 12, and 100 becomes 95.
+    /// </summary>
+    public static int FanDuty(int productId, int dutyPercent) {
+        if (productId != HydroShiftLcdRgbProductId) {
+            return Clamp(dutyPercent, 0, DutyMax);
+        }
+
+        int duty = Clamp(dutyPercent, (int)RemapFromLow, DutyMax);
+
+        // The same arithmetic, in the same order, as NumberHelper.Map and Lerp, so every percent
+        // rounds to the byte L-Connect sends.
+        double position = (duty - RemapFromLow) / (RemapFromHigh - RemapFromLow);
+        return (int)Math.Round(RemapToLow + ((RemapToHigh - RemapToLow) * position));
+    }
+
+    /// <summary>
+    /// Encode a fan-duty command for <paramref name="productId"/>. <paramref name="dutyPercent"/> is
+    /// written as <see cref="FanDuty"/> gives it.
+    /// </summary>
+    public static byte[] EncodeSetFan(int productId, bool motherboardSync, int dutyPercent) {
+        byte duty = (byte)FanDuty(productId, dutyPercent);
         return CommandPacket.Build(SetFanCommand, Flag(motherboardSync), duty);
     }
 
@@ -92,13 +143,12 @@ internal static class Galahad2Protocol {
     public static bool IsHandshakeReply(byte[] reply) => CommandPacket.IsReply(reply, HandshakeCommand);
 
     /// <summary>
-    /// Decode a handshake reply into the fan and pump RPM and, when the reply has them, the coolant
+    /// Decode a handshake reply into the fan and pump RPM and, when the reply has one, the coolant
     /// temperature. The reply forces a 4-byte payload: the fan RPM is the big-endian pair at payload
     /// bytes 0-1, the pump RPM the pair at bytes 2-3. A payload declared at least 7 bytes long whose
     /// byte 4 is non-zero carries the coolant temperature, whole degrees at byte 5 and tenths at byte
-    /// 6; any other reply has none (null). Only a Vision's reply is read for it
-    /// (<see cref="ReportsCoolant"/>); the caller ignores it on every other cooler.
-    /// Callers match the reply with <see cref="IsHandshakeReply"/> first; a packet that is not one
+    /// 6; any other reply has none (null). Only an LCD cooler's reading is used for it
+    /// (<see cref="IsLcdCooler"/>). Callers match the reply with <see cref="IsHandshakeReply"/> first; a packet that is not one
     /// throws <see cref="ArgumentException"/>, so the echo of a set command is never read as RPM.
     /// </summary>
     public static Galahad2Reading DecodeHandshake(byte[] reply) {
@@ -116,13 +166,10 @@ internal static class Galahad2Protocol {
         return new Galahad2Reading(fanRpm, pumpRpm, DecodeCoolant(reply));
     }
 
-    // The coolant temperature in a handshake reply, or null when the payload is too short to carry
-    // it or the valid flag says the cooler has no reading. The tenths byte should be 0-9, but the two
-    // open readers of this reply differ on one above that: liquidctl (ga2_lcd.py) adds it as
-    // byte / 10, so 12 would add 1.2 degrees, and lian-li-linux (hydroshift_lcd/controller.rs) keeps
-    // byte % 10, so 12 would add 0.2. Neither is known to be right, so such a byte adds nothing and
-    // the whole degrees stand alone. Whole and tenths are divided once, so 37 and 8 are 37.8 exactly
-    // as a float spells it.
+    // The coolant temperature in a handshake reply, or null when the payload is too short to carry it
+    // or the valid flag says the cooler has no reading. The tenths byte is taken modulo 10, as
+    // L-Connect's HandshakeInfo.Temperature does. Whole and tenths are divided once, so 21 and 6 are
+    // 21.6 exactly as a float spells it.
     private static float? DecodeCoolant(byte[] reply) {
         if (CommandPacket.PayloadLengthOf(reply) < CoolantPayloadLength) {
             return null;
@@ -134,8 +181,8 @@ internal static class Galahad2Protocol {
         }
 
         int whole = payload[CoolantWholeIndex];
-        int tenths = payload[CoolantTenthsIndex];
-        return tenths > MaxTenths ? whole : ((whole * 10) + tenths) / 10f;
+        int tenths = payload[CoolantTenthsIndex] % 10;
+        return ((whole * 10) + tenths) / 10f;
     }
 
     private static byte Flag(bool value) => value ? (byte)1 : (byte)0;

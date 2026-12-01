@@ -13,9 +13,9 @@ namespace FanControl.LianLi.Devices;
 /// in-memory state and every USB transfer happens on the worker-thread methods, but the 0x0416
 /// family writes a command packet and reads its reply instead of pulling an input report: a
 /// keepalive write per channel, and an RPM poll that writes a handshake and reads to the answer. The
-/// pump duty is floored in <see cref="Galahad2Protocol"/> so a curve can never stop the pump. On a
-/// Galahad II Vision LCD the same answer carries the coolant temperature, published as an
-/// <see cref="ITemperatureSource"/>; every other cooler of the family reports no temperature. On a
+/// pump duty is floored in <see cref="Galahad2Protocol"/> so a curve can never stop the pump. On
+/// one of the LCD coolers (Galahad II Vision, HydroShift LCD) the same answer carries the coolant
+/// temperature, published as an <see cref="ITemperatureSource"/>; the Trinity reports none. On a
 /// cooler whose pump follows the motherboard header (<see cref="Galahad2PumpSourceDecision"/>) the
 /// pump channel is not a control: the plugin keeps re-sending the command that hands the pump to the
 /// header, on the same schedule as a duty, and still reports the pump's RPM. Every speed reading is
@@ -93,19 +93,21 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private readonly int _index;
     private readonly string _name;
     private readonly IDeviceTransport _transport;
-    private readonly bool _reportsCoolant;     // a Vision LCD, whose handshake reply carries the coolant
+    private readonly int _productId;
+    private readonly bool _reportsCoolant;     // an LCD cooler, whose handshake reply carries the coolant
     private readonly bool _pumpFollowsMotherboard; // the pump is handed to the motherboard header
     private readonly IClock _clock;
     private readonly ILog _log;
     private readonly CoolerHandoff? _handoff;      // a Vision LCD's screen frames; null on every other cooler
 
     private readonly object _lock = new object();
+    private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
     private readonly int[] _target = { -1, -1 };          // commanded duty %, -1 = unassigned
     private readonly int[] _lastWritten = { -2, -2 };     // last duty written
     private readonly DateTime[] _lastWriteUtc = { DateTime.MinValue, DateTime.MinValue };
-    private readonly float?[] _rpm = new float?[2];       // last measured RPM, null until one is read
+    private readonly PolledReading[] _rpm = new PolledReading[2]; // last measured RPM and the poll that took it, nothing until one is read
     private readonly bool[] _rpmImplausible = { false, false }; // last read rejected as garbage
-    private float? _coolant;                              // last coolant temperature, null when not measured
+    private PolledReading _coolant;                        // last coolant temperature and the poll that took it, nothing when not measured
 
     // The transport generation this cooler was last set up under. A newer one means the transport
     // lost its handle to the device after that; the cooler needs no setup writes of its own, but a
@@ -145,9 +147,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     public Galahad2Controller(int index, IDeviceTransport transport, int productId, IClock clock, ILog log, CoolerHandoff? handoff) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        _reportsCoolant = Galahad2Protocol.ReportsCoolant(productId);
-        // The coolers that report the coolant are exactly the Vision LCD's two product ids.
-        _name = _reportsCoolant
+        _productId = productId;
+        _reportsCoolant = Galahad2Protocol.IsLcdCooler(productId);
+        _name = Galahad2Protocol.HasScreen(productId)
             ? VisionName
             : string.Format(CultureInfo.InvariantCulture, "Lian Li Galahad #{0}", index + 1);
         _pumpFollowsMotherboard = Galahad2PumpSourceDecision.FollowsMotherboard(productId);
@@ -199,14 +201,15 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     }
 
     /// <summary>
-    /// A Galahad II Vision LCD reports one temperature, the coolant's; the Trinity and the HydroShift
-    /// LCD report none, so no temperature sensor is registered for them.
+    /// An LCD cooler reports one temperature, the coolant's; the Trinity reports none, so no
+    /// temperature sensor is registered for it.
     /// </summary>
     public int TemperatureCount => _reportsCoolant ? CoolantTemperatures : 0;
 
     /// <summary>
-    /// The sensor identity for the coolant temperature, keyed on the controller's index like the
-    /// fan and pump and named as the HydroShift II OLED Curve names its own.
+    /// The sensor identity for the coolant temperature, keyed on the controller's index like the fan
+    /// and pump, named after the cooler as they are, and given the id the HydroShift II OLED Curve
+    /// gives its own coolant.
     /// </summary>
     public TemperatureDescriptor DescribeTemperature(int index) {
         return new TemperatureDescriptor(
@@ -248,22 +251,22 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
     }
 
-    /// <summary>Read the last measured RPM for a channel, or null until one is read.</summary>
+    /// <summary>Read the last measured RPM for a channel, or null until one is read or once it has not been refreshed for too many polls (<see cref="PolledReading"/>).</summary>
     public float? GetRpm(int channel) {
         lock (_lock) {
-            return _rpm[channel];
+            return _rpm[channel].ValueAt(_polls);
+        }
+    }
+
+    /// <inheritdoc />
+    public float? GetTemperature(int index) {
+        lock (_lock) {
+            return _coolant.ValueAt(_polls);
         }
     }
 
     /// <inheritdoc />
     public float? GetFanSpeed(int index) => GetRpm(index);
-
-    /// <inheritdoc />
-    public float? GetTemperature(int index) {
-        lock (_lock) {
-            return _coolant;
-        }
-    }
 
     // ---------- worker-thread I/O (the only place HID is touched) ----------
 
@@ -321,24 +324,29 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     public void ForgetReadings() {
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _rpm[ch] = null;
+                _rpm[ch] = default;
             }
 
-            _coolant = null;
+            _coolant = default;
         }
     }
 
     /// <summary>
-    /// Write a handshake and decode the reply into the fan and pump RPM cache and, on a Vision LCD,
-    /// the coolant temperature. A reply that answers without a coolant reading (its valid flag clear)
-    /// leaves the coolant not measured rather than at its last value.
+    /// Write a handshake and decode the reply into the fan and pump RPM cache and, on an LCD cooler,
+    /// the coolant temperature. A reply that answers without a coolant reading (too short, or its valid
+    /// flag clear) leaves the coolant not measured rather than at its last value.
     /// </summary>
     public void PollRpm() {
         if (HandshakeIsRecent()) {
             return;
         }
 
-        // Without an answer both readings stay as they were, as L-Connect leaves them.
+        lock (_lock) {
+            _polls++;
+        }
+
+        // Without an answer the readings stay as they were, as L-Connect leaves them, until thirty
+        // polls have passed without a fresh one (PolledReading).
         if (Handshake() is not byte[] reply) {
             return;
         }
@@ -350,7 +358,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             UpdateRpm(FanChannel, reading.FanRpm, ref transitions);
             UpdateRpm(PumpChannel, reading.PumpRpm, ref transitions);
             if (_reportsCoolant) {
-                _coolant = reading.CoolantTemperature;
+                _coolant = new PolledReading(reading.CoolantTemperature, _polls);
             }
         }
 
@@ -622,7 +630,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         } else if (channel == PumpChannel) {
             command = Galahad2Protocol.EncodeSetPump(motherboardSync: false, dutyPercent: duty);
         } else {
-            command = Galahad2Protocol.EncodeSetFan(motherboardSync: false, dutyPercent: duty);
+            command = Galahad2Protocol.EncodeSetFan(_productId, motherboardSync: false, dutyPercent: duty);
         }
 
         _transport.Write(command);
@@ -634,7 +642,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // on a garbage read, and log each onset/recovery transition once.
     private void UpdateRpm(int channel, int rpm, ref List<string>? transitions) {
         if (ChannelReadDecision.IsPlausible(rpm)) {
-            _rpm[channel] = rpm;
+            _rpm[channel] = new PolledReading(rpm, _polls);
             if (_rpmImplausible[channel]) {
                 _rpmImplausible[channel] = false;
                 (transitions ??= new List<string>()).Add(string.Format(
@@ -643,7 +651,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         } else if (!_rpmImplausible[channel]) {
             _rpmImplausible[channel] = true;
             (transitions ??= new List<string>()).Add(string.Format(
-                CultureInfo.InvariantCulture, "G{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, channel, rpm, ChannelReadDecision.Describe(_rpm[channel])));
+                CultureInfo.InvariantCulture, "G{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, channel, rpm, ChannelReadDecision.Describe(_rpm[channel].Last)));
         }
     }
 }

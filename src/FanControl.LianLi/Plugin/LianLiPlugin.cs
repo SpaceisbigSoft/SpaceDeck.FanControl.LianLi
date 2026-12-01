@@ -1552,22 +1552,20 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private const int TlFanProductId = 0x7372;
     private const int Galahad2PerformanceProductId = 0x7371;
     private const int Galahad2RegularProductId = 0x7373;
-    private const int Galahad2VisionProductId = 0x7391;
-    private const int Galahad2VisionAlternateProductId = 0x7395;
-    private const int HydroShiftLcdProductId = 0x7398;
-    private const int HydroShiftLcdSecondProductId = 0x7399;
-    private const int HydroShiftLcdThirdProductId = 0x739A;
 
     // Read L-Connect's saved look directly from its own config directory. Opt-in and
     // optional: if L-Connect is not installed the directory is absent and no lighting is
-    // driven; an unreadable config is logged and lighting is disabled instead of risking a
-    // wrong look. Fan control is never affected either way.
+    // driven; an unreadable setting file is logged and skipped, as L-Connect skips it, and any
+    // other fault is logged and disables lighting. Fan control is never affected either way.
     private IReadOnlyList<LConnectControllerConfiguration> ReadLConnectLighting()
     {
         try
         {
             IReadOnlyList<LConnectControllerConfiguration> configurations =
-                LConnectConfigurationReader.Read(_lConnect.DeviceDirectory);
+                LConnectConfigurationReader.Read(
+                    _lConnect.DeviceDirectory,
+                    (file, ex) => _log.Write(string.Format(
+                        CultureInfo.InvariantCulture, "Lighting: saved setting unusable, skipped ({0}): {1}: {2}", file, ex.GetType().Name, ex.Message)));
             if (configurations.Count > 0)
             {
                 _log.Write(string.Format(
@@ -1605,20 +1603,23 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     }
 
     // Re-apply the saved look for one located controller, matched to its L-Connect config by
-    // instance token. No match -> no lighting. A matched controller of an unsupported family
-    // is logged and skipped (its lighting is left as-is), never driven with guessed bytes. A
-    // controller whose L-Connect "sync to motherboard" switch is on gets what L-Connect gives it
-    // instead of its look: the Uni families and the Strimer Plus their ARGB-sync register (the
-    // report the ARGB build sends every Uni controller), the Galahad II Trinity its look with the
-    // motherboard as the signal source, and the TL nothing at all, since L-Connect writes a TL no
-    // lighting then. The Galahad II Vision and the HydroShift LCD have no such switch in L-Connect
-    // and get whichever halves of their look were saved; a Vision screen ring that follows a live
-    // sensor in L-Connect is left as found, since the plugin has no sensor reading to colour it
-    // from. The same runs on every reconnect, as L-Connect's resume does. Returns true once the
-    // device's lighting is done - applied, or nothing to apply - and false when the writes
-    // failed, so the controller's reconnect replay keeps the look owed and tries it again. A Vision
-    // screen ring with a look set through OpenRGB (ring, its handoff) shows that look, handed to the
-    // cooler's worker, instead of L-Connect's, which then sets only the fan light.
+    // instance token, or, for an LCD cooler, by the product id its model name stands for: L-Connect
+    // saves and loads those five only under the model name, so a look under a cooler's path is
+    // never its own. No match -> no lighting. A matched controller of an unsupported family is
+    // logged and skipped (its lighting is left as-is), never driven with guessed bytes. A controller
+    // whose L-Connect "sync to motherboard" switch is on gets what L-Connect gives it instead of its
+    // look: the Uni families and the Strimer Plus their ARGB-sync register (the report the ARGB
+    // build sends every Uni controller), the Galahad II Trinity its look with the motherboard as the
+    // signal source, and the TL nothing at all, since L-Connect writes a TL no lighting then. A TL
+    // hub's saved look is never written either way (see its case below). The Galahad II Vision and
+    // the HydroShift LCD have no such switch in L-Connect and get whichever halves of their look
+    // were saved; a Vision screen ring that follows a live sensor in L-Connect is left as found,
+    // since the plugin has no sensor reading to colour it from. The same runs on every reconnect,
+    // as L-Connect's resume does. Returns true once the device's lighting is done - applied, or
+    // nothing to apply - and false when the writes failed, so the controller's reconnect replay
+    // keeps the look owed and tries it again. A Vision screen ring with a look set through OpenRGB
+    // (ring, its handoff) shows that look, handed to the cooler's worker, instead of L-Connect's,
+    // which then sets only the fan light.
     private bool ApplyLighting(
         IDeviceTransport transport, LocatedDevice info, IReadOnlyList<LConnectControllerConfiguration> configurations, CoolerHandoff? ring = null)
     {
@@ -1628,15 +1629,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             _log.Write("  screen ring of " + info.DevicePath + ": the look set through OpenRGB is shown, not L-Connect's");
         }
 
-        LConnectControllerConfiguration? match = null;
-        foreach (LConnectControllerConfiguration configuration in configurations)
-        {
-            if (info.DevicePath.IndexOf(configuration.InstanceToken, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                match = configuration;
-                break;
-            }
-        }
+        LConnectControllerConfiguration? match = Galahad2Protocol.IsLcdCooler(info.ProductId)
+            ? configurations.FirstOrDefault(configuration => configuration.ProductId == info.ProductId)
+            : configurations.FirstOrDefault(configuration => configuration.ProductId is null
+                && info.DevicePath.IndexOf(configuration.InstanceToken, StringComparison.OrdinalIgnoreCase) >= 0);
 
         if (match is null)
         {
@@ -1676,17 +1672,16 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                     return true;
                 }
 
-                if (match.TlFans is null || match.TlFans.Count == 0)
-                {
-                    // Only per-fan TL looks replay; a purely grouped/merged saved look carries no
-                    // per-fan address here, so there is nothing to drive.
-                    _log.Write(string.Format(
-                        CultureInfo.InvariantCulture, "  lighting skipped for {0}: no per-fan TL look saved", match.InstanceToken));
-                    return true;
-                }
-
-                transfers = TlFanLightingEncoder.Encode(match.TlFans);
-                break;
+                // L-Connect places each per-fan look by the hub's real fan count in every group on the
+                // port, grouped groups included, and applies only the merged look while merging is on
+                // (TLFanController.setLightConfig). The saved look does not carry those counts, so a
+                // replay from it alone could light the wrong fans; until it can be placed as L-Connect
+                // places it, a TL hub's lighting is left as found.
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "  lighting left as found for {0}: a TL hub's saved look cannot yet be placed on the fans L-Connect places it on",
+                    match.InstanceToken));
+                return true;
             case Galahad2PerformanceProductId:
             case Galahad2RegularProductId:
                 if (match.MotherboardArgbSync)
@@ -1718,8 +1713,8 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
                 transfers = Galahad2LightingEncoder.Encode(match.GalahadFan, match.GalahadPumps);
                 break;
-            case Galahad2VisionProductId:
-            case Galahad2VisionAlternateProductId:
+            case Galahad2Protocol.VisionProductId:
+            case Galahad2Protocol.VisionV2ProductId:
                 Galahad2ScreenLightingState? screen = openRgbRing ? null : match.GalahadScreen;
                 if (screen != null && screen.IsDynamicMode)
                 {
@@ -1739,9 +1734,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
                 transfers = Galahad2LightingEncoder.EncodeVision(match.GalahadFan, screen);
                 break;
-            case HydroShiftLcdProductId:
-            case HydroShiftLcdSecondProductId:
-            case HydroShiftLcdThirdProductId:
+            case Galahad2Protocol.HydroShiftLcdProductId:
+            case Galahad2Protocol.HydroShiftLcdRgbProductId:
+            case Galahad2Protocol.HydroShiftLcdTlProductId:
                 if (match.GalahadFan is null)
                 {
                     _log.Write(string.Format(

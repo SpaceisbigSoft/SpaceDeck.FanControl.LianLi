@@ -1,3 +1,5 @@
+using FanControl.LianLi.Protocol;
+
 namespace FanControl.LianLi.Devices;
 
 /// <summary>
@@ -14,15 +16,10 @@ namespace FanControl.LianLi.Devices;
 /// testable on its own.
 /// </summary>
 internal static class Galahad2PumpSourceDecision {
-    // The Galahad II Vision LCD's two product ids. Duplicated from the device catalog, which lists
-    // them among every Galahad II id, so this rule names exactly the coolers it hands over.
-    private const int VisionProductId = 0x7391;
-    private const int VisionAlternateProductId = 0x7395;
-
     /// <summary>
     /// Whether the cooler with <paramref name="productId"/> has its pump follow the motherboard's PWM
     /// header rather than a duty the plugin sends.
     /// </summary>
     public static bool FollowsMotherboard(int productId)
-        => productId == VisionProductId || productId == VisionAlternateProductId;
+        => productId == Galahad2Protocol.VisionProductId || productId == Galahad2Protocol.VisionV2ProductId;
 }

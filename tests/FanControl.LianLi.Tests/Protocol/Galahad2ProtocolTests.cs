@@ -6,17 +6,27 @@ namespace FanControl.LianLi.Tests.Protocol;
 /// <summary>
 /// Byte-level tests for the Galahad II AIO protocol: the set-fan and set-pump packets, the pump
 /// safety floor that prevents a stopped pump, the motherboard-sync flag, the packet that hands the
-/// pump to the motherboard header, the big-endian
-/// fan/pump RPM handshake decode, and the Vision LCD's coolant temperature in the same reply.
+/// pump to the motherboard header, the HydroShift LCD RGB's rescaled fan duty, the big-endian
+/// fan/pump RPM handshake decode, and the LCD coolers' coolant temperature in the same reply.
 /// </summary>
 public sealed class Galahad2ProtocolTests {
+    private const int TrinityProductId = 0x7371;
+    private const int HydroShiftLcdRgbProductId = 0x7399;
+
+    // A handshake reply padded to the 64-byte frame from the bytes a real cooler sent.
+    private static byte[] Captured(params byte[] head) {
+        byte[] reply = new byte[CommandPacket.Length];
+        head.CopyTo(reply, 0);
+        return reply;
+    }
+
     [Theory]
     [InlineData(false, 50, 0x00, 50)]
     [InlineData(true, 50, 0x01, 50)]   // motherboard sync flag
     [InlineData(false, 150, 0x00, 100)] // clamped to 100
     [InlineData(false, 0, 0x00, 0)]    // a fan may idle at 0
     public void EncodeSetFan_FramesSyncFlagAndClampedDuty(bool sync, int duty, int expectedFlag, int expectedDuty) {
-        byte[] packet = Galahad2Protocol.EncodeSetFan(sync, duty);
+        byte[] packet = Galahad2Protocol.EncodeSetFan(TrinityProductId, sync, duty);
 
         Assert.Equal(0x01, packet[0]);
         Assert.Equal(0x8B, packet[1]);
@@ -24,6 +34,64 @@ public sealed class Galahad2ProtocolTests {
         Assert.Equal((byte)expectedFlag, packet[6]);
         Assert.Equal((byte)expectedDuty, packet[7]);
     }
+
+    // Every cooler but the HydroShift LCD RGB takes the percent 1:1.
+    [Theory]
+    [InlineData(0x7371)]
+    [InlineData(0x7373)]
+    [InlineData(0x7391)]
+    [InlineData(0x7395)]
+    [InlineData(0x7398)]
+    [InlineData(0x739A)]
+    public void EncodeSetFan_WritesThePercentOneToOne_OnEveryCoolerButTheHydroShiftLcdRgb(int productId) {
+        byte[] expected = new byte[CommandPacket.Length];
+        expected[0] = 0x01;
+        expected[1] = 0x8B;
+        expected[5] = 0x02;
+        expected[7] = 37;
+
+        Assert.Equal(expected, Galahad2Protocol.EncodeSetFan(productId, motherboardSync: false, dutyPercent: 37));
+    }
+
+    // L-Connect maps the HydroShift LCD RGB's 10-100 onto 12-95 and rounds halves to even, and never
+    // sends below 12: the floor, the ends of the range, the one exact half (55 is 53.5) and values
+    // either side of a rounding boundary.
+    [Theory]
+    [InlineData(0, 12)]
+    [InlineData(1, 12)]
+    [InlineData(9, 12)]
+    [InlineData(10, 12)]
+    [InlineData(11, 13)]
+    [InlineData(50, 49)]
+    [InlineData(55, 54)]
+    [InlineData(56, 54)]
+    [InlineData(99, 94)]
+    [InlineData(100, 95)]
+    [InlineData(150, 95)] // clamped to 100 first
+    [InlineData(-5, 12)]  // clamped to 10 first
+    public void EncodeSetFan_OnTheHydroShiftLcdRgb_WritesTheRescaledDuty(int duty, int expectedDuty) {
+        byte[] expected = new byte[CommandPacket.Length];
+        expected[0] = 0x01;
+        expected[1] = 0x8B;
+        expected[5] = 0x02;
+        expected[6] = 0x01;
+        expected[7] = (byte)expectedDuty;
+
+        Assert.Equal(expected, Galahad2Protocol.EncodeSetFan(HydroShiftLcdRgbProductId, motherboardSync: true, dutyPercent: duty));
+        Assert.Equal(expectedDuty, Galahad2Protocol.FanDuty(HydroShiftLcdRgbProductId, duty));
+    }
+
+    [Theory]
+    [InlineData(0x7391, true)]  // Galahad II Vision LCD
+    [InlineData(0x7395, true)]  // Galahad II Vision LCD (second pid)
+    [InlineData(0x7398, true)]  // HydroShift LCD
+    [InlineData(0x7399, true)]  // HydroShift LCD RGB
+    [InlineData(0x739A, true)]  // HydroShift LCD TL
+    [InlineData(0x7371, false)] // Galahad II Trinity (performance)
+    [InlineData(0x7373, false)] // Galahad II Trinity (regular)
+    [InlineData(0x7372, false)] // Uni Fan TL
+    public void IsLcdCooler_OnlyTheFiveLcdCoolers(int productId, bool expected)
+        => Assert.Equal(expected, Galahad2Protocol.IsLcdCooler(productId));
 
     [Theory]
     [InlineData(0, 50)]    // 0% floored to the pump-duty floor (never stop the pump)
@@ -68,18 +136,17 @@ public sealed class Galahad2ProtocolTests {
         Assert.Null(reading.CoolantTemperature); // a 4-byte payload carries no coolant fields
     }
 
-    // A Galahad II Vision LCD (0x7395) answer captured by liquidctl (tests/test_ga2_lcd.py): fan 1440
-    // rpm, pump 2670 rpm, coolant valid, 37 and 8 tenths degrees.
-    [Fact]
-    public void DecodeHandshake_AVisionReply_ReadsTheCoolantTemperature() {
-        byte[] reply = new byte[64];
-        new byte[] { 0x01, 0x81, 0x00, 0x00, 0x00, 0x07, 0x05, 0xA0, 0x0A, 0x6E, 0x01, 0x25, 0x08 }.CopyTo(reply, 0);
+    // Two answers captured from a real Galahad II Vision (0x7395): no fan RPM, the pump, the valid
+    // flag, then whole degrees and tenths, matching what the cooler's own screen showed.
+    [Theory]
+    [InlineData(new byte[] { 0x01, 0x81, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x0B, 0x5E, 0x01, 0x15, 0x06 }, 2910, 21.6f)]
+    [InlineData(new byte[] { 0x01, 0x81, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x0D, 0xD4, 0x01, 0x19, 0x01 }, 3540, 25.1f)]
+    public void DecodeHandshake_ACapturedLcdCoolerReply_ReadsThePumpAndTheCoolant(byte[] head, int pumpRpm, float coolant) {
+        Galahad2Reading reading = Galahad2Protocol.DecodeHandshake(Captured(head));
 
-        Galahad2Reading reading = Galahad2Protocol.DecodeHandshake(reply);
-
-        Assert.Equal(1440, reading.FanRpm);
-        Assert.Equal(2670, reading.PumpRpm);
-        Assert.Equal(37.8f, reading.CoolantTemperature);
+        Assert.Equal(0, reading.FanRpm);
+        Assert.Equal(pumpRpm, reading.PumpRpm);
+        Assert.Equal(coolant, reading.CoolantTemperature);
     }
 
     [Fact]
@@ -106,28 +173,20 @@ public sealed class Galahad2ProtocolTests {
         Assert.Equal(2670, reading.PumpRpm);
     }
 
-    // Tenths 0-9 are added; one above 9 is read differently by liquidctl (byte / 10) and
-    // lian-li-linux (byte % 10), so it adds nothing and the whole degrees stand alone.
+    // L-Connect's HandshakeInfo keeps the tenths byte modulo 10, so 10 adds nothing and 0xFF adds 0.5.
     [Theory]
     [InlineData(0x25, 0x00, 37.0f)]
     [InlineData(0x25, 0x09, 37.9f)]
     [InlineData(0x25, 0x0A, 37.0f)]
-    [InlineData(0x25, 0xFF, 37.0f)]
+    [InlineData(0x25, 0x0C, 37.2f)]
+    [InlineData(0x25, 0xFF, 37.5f)]
     [InlineData(0x00, 0x05, 0.5f)]
-    public void DecodeHandshake_TheTenthsByte_AddsOnlyZeroToNine(byte whole, byte tenths, float expected) {
+    [InlineData(0xFF, 0x09, 255.9f)]
+    public void DecodeHandshake_TheTenthsByte_IsTakenModuloTen(byte whole, byte tenths, float expected) {
         byte[] reply = CommandPacket.Build(0x81, 0x05, 0xA0, 0x0A, 0x6E, 0x01, whole, tenths);
 
         Assert.Equal(expected, Galahad2Protocol.DecodeHandshake(reply).CoolantTemperature);
     }
-
-    [Theory]
-    [InlineData(0x7391, true)]  // Galahad II Vision LCD
-    [InlineData(0x7395, true)]  // Galahad II Vision LCD (alternate pid)
-    [InlineData(0x7371, false)] // Galahad II Trinity (performance)
-    [InlineData(0x7373, false)] // Galahad II Trinity (regular)
-    [InlineData(0x7398, false)] // HydroShift LCD
-    public void ReportsCoolant_OnlyTheVisionLcd(int productId, bool expected)
-        => Assert.Equal(expected, Galahad2Protocol.ReportsCoolant(productId));
 
     [Theory]
     [InlineData(0x7391, true)]  // Galahad II Vision LCD

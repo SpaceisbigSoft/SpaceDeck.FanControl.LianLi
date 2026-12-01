@@ -41,8 +41,8 @@ public class LianLiPluginTests {
     private static LocatedDevice Galahad(int index)
         => new LocatedDevice(0x0416, 0x7371, "fake/galahad/" + index, null);
 
-    private static LocatedDevice GalahadVision()
-        => new LocatedDevice(0x0416, 0x7391, "fake/galahad-vision", null);
+    private static LocatedDevice LcdCooler(int productId)
+        => new LocatedDevice(0x0416, productId, "fake/lcd-cooler", null);
 
     private static LocatedDevice HydroShiftCurve()
         => new LocatedDevice(0x0416, 0x8051, "fake/hydroshift-curve", null);
@@ -286,17 +286,22 @@ public class LianLiPluginTests {
         Assert.Equal(2, container.FanSensors.Count);
         Assert.Contains(container.ControlSensors, s => s.Name.Contains("Fan"));
         Assert.Contains(container.ControlSensors, s => s.Name.Contains("Pump"));
-        Assert.Empty(container.TempSensors); // the Trinity's reply carries no coolant temperature
+        Assert.Empty(container.TempSensors); // the Trinity gets no coolant temperature
 
         plugin.Close();
     }
 
-    [Fact]
-    public void InitializeThenLoad_RegistersTheCoolantTemperatureForAGalahadVision() {
-        // A 0x7391 Galahad II Vision LCD is built as a Galahad, and its handshake reply also carries
-        // the coolant temperature, registered as a curve source beside the fan and pump speeds.
-        var enumerator = new FakeEnumerator(GalahadVision()) {
-            ConfigureTransport = (_, transport) => transport.ReplyFor = _ => CommandPacket.Build(0x81, 0x05, 0xA0, 0x0A, 0x6E, 0x01, 0x25, 0x08),
+    [Theory]
+    [InlineData(0x7391)]
+    [InlineData(0x7395)]
+    [InlineData(0x7398)]
+    [InlineData(0x7399)]
+    [InlineData(0x739A)]
+    public void InitializeThenLoad_RegistersTheCoolantTemperatureForAnLcdCooler(int productId) {
+        // A Galahad II Vision or HydroShift LCD is built as a Galahad, and its handshake reply also
+        // carries the coolant temperature, registered as a curve source beside the fan and pump.
+        var enumerator = new FakeEnumerator(LcdCooler(productId)) {
+            ConfigureTransport = (_, transport) => transport.ReplyFor = _ => CommandPacket.Build(0x81, 0x00, 0x00, 0x0B, 0x5E, 0x01, 0x15, 0x06),
         };
         using LianLiPlugin plugin = NewPlugin(enumerator);
 
@@ -304,13 +309,14 @@ public class LianLiPluginTests {
         var container = new FakeSensorsContainer();
         plugin.Load(container);
 
-        // Its pump follows the motherboard header, so only the fan is a control; both speeds stay.
-        IPluginControlSensor fan = Assert.Single(container.ControlSensors);
-        Assert.Equal("LianLi/0/ch0/ctl", fan.Id);
+        // A Vision's pump follows the motherboard header, so only its fan is a control, and it is named
+        // as Lian Li sells it; a HydroShift LCD keeps both controls and its numbered name. Both speeds stay.
+        bool vision = Galahad2Protocol.HasScreen(productId);
+        Assert.Equal(vision ? new[] { "LianLi/0/ch0/ctl" } : new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch1/ctl" }, container.ControlSensors.Select(s => s.Id));
         Assert.Equal(new[] { "LianLi/0/ch0/fan", "LianLi/0/ch1/fan" }, container.FanSensors.Select(s => s.Id));
         IPluginSensor coolant = Assert.Single(container.TempSensors);
         Assert.Equal("LianLi/0/coolant/temp", coolant.Id);
-        Assert.Equal("Lian Li GA II LCD Coolant", coolant.Name);
+        Assert.Equal(vision ? "Lian Li GA II LCD Coolant" : "Lian Li Galahad #1 Coolant", coolant.Name);
 
         plugin.Close();
     }

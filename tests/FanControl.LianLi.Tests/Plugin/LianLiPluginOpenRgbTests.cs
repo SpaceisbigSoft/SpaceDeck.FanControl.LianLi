@@ -152,8 +152,9 @@ public sealed class LianLiPluginOpenRgbTests : IDisposable {
             new SpaceDeckPublication(new FakeNamedPipeApi(), new FakeServiceControlApi(), new FakeDeviceCallRunner(), new FakeDeviceCallClock(), _log),
             null!));
 
+    // L-Connect saves a 0x7391 Vision's settings under its model name, not its device path.
     private static string SettingFor(string type, string dataJson)
-        => "{\"DeviceID\":\"" + VisionPath.Replace("\\", "\\\\") + "\",\"Type\":\"" + type + "\",\"Data\":" + dataJson + "}";
+        => "{\"DeviceID\":\"Galahad2LCD\",\"Type\":\"" + type + "\",\"Data\":" + dataJson + "}";
 
     private static void WriteGzip(string folder, string name, string json) {
         using FileStream file = File.Create(Path.Combine(folder, name + ".0"));

@@ -17,8 +17,8 @@ namespace FanControl.LianLi.Devices;
 /// reader keeps the look settings (<c>LightingPort*</c>, <c>FanQuantity</c>, <c>MergeOrder</c> and
 /// the other families' equivalents) and the per-controller <c>MotherboardARGBSync</c> switch, and
 /// ignores the rest (fan curves, screen settings). Files that are not device settings are skipped by
-/// content; an unreadable file throws and lets the caller disable lighting rather than
-/// apply a partial look.
+/// content, and an unreadable file is reported and skipped, as L-Connect's own
+/// <c>DeviceSettingManager.LoadAll</c> skips it, so one truncated save costs only that setting.
 /// </summary>
 internal static class LConnectConfigurationReader
 {
@@ -33,13 +33,32 @@ internal static class LConnectConfigurationReader
     // shape, so the reader treats them identically; the encoder is chosen later by device pid.
     private static readonly Regex StrimerPortType = new Regex("^Port[0-9]+$", RegexOptions.CultureInvariant);
 
+    // The five LCD coolers are saved under their ControllerTypeID name instead of a device path:
+    // L-Connect's service keys their settings by DeviceKey, which is TypeID.ToString()
+    // (Galahad2VisionController and HydroShiftLCDController). One look per model, matched to a
+    // located cooler by its product id.
+    private static readonly Dictionary<string, int> FixedDeviceKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Galahad2LCD"] = Galahad2Protocol.VisionProductId,
+        ["Galahad2LCDV2"] = Galahad2Protocol.VisionV2ProductId,
+        ["HydroShiftLCD"] = Galahad2Protocol.HydroShiftLcdProductId,
+        ["HydroShiftLCDRGB"] = Galahad2Protocol.HydroShiftLcdRgbProductId,
+        ["HydroShiftLCDTL"] = Galahad2Protocol.HydroShiftLcdTlProductId,
+    };
+
     /// <summary>
     /// Read every controller's saved look from <paramref name="directory"/>. Returns an empty
-    /// list when the directory is absent (L-Connect not installed). Throws on a corrupt file so
-    /// the caller can disable lighting on a known fault.
+    /// list when the directory is absent (L-Connect not installed). A file that cannot be read or
+    /// parsed (<see cref="LConnectWirelessConfiguration.IsSettingsFault"/>) is handed to
+    /// <paramref name="skipped"/> with the reason and left out; any other fault propagates.
     /// </summary>
-    public static IReadOnlyList<LConnectControllerConfiguration> Read(string directory)
+    public static IReadOnlyList<LConnectControllerConfiguration> Read(string directory, Action<string, Exception> skipped)
     {
+        if (skipped is null)
+        {
+            throw new ArgumentNullException(nameof(skipped));
+        }
+
         if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
         {
             return Array.Empty<LConnectControllerConfiguration>();
@@ -51,7 +70,19 @@ internal static class LConnectConfigurationReader
         {
             foreach (string file in Directory.GetFiles(folder, "*.0"))
             {
-                JsonValue root = LConnectFile.Read(file);
+                JsonValue root;
+                try
+                {
+                    root = LConnectFile.Read(file);
+                }
+                catch (Exception ex) when (LConnectWirelessConfiguration.IsSettingsFault(ex))
+                {
+                    // L-Connect saves in place, so an interrupted save leaves a truncated file;
+                    // it skips such a file and so does the plugin, keeping every other look.
+                    skipped(file, ex);
+                    continue;
+                }
+
                 string? deviceId = root.Member("DeviceID")?.AsString();
                 string? type = root.Member("Type")?.AsString();
                 if (deviceId is null || type is null)
@@ -59,15 +90,25 @@ internal static class LConnectConfigurationReader
                     continue;
                 }
 
-                string? token = ExtractInstanceToken(deviceId);
-                if (token is null)
+                int? productId = null;
+                string? token;
+                if (FixedDeviceKeys.TryGetValue(deviceId, out int fixedProductId))
                 {
-                    continue;
+                    productId = fixedProductId;
+                    token = deviceId;
+                }
+                else
+                {
+                    token = ExtractInstanceToken(deviceId);
+                    if (token is null)
+                    {
+                        continue;
+                    }
                 }
 
                 if (!builders.TryGetValue(token, out Builder? builder))
                 {
-                    builder = new Builder(token);
+                    builder = new Builder(token, productId);
                     builders[token] = builder;
                 }
 
@@ -262,8 +303,9 @@ internal static class LConnectConfigurationReader
         int port = 0;
         foreach (JsonValue portEntry in ports.Elements)
         {
-            // PortType.LED == 1 (System.Text.Json serialises the enum dictionary key as its number).
-            JsonValue? ledGroups = portEntry.Member("1");
+            // The LED port's groups. System.Text.Json writes an enum dictionary key by its name, so
+            // L-Connect's Dictionary<PortType, GroupElement[]> saves PortType.LED as "LED".
+            JsonValue? ledGroups = portEntry.Member("LED");
             if (ledGroups != null)
             {
                 int fanIndex = 0;
@@ -313,15 +355,24 @@ internal static class LConnectConfigurationReader
     private static string? ExtractInstanceToken(string deviceId)
     {
         Match segment = InstanceSegment.Match(deviceId);
-        string inner = segment.Success ? segment.Groups[1].Value : deviceId;
+        string inner = segment.Success ? segment.Groups[1].Value : WithoutInterfaceClass(deviceId);
         Match token = HexToken.Match(inner);
         return token.Success ? token.Value : null;
+    }
+
+    // The device interface class GUID ends every HID path and is the same for every controller, so a
+    // hex run found in it would match them all; only the part before it can carry the instance token.
+    private static string WithoutInterfaceClass(string deviceId)
+    {
+        int classStart = deviceId.IndexOf("#{", StringComparison.Ordinal);
+        return classStart >= 0 ? deviceId.Substring(0, classStart) : deviceId;
     }
 
     // Accumulates the settings that share one instance token into a single controller look.
     private sealed class Builder
     {
         private readonly string _token;
+        private readonly int? _productId;
         private readonly List<LightingPortState> _ports = new List<LightingPortState>();
         private readonly List<TlFanLightingState> _tlFans = new List<TlFanLightingState>();
         private IReadOnlyList<int>? _quantity;
@@ -331,9 +382,10 @@ internal static class LConnectConfigurationReader
         private Galahad2ScreenLightingState? _galahadScreen;
         private bool _motherboardArgbSync;
 
-        public Builder(string token)
+        public Builder(string token, int? productId)
         {
             _token = token;
+            _productId = productId;
         }
 
         public void AddPort(LightingPortState? port)
@@ -402,7 +454,8 @@ internal static class LConnectConfigurationReader
                 _galahadPumps,
                 _motherboardArgbSync,
                 _galahadScreen,
-                _mergeOrder);
+                _mergeOrder,
+                _productId);
         }
     }
 }
