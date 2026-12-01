@@ -11,7 +11,9 @@ general fix back upstream.
 - `main` mirrors upstream's `main`. Nothing of ours is committed to it.
 - `upstream-pr/*`: one small fix each, started from upstream's `main`, offered upstream as a pull request.
 - `spacedeck`: what SpaceDeck ships, upstream plus SpaceDeck's changes. Each upstream release tag is merged in
-  (merged, not rebased, so released builds stay reachable).
+  (merged, not rebased, so released builds stay reachable). Merged so far: v1.1.47 (2026-11-30), which carries
+  upstream's own fix for the LCD coolers' single HID interface and coolant temperature (148248f, from our upstream
+  pull request #47) in place of this fork's earlier commits for the same thing.
 
 ## What SpaceDeck's build is
 
@@ -149,9 +151,11 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   Rainbow, Rainbow Morph, Runway and Meteor (the cooler's own effects, sent as 0x83 SetPumpLighting). Speed and
   brightness are 0 to 4, the cooler's own scale; Static, Breathing, Runway and Meteor take 1 to 4 colours of their
   own; Rainbow, Runway and Meteor go left (counter-clockwise) or right (clockwise). Every 0x83 is sent with the scope
-  byte at outer (1): on the Vision only outer or all light the ring, and inner, which L-Connect writes, shows nothing.
+  byte at outer (1). ll-control reported that on the Vision only outer or all light the ring; on the dev PC
+  (`0x7395`, firmware 1.6) inner, which L-Connect and upstream's Lighting build write, lights it too.
 - **Back to L-Connect's look.** The last mode, `L-Connect`, puts no look of its own on the ring: picking it hands the
-  ring back to the look L-Connect saved for it. The plugin forgets the OpenRGB look, and the cooler's worker replays
+  ring back to the look L-Connect saved for it. L-Connect saves the LCD coolers' looks under their model name
+  (`Galahad2LCD`, `Galahad2LCDV2`), not their device path, and since v1.1.47 the reader finds them there. The plugin forgets the OpenRGB look, and the cooler's worker replays
   L-Connect's lighting as it does after a reconnect (on its next tick; the log says `G<n>: the screen ring is handed
   back to L-Connect's look`). "Save to device" on it also removes the cooler's entry from `openrgb-looks.json`, so
   L-Connect's look stays after FanControl restarts; without saving, a restart shows the saved OpenRGB look again. When
