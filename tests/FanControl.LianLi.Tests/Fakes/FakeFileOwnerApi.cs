@@ -36,6 +36,12 @@ internal sealed class FakeFileOwnerApi : IFileOwnerApi {
         return Owners.TryGetValue(path, out string? owner) ? owner : SystemSid;
     }
 
+    // The L-Connect readers never ask this; every path allows SYSTEM alone, fully.
+    public IReadOnlyList<KeyValuePair<string, int>> AllowedAccessOf(string path) {
+        ThrowIfFailing(path);
+        return new[] { new KeyValuePair<string, int>(SystemSid, 0x1F01FF) };
+    }
+
     private void ThrowIfFailing(string path) {
         if (Fails is KeyValuePair<string, Exception> fails && string.Equals(fails.Key, path, StringComparison.OrdinalIgnoreCase)) {
             throw fails.Value;

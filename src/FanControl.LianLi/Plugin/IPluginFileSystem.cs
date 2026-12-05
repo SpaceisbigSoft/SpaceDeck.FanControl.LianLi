@@ -30,4 +30,12 @@ internal interface IPluginFileSystem {
 
     /// <summary>The simple name of the assembly in the file at <paramref name="path"/>, read without loading it.</summary>
     string AssemblyNameOf(string path);
+
+    /// <summary>
+    /// The access-allowed entries of the access list of the directory at <paramref name="directory"/>:
+    /// each trustee's security identifier and the access mask it grants (see
+    /// <see cref="Transport.IFileOwnerApi.AllowedAccessOf"/>). Throws an <see cref="System.IO.IOException"/>
+    /// when the list cannot be read.
+    /// </summary>
+    IReadOnlyList<KeyValuePair<string, int>> AllowedAccessOf(string directory);
 }

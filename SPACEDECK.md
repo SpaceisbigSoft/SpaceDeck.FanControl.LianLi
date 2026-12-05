@@ -220,6 +220,12 @@ file, the licence and the third-party notices. It never publishes a release.
 
 ## Installing
 
+FanControl must be installed in a folder only administrators can write to, such as
+`C:\Program Files (x86)\FanControl`. FanControl's service runs every plugin as SYSTEM, so a Plugins folder a standard
+user can write to lets that user run code as SYSTEM, by dropping a DLL there. The plugin checks the Plugins folder's
+permissions once per start; when anyone but SYSTEM, Administrators and TrustedInstaller can change it, it logs a
+warning and renames and deletes nothing there (see `docs/deployment.md`).
+
 1. Close FanControl.
 2. Move any other copy of the plugin (for example `Plugins\FanControl.LianLi.Lighting.dll`) **out of FanControl's
    Plugins folder**, to a backup folder elsewhere: FanControl loads every `FanControl*.dll` anywhere under Plugins.

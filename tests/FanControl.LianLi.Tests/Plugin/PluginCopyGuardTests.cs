@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using FanControl.LianLi.Plugin;
 using FanControl.LianLi.Tests.Fakes;
@@ -513,6 +514,64 @@ public class PluginCopyGuardTests {
     [Fact]
     public void APluginsFolderSearchThatFailsAnyOtherWay_Propagates() {
         _files.FindFailure = new InvalidOperationException("unexpected");
+
+        Assert.Throws<InvalidOperationException>(() => Activate());
+    }
+
+    // A portable FanControl unpacked into a user's own folder: a user could swap a file there for a
+    // link between the check and the rename or delete, so nothing there is renamed or deleted when
+    // the plugin may be running as SYSTEM. One warning per process, and each other copy is named.
+    [Fact]
+    public void APluginsFolderAUserCanChange_HasNothingRenamedOrDeleted_AndIsWarnedAboutOnce() {
+        const string user = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        _files.AllowedAccess = new[] {
+            new KeyValuePair<string, int>("S-1-5-18", 0x1F01FF),
+            new KeyValuePair<string, int>(user, 0x1F01FF),
+        };
+        Other(OldPath, Older, hasGuard: true, Earlier);
+        _files.Add(Path.Combine(Plugins, "FanControl.LianLi-Lighting.dll.removed"), Earlier);
+
+        Assert.True(Activate());
+        Assert.True(Activate());
+
+        Assert.Empty(_files.Moves);
+        Assert.Empty(_files.Deletes);
+        Assert.Equal(0, _files.Finds);
+        Assert.Equal(1, _files.AccessReads);
+        Assert.Equal(2, _log.Messages.Count);
+        Assert.Equal(
+            "warning: FanControl's Plugins folder " + Plugins + " can be changed by " + user + ", not only by administrators. "
+                + "So this copy of the plugin renames and deletes no file in it: any other copy of the plugin there must be deleted by hand. "
+                + "Install FanControl in a folder only administrators can write to, such as Program Files",
+            _log.Messages[0]);
+        Assert.Equal(
+            "the other copy of the plugin (" + OldPath + " (version 1.1.39)) was left in place: FanControl's Plugins folder " + Plugins + " can be changed by " + user
+                + ", not only by administrators. Close FanControl and delete it from FanControl's Plugins folder",
+            _log.Messages[1]);
+    }
+
+    [Theory]
+    [InlineData(typeof(IOException))]
+    [InlineData(typeof(UnauthorizedAccessException))]
+    public void APluginsFolderWhoseAccessListCannotBeRead_HasNothingRenamedOrDeleted(Type failure) {
+        _files.AccessFailure = (Exception)Activator.CreateInstance(failure, "unreadable")!;
+        Other(OldPath, Older, hasGuard: true, Earlier);
+        _files.Add(Removed(Path.Combine(Plugins, "FanControl.LianLi-Lighting.dll")), Earlier);
+
+        Assert.True(Activate());
+
+        Assert.Empty(_files.Moves);
+        Assert.Empty(_files.Deletes);
+        Assert.StartsWith(
+            "warning: the access list of FanControl's Plugins folder " + Plugins + " could not be read: unreadable. So this copy",
+            _log.Messages[0],
+            StringComparison.Ordinal);
+        Assert.Contains("was left in place: the access list of FanControl's Plugins folder", _log.Messages[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnAccessListReadThatFailsAnyOtherWay_Propagates() {
+        _files.AccessFailure = new InvalidOperationException("unexpected");
 
         Assert.Throws<InvalidOperationException>(() => Activate());
     }
