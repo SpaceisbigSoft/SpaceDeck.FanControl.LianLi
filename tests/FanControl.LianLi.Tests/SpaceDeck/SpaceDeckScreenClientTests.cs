@@ -53,7 +53,7 @@ public class SpaceDeckScreenClientTests {
 
         Assert.Equal(0, client.Step());
 
-        Assert.Equal(new[] { SpaceDeckPublisher.ServiceName }, _services.Queries);
+        Assert.Equal(new[] { SpaceDeckPublisher.ServiceName, SpaceDeckPublisher.ServiceName }, _services.Queries); // before the connect and after it
         Assert.Equal(new[] { "SpaceDeck.Screen" }, _pipe.ReadAttempts);
         Assert.Equal(new[] { 250 }, _pipe.ReadTimeouts);
         Assert.Empty(_pipe.Attempts);
@@ -229,6 +229,25 @@ public class SpaceDeckScreenClientTests {
         Assert.Equal(0, reader.Reads);
         Assert.Equal(
             NotReading("the screen pipe's server is process 666, not the SpaceDeckCollector service's process 4242, so it was left unread"),
+            Assert.Single(_log.Messages));
+    }
+
+    // The service stopped (0) or restarted elsewhere (5151) between the first question and the
+    // connect: the server holds the id the service had, which is no longer the collector's.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5151)]
+    public void APipeWhoseServiceNoLongerRunsInItsServer_IsLeftUnread(int collectorAfter) {
+        _pipe.ConfigureReader = _ => _services.ProcessId = collectorAfter;
+        using SpaceDeckScreenClient client = NewClient();
+
+        Assert.Equal(1000, client.Step());
+
+        FakeNamedPipeReader reader = Assert.Single(_pipe.Readers);
+        Assert.True(reader.Disposed);
+        Assert.Equal(0, reader.Reads);
+        Assert.Equal(
+            NotReading("the SpaceDeckCollector service no longer runs in process 4242, the screen pipe's server, so it was left unread"),
             Assert.Single(_log.Messages));
     }
 

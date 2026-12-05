@@ -69,7 +69,7 @@ public class SpaceDeckPublisherTests {
 
         Assert.Equal(SpaceDeckPublisher.ValuesIntervalMilliseconds, publisher.Step());
 
-        Assert.Equal(new[] { SpaceDeckPublisher.ServiceName }, _services.Queries);
+        Assert.Equal(new[] { SpaceDeckPublisher.ServiceName, SpaceDeckPublisher.ServiceName }, _services.Queries); // before the connect and after it
         Assert.Equal(new[] { "SpaceDeck.Plugins" }, _pipe.Attempts);
         Assert.Equal(new[] { 250 }, _pipe.Timeouts);
         Assert.Equal(
@@ -229,6 +229,27 @@ public class SpaceDeckPublisherTests {
         _clock.NowMilliseconds = 1000;
         publisher.Step();
         Assert.Equal(3, Lines(1).Length);
+    }
+
+    // The service stopped (0) or restarted elsewhere (5151) between the first question and the
+    // connect: the server holds the id the service had, which is no longer the collector's.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5151)]
+    public void AServerWhoseServiceNoLongerRunsInIt_IsLeftWithoutAWord(int collectorAfter) {
+        _pipe.ConfigureConnection = _ => _services.ProcessId = collectorAfter;
+        using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
+
+        Assert.Equal(1000, publisher.Step());
+
+        FakeNamedPipeConnection rejected = Assert.Single(_pipe.Connections);
+        Assert.Empty(rejected.Lines);
+        Assert.True(rejected.Disposed);
+        Assert.Equal(2, _services.Queries.Count);
+        Assert.Equal(
+            "SpaceDeck: not connected to SpaceDeck's collector (the SpaceDeckCollector service no longer runs in process 4242, the pipe's server, so it was left without a word); trying again in the background, at most every 30 s",
+            Assert.Single(_log.Messages));
     }
 
     [Fact]

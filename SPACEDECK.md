@@ -70,7 +70,9 @@ plugin never reaches a device for it. FanControl, through the plugin, does all f
 - **How each end checks the other.** The plugin connects as a write-only client at the identification level, so the
   collector can see who it is but never act as it, and before writing anything checks that the pipe's server
   (`GetNamedPipeServerProcessId`) is the `SpaceDeckCollector` service's own process (`QueryServiceStatusEx`, asking
-  only for the query-status right); any other server is disconnected without a word. The collector, for its part,
+  only for the query-status right), asked both before the connect and again after it, so a service that stopped in
+  between cannot have left its process id to another program's pipe; any other server is disconnected without a
+  word. The collector, for its part,
   checks that the client is `FanControl.exe` or `FanControl.Service.exe` in a folder only administrators can write
   to, and disconnects anything that breaks its rules, which the plugin keeps to in one place each (`SpaceDeckText`
   for ids and names, `SpaceDeckDeviceGrouping` for the devices, `SpaceDeckPipeEncoder` for the lines).
@@ -101,7 +103,7 @@ are a JPEG's.
 - **Where.** The local pipe `\\.\pipe\SpaceDeck.Screen`, hosted by the collector's service, in the binary framing of
   SpaceDeck's `docs/SCREEN-PIPE.md`. The plugin connects from a thread of its own (`SpaceDeckScreenClient`) as a
   read-only client at the identification level, checks that the server is the `SpaceDeckCollector` service's process
-  before reading anything, and connects with the publisher's timing (250 ms, then a gap doubling from one second to
+  (asked before the connect and again after it, as the publisher does) before reading anything, and connects with the publisher's timing (250 ms, then a gap doubling from one second to
   thirty). Nothing is ever written to it. It starts only when the readings are sent and a Vision LCD is registered,
   and it has the publisher's off switch: no `SpaceDeckCollector` service, one log line, nothing more.
 - **What is checked.** Every message (`SpaceDeckScreenDecoder`): the `SDSF` magic, version 1, kind 1, an id of 1 to
