@@ -27,6 +27,11 @@ internal sealed class WindowsFileOwnerApi : IFileOwnerApi {
     // ACCESS_ALLOWED_ACE: the ACE_HEADER (AceType, AceFlags, AceSize), then the access mask at byte 4
     // and the trustee's SID from byte 8. ACCESS_ALLOWED_ACE_TYPE is 0.
     private const byte AccessAllowedAceType = 0;
+
+    // ACE_HEADER.AceFlags (byte 1): INHERIT_ONLY_ACE (0x08) marks an entry that applies only to new children,
+    // never to the folder itself, so it grants nothing on the folder.
+    private const int AceFlagsOffset = 1;
+    private const byte InheritOnlyAce = 0x08;
     private const int AceMaskOffset = 4;
     private const int AceSidOffset = 8;
 
@@ -87,7 +92,7 @@ internal sealed class WindowsFileOwnerApi : IFileOwnerApi {
                     throw new IOException("The access list of " + path + " could not be read: " + failure.Message, failure);
                 }
 
-                if (Marshal.ReadByte(ace) != AccessAllowedAceType) {
+                if (Marshal.ReadByte(ace) != AccessAllowedAceType || (Marshal.ReadByte(ace, AceFlagsOffset) & InheritOnlyAce) != 0) {
                     continue;
                 }
 
