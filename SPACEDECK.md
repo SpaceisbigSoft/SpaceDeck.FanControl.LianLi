@@ -23,6 +23,9 @@ general fix back upstream.
 - It also sends its readings to SpaceDeck's collector when one is installed (see "Readings into SpaceDeck").
 - The plugin type stays `FanControl.LianLi.Plugin.LianLiPlugin`, so the plugin's copy guard sees this build and an
   upstream build as copies of one plugin and lets only one of them drive the devices (the higher version: this one).
+- In the code, the fork adds two folders to the Plugin layer, `OpenRgb/` and `SpaceDeck/`, and three Transport
+  adapters for their pipes, service query and socket (`WindowsNamedPipeApi`, `WindowsServiceControlApi`,
+  `WindowsLoopbackListenerApi`). `AGENTS.md` and `.claude/rules/dotnet-architecture.md` describe where they sit.
 
 ## The Galahad II LCD's pump follows the motherboard header
 
