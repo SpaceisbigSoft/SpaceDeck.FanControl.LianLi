@@ -204,6 +204,17 @@ The `SpaceDeck build` workflow (`.github/workflows/spacedeck.yaml`) runs on ever
 the standard and Lighting test suites with upstream's full-coverage gate, then the shipped DLL as a zip with this
 file, the licence and the third-party notices. It never publishes a release.
 
+- **Tests and the shipped DLL run apart.** The tests run in one job; the DLL is built in a second job, on a fresh
+  runner, that restores only the plugin project. The test packages (xunit, coverlet, whose MSBuild tasks run during
+  the build) never run where the DLL SpaceDeck installs into a SYSTEM service is built.
+- **Actions are pinned by commit SHA**, with the release tag in a comment beside each, so a moved tag cannot change
+  what runs. Dependabot bumps both.
+- **Version.** `2.0.<run number>`. GitHub keeps the run number per workflow file: if `spacedeck.yaml` is ever renamed,
+  or deleted and re-created, it starts again at 1, so raise the minor then (`2.1.x`), or the new builds would rank
+  below copies already installed and the copy guard would leave the old one driving the devices.
+- Upstream's own workflows (`build.yaml`, `release.yaml`, `dependabot-auto-merge.yml`) are left as upstream has
+  them, apart from the checksum checks on the actionlint and gitleaks downloads in `lint.yaml` and `security.yaml`.
+
 ## Installing
 
 1. Close FanControl.
