@@ -195,8 +195,9 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
 
 In the code: the OpenRGB types are in `src/FanControl.LianLi/OpenRgb/` (namespace `FanControl.LianLi.OpenRgb`,
 Plugin layer); the sockets are the Transport adapter `WindowsLoopbackListenerApi`, behind `ILoopbackListenerApi`.
-The server's threads are threads the plugin starts itself, and the ring write is guarded in `Galahad2Controller`
-like the opt-in lighting path, a failure costing only that look.
+The server's threads are threads the plugin starts itself. In `Galahad2Controller` a ring look (or a screen frame)
+whose write fails with an `IOException`, the transports' one type for a failed transfer, costs only that look and
+is logged once until one is sent; any other exception reaches the controller loop's per-controller catch.
 
 ## Building
 

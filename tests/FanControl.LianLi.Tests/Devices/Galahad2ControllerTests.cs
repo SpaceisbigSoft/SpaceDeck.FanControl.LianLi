@@ -792,6 +792,24 @@ public class Galahad2ControllerTests {
         Assert.DoesNotContain(logger.Messages, m => m.StartsWith("G0: showing", StringComparison.Ordinal));
     }
 
+    // Only a transfer that failed is dropped with its frame: anything else is a bug, and reaches the
+    // controller loop's per-controller catch instead of reading as "could not be sent".
+    [Fact]
+    public void AFrameWriteThatFailsWithAnythingButAnIoFault_IsNotSwallowed() {
+        var (controller, transport, _, handoff, logger) = NewScreen();
+        transport.OnWrite = report => {
+            if (report[0] == 0x02) {
+                throw new InvalidOperationException("simulated bug");
+            }
+        };
+
+        handoff.OfferFrame(Jpeg(10));
+
+        InvalidOperationException thrown = Assert.Throws<InvalidOperationException>(controller.ApplyPending);
+        Assert.Equal("simulated bug", thrown.Message);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("could not be sent", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void ACoolerWithAHandoff_PollsItsStatusAtMostEveryHalfSecond() {
         var (controller, transport, clock, _, _) = NewScreen();
@@ -1050,6 +1068,22 @@ public class Galahad2ControllerTests {
 
         Assert.Equal(2, RingWrites(transport).Count);
         Assert.Single(logger.Messages, m => m == "G0: the screen ring's looks are sent again");
+    }
+
+    [Fact]
+    public void ALookWriteThatFailsWithAnythingButAnIoFault_IsNotSwallowed() {
+        var (controller, transport, _, handoff, logger) = NewScreen();
+        transport.OnWrite = report => {
+            if (report[1] == 0x83) {
+                throw new InvalidOperationException("simulated bug");
+            }
+        };
+
+        handoff.OfferLook(Effect(1));
+
+        InvalidOperationException thrown = Assert.Throws<InvalidOperationException>(controller.ApplyPending);
+        Assert.Equal("simulated bug", thrown.Message);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("could not be sent", StringComparison.Ordinal));
     }
 
     // The L-Connect mode in OpenRGB: the look waiting is forgotten, and the replay the Lighting build

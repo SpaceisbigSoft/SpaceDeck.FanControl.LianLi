@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Transport;
@@ -439,10 +440,11 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             }
 
             _frameTally.Sent(jpeg.Length, now, _clock.UtcNow);
-        }
-#pragma warning disable CA1031 // opt-in feature: a screen frame that cannot be written costs only that frame, never the duties or the status poll
-        catch (Exception ex) {
-#pragma warning restore CA1031
+        } catch (IOException ex) {
+            // A screen frame that cannot be written costs only that frame, never the duties or the
+            // status poll. Only a transfer that failed is dropped here - the transports report every
+            // one as an IOException, and fault their handle for the reopen themselves; anything else
+            // is a bug, and reaches the controller loop's per-controller catch.
             if (!_framesFailing) {
                 _framesFailing = true;
                 _log.Write(string.Format(
@@ -538,10 +540,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             foreach (byte[] packet in Galahad2RingEncoder.Encode(look)) {
                 _transport.Write(packet);
             }
-        }
-#pragma warning disable CA1031 // opt-in feature: a ring look that cannot be written costs only that look, never the duties or the status poll
-        catch (Exception ex) {
-#pragma warning restore CA1031
+        } catch (IOException ex) {
+            // A ring look that cannot be written costs only that look, never the duties or the status
+            // poll; as for a screen frame, only a transfer that failed (an IOException) is dropped here.
             if (!_ringFailing) {
                 _ringFailing = true;
                 _log.Write(string.Format(
