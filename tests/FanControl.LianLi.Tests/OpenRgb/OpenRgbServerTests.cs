@@ -286,7 +286,7 @@ public sealed class OpenRgbServerTests : IDisposable {
         server.Dispose();
 
         Assert.Equal(new RgbColor(4, 5, 6), new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(log)["LianLi/0"].Colors[0]);
-        Assert.Equal("OpenRGB: the screen ring looks saved meanwhile are written to " + _looks.FilePath, _log.Messages.Last());
+        Assert.Equal("OpenRGB: the screen ring looks saved meanwhile are written to " + _looks.FilePath, _log.Messages[^1]);
     }
 
     [Fact]
