@@ -110,7 +110,7 @@ public class Galahad2ScreenEncoderTests {
     }
 
     [Fact]
-    public void AnyCommand_IsCarriedTheSameWay() {
+    public void SetLedColors_IsCarriedTheSameWay() {
         byte[] payload = { 0x00, 0x01, 0x02 };
 
         byte[] packet = Assert.Single(Galahad2ScreenEncoder.EncodeCommand(0x14, payload));
@@ -125,5 +125,22 @@ public class Galahad2ScreenEncoderTests {
         Assert.Throws<ArgumentException>(() => Galahad2ScreenEncoder.EncodeJpeg(new byte[Galahad2ScreenEncoder.MaximumJpegLength + 1]));
         Assert.Throws<ArgumentNullException>(() => Galahad2ScreenEncoder.EncodeCommand(0x14, null!));
         Assert.Throws<ArgumentException>(() => Galahad2ScreenEncoder.EncodeCommand(0x14, Array.Empty<byte>()));
+    }
+
+    // Only 0x0E SendJpeg and 0x14 SetLedColors go out as B commands; every other byte is refused
+    // before anything is encoded, 0x0C, 0x0D, 0x0F and 0x8E among them.
+    [Theory]
+    [InlineData(0x00)]
+    [InlineData(0x0C)]
+    [InlineData(0x0D)]
+    [InlineData(0x0F)]
+    [InlineData(0x13)]
+    [InlineData(0x15)]
+    [InlineData(0x8E)]
+    [InlineData(0xFF)]
+    public void AnyOtherCommand_IsRefused(byte command) {
+        ArgumentOutOfRangeException thrown = Assert.Throws<ArgumentOutOfRangeException>(() => Galahad2ScreenEncoder.EncodeCommand(command, new byte[] { 0x01 }));
+
+        Assert.Equal("command", thrown.ParamName);
     }
 }
