@@ -9,7 +9,12 @@ namespace FanControl.LianLi.Transport;
 /// <see cref="Accept"/> waits, which then throws, and never throws itself.
 /// </summary>
 internal interface ILoopbackListener : IDisposable {
-    /// <summary>Wait for the next client and return its connection; throws once the listener is stopped.</summary>
+    /// <summary>
+    /// Wait for the next client and return its connection. Throws a
+    /// <see cref="System.Net.Sockets.SocketException"/> for a connection that failed before it was
+    /// accepted (reset by the client, say), after which the listener still listens; throws once the
+    /// listener is stopped.
+    /// </summary>
     ILoopbackConnection Accept();
 }
 #endif

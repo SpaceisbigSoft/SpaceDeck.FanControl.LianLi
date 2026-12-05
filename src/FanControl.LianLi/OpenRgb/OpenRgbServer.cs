@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net.Sockets;
 using System.Threading;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Transport;
@@ -16,8 +17,13 @@ namespace FanControl.LianLi.OpenRgb;
 /// service, and any program on this PC can connect, so a client is taken for hostile: a packet is at
 /// most 64 KiB, must arrive whole within <see cref="PacketTimeoutMilliseconds"/> of its first byte, and
 /// must decode exactly (<see cref="OpenRgbSession"/>); anything else closes that client, and each kind
-/// of failure is logged once for the life of the server. A client that sends nothing is left connected,
-/// as OpenRGB's clients stay connected without a word. No packet ever reaches a cooler: a command only
+/// of failure is logged once for the life of the server. A client has <see cref="FirstPacketTimeoutMilliseconds"/>
+/// to send its first packet, as every OpenRGB client does at once, so a connection that never says a
+/// word does not hold a slot; after that one that sends nothing is left connected, as OpenRGB's clients
+/// stay connected without a word. The names clients give are logged for the first
+/// <see cref="MaximumClientNamesLogged"/> only, since any program can connect as often as it likes under
+/// any name. A connection that fails before it is accepted costs only itself: the listener waits
+/// <see cref="AcceptRetryMilliseconds"/> and listens on. No packet ever reaches a cooler: a command only
 /// changes an <see cref="OpenRgbRing"/>, which hands the look to the cooler's own worker.
 /// <see cref="Dispose"/> closes the listener and every client and waits a bounded time.
 /// </summary>
@@ -34,6 +40,18 @@ internal sealed class OpenRgbServer : IDisposable {
     /// <summary>How long a reply may wait for a client that does not read.</summary>
     public const int WriteTimeoutMilliseconds = 5000;
 
+    /// <summary>How long a client may take to send its first packet once it has connected.</summary>
+    public const int FirstPacketTimeoutMilliseconds = 10000;
+
+    /// <summary>How many clients' names are logged for the life of the server.</summary>
+    public const int MaximumClientNamesLogged = 8;
+
+    /// <summary>
+    /// How long the listener waits after a connection that failed before it was accepted; shorter than
+    /// the stop's wait, so a stop during it still finds the thread gone.
+    /// </summary>
+    public const int AcceptRetryMilliseconds = 250;
+
     // How long Dispose waits for the threads; closing their sockets ends what they wait on.
     private const int StopTimeoutMilliseconds = 1000;
 
@@ -42,6 +60,7 @@ internal sealed class OpenRgbServer : IDisposable {
     private readonly string _version;
     private readonly ILoopbackListenerApi _api;
     private readonly IDeviceCallClock _clock;
+    private readonly ITransferDelay _delay;
     private readonly ILog _log;
     private readonly Thread _thread;
 
@@ -50,19 +69,33 @@ internal sealed class OpenRgbServer : IDisposable {
     private readonly List<ILoopbackConnection> _clients = new List<ILoopbackConnection>();
     private readonly List<Thread> _clientThreads = new List<Thread>();
     private readonly HashSet<string> _logged = new HashSet<string>(StringComparer.Ordinal);
+    private int _clientNamesLogged;
     private ILoopbackListener? _listener;
     private volatile bool _stop;
     private int _stopSignalled;
     private bool _started;
 
-    /// <summary>A server for <paramref name="rings"/>, by their OpenRGB index; <see cref="Start"/> starts it.</summary>
+    // The listening thread's own: whether accepting has been failing since the last client accepted.
+    private bool _acceptFailing;
+
+    /// <summary>
+    /// A server for <paramref name="rings"/>, by their OpenRGB index, that waits through
+    /// <paramref name="delay"/> after a failed accept; <see cref="Start"/> starts it.
+    /// </summary>
     public OpenRgbServer(
-        IReadOnlyList<OpenRgbRing> rings, OpenRgbLookFile looks, string version, ILoopbackListenerApi api, IDeviceCallClock clock, ILog log) {
+        IReadOnlyList<OpenRgbRing> rings,
+        OpenRgbLookFile looks,
+        string version,
+        ILoopbackListenerApi api,
+        IDeviceCallClock clock,
+        ITransferDelay delay,
+        ILog log) {
         _rings = rings ?? throw new ArgumentNullException(nameof(rings));
         _looks = looks ?? throw new ArgumentNullException(nameof(looks));
         _version = version ?? throw new ArgumentNullException(nameof(version));
         _api = api ?? throw new ArgumentNullException(nameof(api));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        _delay = delay ?? throw new ArgumentNullException(nameof(delay));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _thread = new Thread(Listen) { IsBackground = true, Name = "LianLiOpenRgb" };
     }
@@ -95,9 +128,12 @@ internal sealed class OpenRgbServer : IDisposable {
         }
 
         var session = new OpenRgbSession(_rings, _looks, _version, _log);
+        bool first = true;
+        bool named = false;
         try {
             var header = new byte[OpenRgbProtocol.HeaderLength];
-            while (ReadPacketStart(connection, header)) {
+            while (ReadPacketStart(connection, header, first)) {
+                first = false;
                 long deadline = _clock.NowMilliseconds + PacketTimeoutMilliseconds;
                 ReadExactly(connection, header, 1, header.Length - 1, deadline);
                 int size = OpenRgbProtocol.ReadHeader(header, out long deviceIndex, out long packetId);
@@ -107,8 +143,9 @@ internal sealed class OpenRgbServer : IDisposable {
                     connection.Write(reply, WriteTimeoutMilliseconds);
                 }
 
-                if (session.ClientName is string name) {
-                    LogOnce("OpenRGB: client \"" + name + "\" connected");
+                if (!named && session.ClientName is string name) {
+                    named = true;
+                    LogClientName(name);
                 }
             }
         }
@@ -161,10 +198,10 @@ internal sealed class OpenRgbServer : IDisposable {
         _looks.Flush(_log);
     }
 
-    // The first byte of a packet, waited for as long as the client likes; false when the client has
-    // closed its end, which ends the conversation without a word.
-    private static bool ReadPacketStart(ILoopbackConnection connection, byte[] header)
-        => connection.Read(header, 0, 1, Timeout.Infinite) > 0;
+    // The first byte of a packet, waited for as long as the client likes once it has sent one packet;
+    // false when the client has closed its end, which ends the conversation without a word.
+    private static bool ReadPacketStart(ILoopbackConnection connection, byte[] header, bool first)
+        => connection.Read(header, 0, 1, first ? FirstPacketTimeoutMilliseconds : Timeout.Infinite) > 0;
 
     private void ReadExactly(ILoopbackConnection connection, byte[] buffer, int offset, int count, long deadline) {
         int read = 0;
@@ -202,7 +239,21 @@ internal sealed class OpenRgbServer : IDisposable {
                 Port,
                 _rings.Count));
             while (true) {
-                Accept(listener.Accept());
+                ILoopbackConnection connection;
+                try {
+                    connection = listener.Accept();
+                } catch (SocketException ex) when (!_stop) {
+                    // A connection reset before it was accepted, say: it costs only itself.
+                    AcceptFailed(ex);
+                    continue;
+                }
+
+                if (_acceptFailing) {
+                    _acceptFailing = false;
+                    _log.Write("OpenRGB: clients are accepted again");
+                }
+
+                Accept(connection);
             }
         }
 #pragma warning disable CA1031 // resilience: this runs on a thread of the plugin's own, where an escaping exception ends FanControl's process; without the server only the ring's OpenRGB control is lost
@@ -240,6 +291,37 @@ internal sealed class OpenRgbServer : IDisposable {
             _clientThreads.Add(thread);
             thread.Start();
         }
+    }
+
+    // On the listening thread: say once that accepting fails, and wait a moment before listening on.
+    private void AcceptFailed(SocketException ex) {
+        if (!_acceptFailing) {
+            _acceptFailing = true;
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "OpenRGB: a client could not be accepted ({0}); the server listens on, waiting {1} ms after each failure (logged once until one is accepted)",
+                ex.Message,
+                AcceptRetryMilliseconds));
+        }
+
+        _delay.Wait(AcceptRetryMilliseconds);
+    }
+
+    // A client's name, for the first few clients that give one; one line more says the rest are not logged.
+    private void LogClientName(string name) {
+        string line;
+        lock (_gate) {
+            if (_clientNamesLogged > MaximumClientNamesLogged) {
+                return;
+            }
+
+            _clientNamesLogged++;
+            line = _clientNamesLogged <= MaximumClientNamesLogged
+                ? "OpenRGB: client \"" + name + "\" connected"
+                : "OpenRGB: more clients connected; their names are not logged until the next refresh";
+        }
+
+        _log.Write(line);
     }
 
     private void LogOnce(string line) {

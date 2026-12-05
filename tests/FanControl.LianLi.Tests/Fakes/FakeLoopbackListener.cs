@@ -23,6 +23,9 @@ internal sealed class FakeLoopbackListener : ILoopbackListener {
     /// <summary>Thrown by the next Accept instead of a connection, when set.</summary>
     public Exception? AcceptFails { get; set; }
 
+    /// <summary>Set once an Accept is waiting for a client.</summary>
+    public ManualResetEventSlim Accepting { get; } = new ManualResetEventSlim(false);
+
     public void Connect(FakeLoopbackConnection connection) {
         lock (_gate) {
             _pending.Enqueue(connection);
@@ -43,6 +46,7 @@ internal sealed class FakeLoopbackListener : ILoopbackListener {
                     return _pending.Dequeue();
                 }
 
+                Accepting.Set();
                 _ = Monitor.Wait(_gate);
             }
         }

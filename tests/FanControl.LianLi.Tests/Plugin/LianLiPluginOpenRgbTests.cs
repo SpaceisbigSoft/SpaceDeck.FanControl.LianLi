@@ -54,7 +54,7 @@ public sealed class LianLiPluginOpenRgbTests : IDisposable {
             new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()),
             CopyGuardFixture.Alone(),
             new SpaceDeckPublication(new FakeNamedPipeApi(), new FakeServiceControlApi { ProcessId = null }, new FakeDeviceCallRunner(), new FakeDeviceCallClock(), _log),
-            new OpenRgbHosting(_api, Looks, new FakeDeviceCallClock(), _log));
+            new OpenRgbHosting(_api, Looks, new FakeDeviceCallClock(), new FakeTransferDelay(), _log));
 
     // A 0x83 the ring was sent through OpenRGB: on the outer scope, where L-Connect's replay writes inner.
     private static bool IsOpenRgbEffect(byte[] write, byte modeByte) => write[1] == 0x83 && write[6] == 0x01 && write[7] == modeByte;

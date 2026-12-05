@@ -188,7 +188,10 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   connects), a packet is at most 64 KiB and must arrive whole within 10 seconds of its first byte, and every packet
   must decode exactly - its size fields, no bytes left over, a controller, zone, LED and mode the ring has, the
   mode's own name, colour mode, colour count and direction. Anything else closes that client; each kind of failure
-  is logged once per server. An idle client stays connected, as OpenRGB's clients do.
+  is logged once per server. A client must send its first packet within 10 seconds of connecting (OpenRGB sends one
+  at once); after that an idle client stays connected, as OpenRGB's clients do. The names clients give are logged for
+  the first 8 clients per server only. A connection that fails before it is accepted is logged once and costs only
+  itself: the listener waits 250 ms and listens on.
 
 In the code: the OpenRGB types are in `src/FanControl.LianLi/OpenRgb/` (namespace `FanControl.LianLi.OpenRgb`,
 Plugin layer); the sockets are the Transport adapter `WindowsLoopbackListenerApi`, behind `ILoopbackListenerApi`.
