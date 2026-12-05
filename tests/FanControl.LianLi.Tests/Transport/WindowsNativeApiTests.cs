@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -278,5 +279,34 @@ public class WindowsNativeApiTests {
             Assert.NotNull(late);
             return true;
         });
+    }
+
+    // NT SERVICE\TrustedInstaller owns the system directory on every Windows install.
+    [WindowsFact]
+    public void FileOwnerApi_ReadsTheOwnerOfTheSystemDirectory_WhichIsNoReparsePoint() {
+        Assert.Equal(FakeFileOwnerApi.TrustedInstallerSid, WindowsFileOwnerApi.Instance.OwnerOf(Environment.SystemDirectory));
+        Assert.False(WindowsFileOwnerApi.Instance.IsReparsePoint(Environment.SystemDirectory));
+    }
+
+    [WindowsFact]
+    public void FileOwnerApi_APathNothingIsOn_Fails() {
+        string nowhere = Path.Combine(Path.GetTempPath(), "lianli-nowhere-" + Guid.NewGuid().ToString("N"));
+
+        Assert.Throws<IOException>(() => WindowsFileOwnerApi.Instance.OwnerOf(nowhere));
+        Assert.Throws<FileNotFoundException>(() => WindowsFileOwnerApi.Instance.IsReparsePoint(nowhere));
+    }
+
+    // Whoever runs the tests owns a file they create: their own account, or Administrators when
+    // the run is elevated.
+    [WindowsFact]
+    public void FileOwnerApi_ReadsTheOwnerOfAFileTheTestCreated() {
+        string path = Path.Combine(Path.GetTempPath(), "lianli-owner-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(path, "x");
+        try {
+            Assert.StartsWith("S-1-5-", WindowsFileOwnerApi.Instance.OwnerOf(path), StringComparison.Ordinal);
+            Assert.False(WindowsFileOwnerApi.Instance.IsReparsePoint(path));
+        } finally {
+            File.Delete(path);
+        }
     }
 }

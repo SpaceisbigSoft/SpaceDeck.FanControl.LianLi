@@ -8,6 +8,7 @@ using System.Text;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -35,6 +36,7 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     private readonly string _pumpFile;
     private readonly string _screenFile;
     private readonly FakeLogger _log = new FakeLogger();
+    private readonly FakeFileOwnerApi _owners = new FakeFileOwnerApi();
 
     public LConnectWirelessConfigurationTests() {
         _root = Path.Combine(Path.GetTempPath(), "lianli-wireless-config-" + Guid.NewGuid().ToString("N"));
@@ -64,7 +66,7 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     }
 
     private LConnectWirelessConfiguration Configuration(bool readsEffects = true)
-        => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, readsEffects, _log);
+        => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, FakeFileOwnerApi.Guard(_root, _owners), readsEffects, _log);
 
     [Fact]
     public void ParseEffect_ReadsEveryMemberOfASavedEffect() {
@@ -171,6 +173,39 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
 
         Assert.Null(Configuration().FindChannel("112233445566"));
         Assert.Contains(_log.Messages, m => m.StartsWith("wireless: saved channel for master 112233445566 unusable, ignored (" + path + "): OverflowException: ", StringComparison.Ordinal));
+    }
+
+    // The locked list a standard user planted could set the PWM of a slot nobody drives: a document not
+    // owned by SYSTEM, Administrators or TrustedInstaller is logged with its owner and ignored.
+    [Fact]
+    public void ADocumentNotOwnedBySystemOrAdministrators_IsLoggedWithItsOwner_AndIgnored() {
+        string path = Path.Combine(_wireless, "savedDevices.config");
+        File.WriteAllText(path, "[]");
+        _owners.Owners[path] = FakeFileOwnerApi.UserSid;
+
+        Assert.Null(Configuration().FindLockedDevices("112233445566"));
+        Assert.Contains(
+            "wireless: saved locked device list unusable, ignored (" + path + "): UnauthorizedAccessException: " + path + " is owned by "
+                + FakeFileOwnerApi.UserSid + ", not by SYSTEM, Administrators or TrustedInstaller, so L-Connect's settings in it are not trusted",
+            _log.Messages);
+    }
+
+    // Some of these are read on the wireless controller's own loop: a read that does not finish in
+    // its bound (a file someone holds open) costs only its own feature.
+    [Fact]
+    public void AReadThatDoesNotFinishInItsBound_IsLoggedAndIgnored() {
+        File.WriteAllText(Path.Combine(_wireless, "112233445566.config"), "21");
+        var runner = new FakeDeviceCallRunner { TimesOut = _ => true };
+        var configuration = new LConnectWirelessConfiguration(
+            _wireless, _device, _pumpFile, _screenFile, new LConnectDocumentGuard(_root, _owners, new DeviceCallGate(runner, new FakeDeviceCallClock(), _log)), true, _log);
+
+        Assert.Null(configuration.FindChannel("112233445566"));
+        Assert.Contains(
+            "wireless: saved pump settings unusable, ignored (" + _pumpFile + "): IOException: the pump settings read did not finish within 3000 ms; something may be holding an L-Connect document open",
+            _log.Messages);
+        Assert.Contains(_log.Messages, m => m.StartsWith("wireless: saved channel for master 112233445566 unusable, ignored (", StringComparison.Ordinal)
+            && m.EndsWith("IOException: the saved channel read for master 112233445566 not started: the earlier the pump settings read was given up on and has not returned.", StringComparison.Ordinal));
+        Assert.Equal(LConnectDocumentGuard.ReadTimeoutMilliseconds, runner.TimeoutOf("the pump settings read"));
     }
 
     [Fact]
@@ -391,11 +426,13 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
     [Fact]
     public void NullArgumentsThrow() {
         LConnectWirelessConfiguration configuration = Configuration();
-        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(null!, _device, _pumpFile, _screenFile, true, _log));
-        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, null!, _pumpFile, _screenFile, true, _log));
-        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, null!, _screenFile, true, _log));
-        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, null!, true, _log));
-        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, true, null!));
+        LConnectDocumentGuard documents = FakeFileOwnerApi.Guard(_root);
+        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(null!, _device, _pumpFile, _screenFile, documents, true, _log));
+        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, null!, _pumpFile, _screenFile, documents, true, _log));
+        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, null!, _screenFile, documents, true, _log));
+        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, null!, documents, true, _log));
+        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, null!, true, _log));
+        Assert.Throws<ArgumentNullException>(() => new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, documents, true, null!));
         Assert.Throws<ArgumentNullException>(() => configuration.FindMotherboardArgbSync(null!));
         Assert.Throws<ArgumentNullException>(() => LConnectWirelessConfiguration.ParseMotherboardArgbSync(null!));
         Assert.Throws<ArgumentNullException>(() => configuration.FindChannel(null!));

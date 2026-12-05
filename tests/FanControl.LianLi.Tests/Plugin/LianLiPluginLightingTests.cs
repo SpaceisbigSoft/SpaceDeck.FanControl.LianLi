@@ -246,6 +246,28 @@ public sealed class LianLiPluginLightingTests : IDisposable
         Assert.Empty(transport.Writes);
     }
 
+    // FanControl may read L-Connect's folder as SYSTEM, and any standard user can add to it: a look
+    // saved in a folder L-Connect did not make is logged with its owner and not replayed.
+    [Fact]
+    public void Initialize_ALookInAFolderNotOwnedBySystemOrAdministrators_IsNotReplayed()
+    {
+        WriteSavedLook();
+        string folder = Path.Combine(_configDir, "controller");
+        _lConnect.Owners.Owners[folder] = FakeFileOwnerApi.UserSid;
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(Device(0xA102, DevicePath));
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        Assert.Empty(Assert.Single(enumerator.Opened).Writes);
+        Assert.Contains(
+            "Lighting: saved setting unusable, skipped (" + folder + "): UnauthorizedAccessException: " + folder + " is owned by "
+                + FakeFileOwnerApi.UserSid + ", not by SYSTEM, Administrators or TrustedInstaller, so L-Connect's settings in it are not trusted",
+            logger.Messages);
+    }
+
     [Fact]
     public void Initialize_LightingWriteFault_DisablesLightingButKeepsFanControl()
     {

@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -12,9 +14,12 @@ namespace FanControl.LianLi.Tests.Devices;
 public class LConnectLocationsTests {
     private static readonly string Root = Path.Combine("data", "L-Connect 3");
 
+    private static LConnectLocations Locations()
+        => new LConnectLocations(Root, new FakeFileOwnerApi(), new DeviceCallGate(new InlineDeviceCallRunner(), new FakeDeviceCallClock(), new FakeLogger()));
+
     [Fact]
     public void EveryLocationSitsUnderTheDataDirectory() {
-        var locations = new LConnectLocations(Root);
+        var locations = Locations();
 
         Assert.Equal(Root, locations.DataDirectory);
         Assert.Equal(Path.Combine(Root, "device"), locations.DeviceDirectory);
@@ -27,7 +32,7 @@ public class LConnectLocationsTests {
         // md5("lwireless-controller") and md5("pump"), with L-Connect's fixed ".0" extension.
         Assert.Equal(
             Path.Combine(Root, "device", "137b3f244d3c5d1568121556b5b076e5", "cf82720db122ae41719df5b05503b749.0"),
-            new LConnectLocations(Root).WirelessPumpSettingPath);
+            Locations().WirelessPumpSettingPath);
     }
 
     [Fact]
@@ -35,7 +40,7 @@ public class LConnectLocationsTests {
         // md5("lwireless-controller") and md5("wirelesslcd") (LWirelessController.SettingTypes.WirelessLCD, lowercased).
         Assert.Equal(
             Path.Combine(Root, "device", "137b3f244d3c5d1568121556b5b076e5", "a5692a84184f4b582184b66a7cfa4ddc.0"),
-            new LConnectLocations(Root).WirelessFanScreenSettingPath);
+            Locations().WirelessFanScreenSettingPath);
     }
 
     // A per-device wireless setting is keyed by RfDevice.MacStr, lowercase hex pairs with colons:
@@ -54,10 +59,14 @@ public class LConnectLocationsTests {
         string expected = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Lian-Li", "L-Connect 3");
 
-        Assert.Equal(expected, LConnectLocations.Machine.DataDirectory);
+        Assert.Equal(expected, LConnectLocations.Machine(new FakeLogger()).DataDirectory);
     }
 
     [Fact]
-    public void NullDataDirectoryThrows()
-        => Assert.Throws<ArgumentNullException>(() => new LConnectLocations(null!));
+    public void NullArgumentsThrow() {
+        var gate = new DeviceCallGate(new InlineDeviceCallRunner(), new FakeDeviceCallClock(), new FakeLogger());
+        Assert.Throws<ArgumentNullException>(() => new LConnectLocations(null!, new FakeFileOwnerApi(), gate));
+        Assert.Throws<ArgumentNullException>(() => new LConnectLocations(Root, null!, gate));
+        Assert.Throws<ArgumentNullException>(() => new LConnectLocations(Root, new FakeFileOwnerApi(), null!));
+    }
 }

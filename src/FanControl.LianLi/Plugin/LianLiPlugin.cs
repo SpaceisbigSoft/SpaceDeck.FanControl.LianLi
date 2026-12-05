@@ -122,9 +122,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     // log are siblings the public ctor cannot reference from a single chained call.
     private LianLiPlugin(ILog log)
 #if ENABLE_LIGHTING
-        : this(new WindowsDeviceEnumerator(log), new DeviceCatalog(), new SystemClock(), new SystemDelay(), log, LConnectLocations.Machine, PluginRuntime.Process, PluginCopyGuard.Process, SpaceDeckPublication.Machine(log), OpenRgbHosting.Machine(log)) {
+        : this(new WindowsDeviceEnumerator(log), new DeviceCatalog(), new SystemClock(), new SystemDelay(), log, LConnectLocations.Machine(log), PluginRuntime.Process, PluginCopyGuard.Process, SpaceDeckPublication.Machine(log), OpenRgbHosting.Machine(log)) {
 #else
-        : this(new WindowsDeviceEnumerator(log), new DeviceCatalog(), new SystemClock(), new SystemDelay(), log, LConnectLocations.Machine, PluginRuntime.Process, PluginCopyGuard.Process, SpaceDeckPublication.Machine(log)) {
+        : this(new WindowsDeviceEnumerator(log), new DeviceCatalog(), new SystemClock(), new SystemDelay(), log, LConnectLocations.Machine(log), PluginRuntime.Process, PluginCopyGuard.Process, SpaceDeckPublication.Machine(log)) {
 #endif
     }
 #if ENABLE_LIGHTING
@@ -910,6 +910,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
             _lConnect.DeviceDirectory,
             _lConnect.WirelessPumpSettingPath,
             _lConnect.WirelessFanScreenSettingPath,
+            _lConnect.Documents,
             readsEffects,
             _log);
 
@@ -1034,8 +1035,12 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 System.IO.File.Exists(profilePath) ? "found" : "absent",
                 profilePath));
 
-            return StartStopConfigurationReader.Read(
-                _lConnect.ProfileDirectory, info.DevicePath, channelCount);
+            // Bounded: a build that waits on a profile someone holds open would be late for good.
+            bool[] flags = new bool[channelCount];
+            _lConnect.Documents.Bounded(
+                "the start/stop profile read for " + info.DevicePath,
+                documents => flags = StartStopConfigurationReader.Read(_lConnect.ProfileDirectory, info.DevicePath, channelCount, documents));
+            return flags;
         }
 #pragma warning disable CA1031 // resilience: a bad start/stop profile disables the feature, never blocks the controller
         catch (Exception ex) {
@@ -1555,17 +1560,22 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
     // Read L-Connect's saved look directly from its own config directory. Opt-in and
     // optional: if L-Connect is not installed the directory is absent and no lighting is
-    // driven; an unreadable setting file is logged and skipped, as L-Connect skips it, and any
-    // other fault is logged and disables lighting. Fan control is never affected either way.
+    // driven; an unreadable or untrusted setting file is logged and skipped, as L-Connect skips it,
+    // and any other fault is logged and disables lighting. Fan control is never affected either way.
+    // It runs on FanControl's Initialize thread under _sync, so the read is bounded: a document
+    // someone holds open costs this Initialize its lighting, never the wait.
     private IReadOnlyList<LConnectControllerConfiguration> ReadLConnectLighting()
     {
         try
         {
-            IReadOnlyList<LConnectControllerConfiguration> configurations =
-                LConnectConfigurationReader.Read(
+            IReadOnlyList<LConnectControllerConfiguration> configurations = Array.Empty<LConnectControllerConfiguration>();
+            _lConnect.Documents.Bounded(
+                "the L-Connect lighting read",
+                documents => configurations = LConnectConfigurationReader.Read(
                     _lConnect.DeviceDirectory,
+                    documents,
                     (file, ex) => _log.Write(string.Format(
-                        CultureInfo.InvariantCulture, "Lighting: saved setting unusable, skipped ({0}): {1}: {2}", file, ex.GetType().Name, ex.Message)));
+                        CultureInfo.InvariantCulture, "Lighting: saved setting unusable, skipped ({0}): {1}: {2}", file, ex.GetType().Name, ex.Message))));
             if (configurations.Count > 0)
             {
                 _log.Write(string.Format(

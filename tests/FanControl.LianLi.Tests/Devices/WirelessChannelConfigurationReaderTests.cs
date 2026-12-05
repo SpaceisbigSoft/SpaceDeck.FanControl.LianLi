@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Tests.Fakes;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -9,10 +10,13 @@ namespace FanControl.LianLi.Tests.Devices;
 public sealed class WirelessChannelConfigReaderTests : IDisposable {
     private const string Master = "112233445566";
     private readonly string _dir;
+    private readonly FakeFileOwnerApi _owners = new FakeFileOwnerApi();
+    private readonly LConnectDocumentGuard _documents;
 
     public WirelessChannelConfigReaderTests() {
         _dir = Path.Combine(Path.GetTempPath(), "lianli-wireless-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
+        _documents = FakeFileOwnerApi.Guard(_dir, _owners);
     }
 
     public void Dispose() {
@@ -27,7 +31,7 @@ public sealed class WirelessChannelConfigReaderTests : IDisposable {
     public void Read_ReturnsTheChannelSavedForThisMaster() {
         Save(Master, "11");
 
-        Assert.Equal(11, WirelessChannelConfigurationReader.Read(_dir, Master));
+        Assert.Equal(11, WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
     }
 
     // GetChannel looks up MasterMacAddrStr's own file, so another master's is never used.
@@ -35,7 +39,7 @@ public sealed class WirelessChannelConfigReaderTests : IDisposable {
     public void Read_IgnoresAnotherMastersFile() {
         Save("aabbccddeeff", "11");
 
-        Assert.Null(WirelessChannelConfigurationReader.Read(_dir, Master));
+        Assert.Null(WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
     }
 
     // SaveChannel writes StreamWriter.Write(byte): the decimal number; Convert.ToByte accepts
@@ -46,7 +50,7 @@ public sealed class WirelessChannelConfigReaderTests : IDisposable {
     public void Read_ParsesTheNumberAsConvertToByteDoes(string text, int expected) {
         Save(Master, text);
 
-        Assert.Equal(expected, WirelessChannelConfigurationReader.Read(_dir, Master));
+        Assert.Equal(expected, WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
     }
 
     // RFController.Init applies the channel only when GetChannel returns non-zero; an empty file is skipped.
@@ -56,28 +60,38 @@ public sealed class WirelessChannelConfigReaderTests : IDisposable {
     public void Read_AnEmptyOrZeroFileIsNoChannel(string text) {
         Save(Master, text);
 
-        Assert.Null(WirelessChannelConfigurationReader.Read(_dir, Master));
+        Assert.Null(WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
     }
 
     [Fact]
     public void Read_NoFileOrNoDirectoryIsNoChannel() {
-        Assert.Null(WirelessChannelConfigurationReader.Read(_dir, Master));
-        Assert.Null(WirelessChannelConfigurationReader.Read(Path.Combine(_dir, "absent"), Master));
+        Assert.Null(WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
+        Assert.Null(WirelessChannelConfigurationReader.Read(Path.Combine(_dir, "absent"), Master, _documents));
     }
 
     // Convert.ToByte throws for text that is not a byte; GetChannel logs it and returns 0.
     [Fact]
     public void Read_ThrowsForAFileThatIsNotAByte() {
         Save(Master, "twelve");
-        Assert.Throws<FormatException>(() => WirelessChannelConfigurationReader.Read(_dir, Master));
+        Assert.Throws<FormatException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
 
         Save(Master, "256");
-        Assert.Throws<OverflowException>(() => WirelessChannelConfigurationReader.Read(_dir, Master));
+        Assert.Throws<OverflowException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
     }
 
     [Fact]
     public void Read_RejectsMissingArguments() {
-        Assert.Throws<ArgumentNullException>(() => WirelessChannelConfigurationReader.Read(null!, Master));
-        Assert.Throws<ArgumentNullException>(() => WirelessChannelConfigurationReader.Read(_dir, null!));
+        Assert.Throws<ArgumentNullException>(() => WirelessChannelConfigurationReader.Read(null!, Master, _documents));
+        Assert.Throws<ArgumentNullException>(() => WirelessChannelConfigurationReader.Read(_dir, null!, _documents));
+        Assert.Throws<ArgumentNullException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, null!));
+    }
+
+    // A channel file a standard user planted could move the master off the user's channel.
+    [Fact]
+    public void Read_AFileNotOwnedBySystemOrAdministrators_IsRefused() {
+        Save(Master, "11");
+        _owners.Owners[Path.Combine(_dir, Master + ".config")] = FakeFileOwnerApi.UserSid;
+
+        Assert.Throws<UnauthorizedAccessException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
     }
 }
