@@ -110,7 +110,7 @@ public sealed class OpenRgbServerTests : IDisposable {
         var delay = new FakeTransferDelay();
         OpenRgbServer server = NewServer(delay: delay);
         server.Start();
-        Assert.True(_api.Listener.Accepting.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(_api.Listener.Accepting.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
         _api.Listener.AcceptFails = new SocketException((int)SocketError.Interrupted);
 
         server.Dispose();
