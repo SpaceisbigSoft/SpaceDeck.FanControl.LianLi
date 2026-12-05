@@ -157,7 +157,8 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   ring back to the look L-Connect saved for it. L-Connect saves the LCD coolers' looks under their model name
   (`Galahad2LCD`, `Galahad2LCDV2`), not their device path, and since v1.1.47 the reader finds them there. The plugin forgets the OpenRGB look, and the cooler's worker replays
   L-Connect's lighting as it does after a reconnect (on its next tick; the log says `G<n>: the screen ring is handed
-  back to L-Connect's look`). "Save to device" on it also removes the cooler's entry from `openrgb-looks.json`, so
+  back to L-Connect's look`, once each time the ring changes hands). The replay rewrites the ring's effect, so it is
+  paced like one: at most once a second, any hand-backs in between folded into one. "Save to device" on it also removes the cooler's entry from `openrgb-looks.json`, so
   L-Connect's look stays after FanControl restarts; without saving, a restart shows the saved OpenRGB look again. When
   L-Connect saved no ring look for the cooler (or one that follows a live sensor), the ring keeps what it shows.
 - **How a command reaches the ring.** Nothing a client sends is written to the cooler as it is: a command only
@@ -170,7 +171,9 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   `remembered-controllers.json` in `%LOCALAPPDATA%\FanControl.LianLi` (or the SYSTEM profile's, when FanControl
   runs as its service). A saved look - and, until FanControl restarts, the last look set through OpenRGB - is shown
   again at each start and after every reconnect instead of L-Connect's saved ring; L-Connect's fan light is still
-  replayed. A file that is missing, locked or corrupt is logged and L-Connect's ring is replayed as before.
+  replayed. A file that is missing, locked or corrupt is logged and L-Connect's ring is replayed as before. A save
+  that changes nothing writes nothing; the file is written at most once every two seconds (a save that comes sooner
+  is kept and written by the next one, or when the server stops), and saving is logged at most once a minute.
 - **Protocol.** The server speaks SDK protocol versions 0 to 6, agreeing on the lower of the client's and 6, and
   describes the controller in the layout of the agreed version (checked field by field against lian-li-linux's
   server). It answers REQUEST_CONTROLLER_COUNT, REQUEST_CONTROLLER_DATA (in the version the request asks for),

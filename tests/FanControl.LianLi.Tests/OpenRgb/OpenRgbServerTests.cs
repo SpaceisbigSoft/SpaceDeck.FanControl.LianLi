@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.OpenRgb;
+using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
 using Xunit;
 
@@ -20,6 +21,11 @@ public sealed class OpenRgbServerTests : IDisposable {
     private readonly FakeLoopbackListenerApi _api = new FakeLoopbackListenerApi();
     private readonly FakeLogger _log = new FakeLogger();
     private readonly CoolerHandoff _cooler = new CoolerHandoff(new FakeClock());
+    private readonly OpenRgbLookFile _looks;
+
+    public OpenRgbServerTests() {
+        _looks = new OpenRgbLookFile(_directory, new FakeDeviceCallClock());
+    }
 
     public void Dispose() {
         if (Directory.Exists(_directory)) {
@@ -29,7 +35,7 @@ public sealed class OpenRgbServerTests : IDisposable {
 
     private OpenRgbServer NewServer(FakeDeviceCallClock? clock = null)
         => new OpenRgbServer(
-            new[] { new OpenRgbRing("LianLi/0", _cooler) }, new OpenRgbLookFile(_directory), "2.0.9", _api, clock ?? new FakeDeviceCallClock(), _log);
+            new[] { new OpenRgbRing("LianLi/0", _cooler) }, _looks, "2.0.9", _api, clock ?? new FakeDeviceCallClock(), _log);
 
     private static byte[] U32(long value) => new OpenRgbWriter().UInt32(value).ToArray();
 
@@ -206,6 +212,22 @@ public sealed class OpenRgbServerTests : IDisposable {
         Assert.Equal(new[] { "OpenRGB: a thread of the SDK server was still running at Close; it stops when its socket call returns" }, _log.Messages);
     }
 
+    // A look a client saved too soon after the last write is kept for a later one; the server's stop
+    // is the last chance, so it is written then.
+    [Fact]
+    public void Dispose_WritesALookStillKept() {
+        var log = new FakeLogger();
+        OpenRgbServer server = NewServer();
+        _looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(1, 2, 3)), log);
+        _looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(4, 5, 6)), log);
+        Assert.Equal(new RgbColor(1, 2, 3), new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(log)["LianLi/0"].Colors[0]);
+
+        server.Dispose();
+
+        Assert.Equal(new RgbColor(4, 5, 6), new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(log)["LianLi/0"].Colors[0]);
+        Assert.Equal("OpenRGB: the screen ring looks saved meanwhile are written to " + _looks.FilePath, _log.Messages.Last());
+    }
+
     [Fact]
     public void AServerNeverStarted_HasStopped()
         => Assert.True(NewServer().HasStopped);
@@ -213,7 +235,7 @@ public sealed class OpenRgbServerTests : IDisposable {
     [Fact]
     public void NullArguments_AreRejected() {
         var rings = Array.Empty<OpenRgbRing>();
-        var looks = new OpenRgbLookFile(_directory);
+        OpenRgbLookFile looks = _looks;
         var clock = new FakeDeviceCallClock();
         Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(null!, looks, "v", _api, clock, _log));
         Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, null!, "v", _api, clock, _log));

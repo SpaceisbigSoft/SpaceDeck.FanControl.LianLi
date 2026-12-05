@@ -23,7 +23,7 @@ public sealed class OpenRgbSessionTests : IDisposable {
     private readonly OpenRgbSession _session;
 
     public OpenRgbSessionTests() {
-        _looks = new OpenRgbLookFile(_directory);
+        _looks = new OpenRgbLookFile(_directory, new FakeDeviceCallClock(stepMilliseconds: OpenRgbLookFile.MinimumLineGapMilliseconds));
         _session = new OpenRgbSession(
             new[] { new OpenRgbRing("LianLi/0", _first), new OpenRgbRing("LianLi/3", _second) }, _looks, "2.0.9", _log);
     }

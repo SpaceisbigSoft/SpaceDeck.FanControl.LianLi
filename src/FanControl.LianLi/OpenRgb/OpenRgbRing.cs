@@ -64,9 +64,11 @@ internal sealed class OpenRgbRing {
 
     /// <summary>
     /// Make mode <paramref name="index"/> active with <paramref name="setting"/>, and show it; L-Connect's
-    /// mode hands the ring back to L-Connect's look instead.
+    /// mode hands the ring back to L-Connect's look instead. Returns the look shown, or null for the
+    /// hand-back, as it was made under the ring's lock, so a client that saves it saves its own even
+    /// while another client changes the ring.
     /// </summary>
-    public void SetMode(int index, OpenRgbModeSetting setting) {
+    public Galahad2RingLook? SetMode(int index, OpenRgbModeSetting setting) {
         if (index < 0 || index >= OpenRgbRingMode.All.Count) {
             throw new ArgumentOutOfRangeException(nameof(index));
         }
@@ -84,9 +86,12 @@ internal sealed class OpenRgbRing {
             _settings[index] = setting;
             if (setting.Mode.HandsBackToLConnect) {
                 _handoff.HandBackToLConnect();
-            } else {
-                Show();
+                return null;
             }
+
+            Galahad2RingLook look = setting.Look(_leds);
+            _handoff.OfferLook(look);
+            return look;
         }
     }
 

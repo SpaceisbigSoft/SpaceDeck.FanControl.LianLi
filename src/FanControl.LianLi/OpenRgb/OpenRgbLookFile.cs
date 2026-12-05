@@ -8,6 +8,7 @@ using System.Text;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
+using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.OpenRgb;
 
@@ -18,10 +19,21 @@ namespace FanControl.LianLi.OpenRgb;
 /// corrupt or not what this writes is logged and taken as holding no look, and L-Connect's replay then
 /// sets the ring as it would without OpenRGB. Written whole to a temporary file and then swapped in,
 /// as <c>RememberedControllerFile</c> is, so a power cut mid-write leaves the previous file.
+/// Any program on this PC can send SAVEMODE, as often as it likes, and the file may be the SYSTEM
+/// profile's, so a save that changes nothing writes nothing, the file is written at most once every
+/// <see cref="MinimumWriteGapMilliseconds"/> (a save that comes sooner is kept and written by the next
+/// save that is due, by <see cref="Load"/>, or by <see cref="Flush"/> when the server stops), and a save
+/// is logged at most once every <see cref="MinimumLineGapMilliseconds"/>, the next line counting those left out.
 /// </summary>
 internal sealed class OpenRgbLookFile {
     /// <summary>The file's name, in the plugin's own folder.</summary>
     public const string FileName = "openrgb-looks.json";
+
+    /// <summary>The least time between two writes of the file.</summary>
+    public const int MinimumWriteGapMilliseconds = 2000;
+
+    /// <summary>The least time between two log lines about saving or forgetting a look.</summary>
+    public const int MinimumLineGapMilliseconds = 60000;
 
     // Bumped when the layout changes; a file of another version is not read.
     private const int FormatVersion = 1;
@@ -32,28 +44,46 @@ internal sealed class OpenRgbLookFile {
     private readonly object _gate = new object();
     private readonly string _directory;
     private readonly string _path;
+    private readonly IDeviceCallClock _clock;
 
-    /// <summary>Keep the looks in a file in <paramref name="directory"/>.</summary>
-    public OpenRgbLookFile(string directory) {
+    // Under _gate. The looks as this keeps them - the file's as last read, with every save and removal
+    // since - or null until the file is first read; the text the file holds as far as this knows; when
+    // the file was last written; and when a line was last logged, with the lines left out since.
+    private SortedDictionary<string, Galahad2RingLook>? _looks;
+    private string? _written;
+    private long? _lastWriteMilliseconds;
+    private long? _lastLineMilliseconds;
+    private int _linesLeftOut;
+
+    /// <summary>Keep the looks in a file in <paramref name="directory"/>, timing writes and log lines by <paramref name="clock"/>.</summary>
+    public OpenRgbLookFile(string directory, IDeviceCallClock clock) {
         _directory = directory ?? throw new ArgumentNullException(nameof(directory));
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _path = Path.Combine(directory, FileName);
     }
 
     /// <summary>The file beside the plugin's log, under the local application data of the account that runs FanControl.</summary>
-    public static OpenRgbLookFile Machine => new OpenRgbLookFile(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi"));
+    public static OpenRgbLookFile Machine => new OpenRgbLookFile(
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi"),
+        StopwatchDeviceCallClock.Instance);
 
     /// <summary>The file the looks are kept in.</summary>
     public string FilePath => _path;
 
-    /// <summary>Every saved look, by cooler id; empty when there is none or the file cannot be used (logged).</summary>
+    /// <summary>
+    /// Every saved look, by cooler id, read from the file again after writing any save still kept; empty
+    /// when there is none or the file cannot be used (logged).
+    /// </summary>
     public IReadOnlyDictionary<string, Galahad2RingLook> Load(ILog log) {
         if (log is null) {
             throw new ArgumentNullException(nameof(log));
         }
 
         lock (_gate) {
-            return Read(log);
+            WriteKept(log);
+            IReadOnlyDictionary<string, Galahad2RingLook> looks = Read(log);
+            _ = Remember(looks);
+            return looks;
         }
     }
 
@@ -72,10 +102,9 @@ internal sealed class OpenRgbLookFile {
         }
 
         lock (_gate) {
-            var looks = new SortedDictionary<string, Galahad2RingLook>(Read(log).ToDictionary(e => e.Key, e => e.Value), StringComparer.Ordinal) {
-                [id] = look,
-            };
-            Write(looks, log, "the screen ring's " + look.Mode + " look for " + id + " is saved in ", "the screen ring's look for " + id + " could not be saved to ");
+            SortedDictionary<string, Galahad2RingLook> looks = Looks(log);
+            looks[id] = look;
+            WriteWhenDue(looks, log, "the screen ring's " + look.Mode + " look for " + id + " is saved in ", "the screen ring's look for " + id + " could not be saved to ");
         }
     }
 
@@ -93,13 +122,24 @@ internal sealed class OpenRgbLookFile {
         }
 
         lock (_gate) {
-            var looks = new SortedDictionary<string, Galahad2RingLook>(Read(log).ToDictionary(e => e.Key, e => e.Value), StringComparer.Ordinal);
+            SortedDictionary<string, Galahad2RingLook> looks = Looks(log);
             if (!looks.Remove(id)) {
-                log.Write("OpenRGB: no screen ring look was saved for " + id + "; L-Connect's look is replayed at the next start");
+                Note(log, "OpenRGB: no screen ring look was saved for " + id + "; L-Connect's look is replayed at the next start");
                 return;
             }
 
-            Write(looks, log, "the screen ring's look for " + id + " is forgotten, so L-Connect's is replayed at the next start: ", "the screen ring's look for " + id + " could not be forgotten in ");
+            WriteWhenDue(looks, log, "the screen ring's look for " + id + " is forgotten, so L-Connect's is replayed at the next start: ", "the screen ring's look for " + id + " could not be forgotten in ");
+        }
+    }
+
+    /// <summary>Write any save still kept, however recently the file was written; a failure is logged.</summary>
+    public void Flush(ILog log) {
+        if (log is null) {
+            throw new ArgumentNullException(nameof(log));
+        }
+
+        lock (_gate) {
+            WriteKept(log);
         }
     }
 
@@ -158,22 +198,82 @@ internal sealed class OpenRgbLookFile {
         return looks;
     }
 
+    // Caller holds _gate. The looks as this keeps them, reading the file the first time.
+    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _looks ?? Remember(Read(log));
+
+    // Caller holds _gate. What was read is what the file holds now.
+    private SortedDictionary<string, Galahad2RingLook> Remember(IReadOnlyDictionary<string, Galahad2RingLook> read) {
+        var looks = new SortedDictionary<string, Galahad2RingLook>(read.ToDictionary(e => e.Key, e => e.Value), StringComparer.Ordinal);
+        _looks = looks;
+        _written = Format(looks);
+        return looks;
+    }
+
+    // Caller holds _gate. Write the looks unless the file holds them already, or was written too
+    // recently, in which case they are kept for a later write.
+    private void WriteWhenDue(SortedDictionary<string, Galahad2RingLook> looks, ILog log, string written, string failed) {
+        string text = Format(looks);
+        if (text == _written) {
+            return;
+        }
+
+        long now = _clock.NowMilliseconds;
+        if (_lastWriteMilliseconds is long last && now - last < MinimumWriteGapMilliseconds) {
+            return;
+        }
+
+        Write(text, now, log, written, failed);
+    }
+
+    // Caller holds _gate. Write the looks kept since the last write, if any.
+    private void WriteKept(ILog log) {
+        if (_looks is null) {
+            return;
+        }
+
+        string text = Format(_looks);
+        if (text == _written) {
+            return;
+        }
+
+        _lastLineMilliseconds = null;
+        Write(text, _clock.NowMilliseconds, log, "the screen ring looks saved meanwhile are written to ", "the screen ring looks saved meanwhile could not be written to ");
+    }
+
     // Caller holds _gate. The whole file to a temporary one, then swapped in; each message ends with the path.
-    private void Write(SortedDictionary<string, Galahad2RingLook> looks, ILog log, string written, string failed) {
+    private void Write(string text, long now, ILog log, string written, string failed) {
+        _lastWriteMilliseconds = now;
         string temporary = _path + ".tmp";
         try {
             Directory.CreateDirectory(_directory);
-            File.WriteAllText(temporary, Format(looks), new UTF8Encoding(false));
+            File.WriteAllText(temporary, text, new UTF8Encoding(false));
             if (File.Exists(_path)) {
                 File.Replace(temporary, _path, null);
             } else {
                 File.Move(temporary, _path);
             }
 
-            log.Write("OpenRGB: " + written + _path);
+            _written = text;
+            Note(log, "OpenRGB: " + written + _path);
         } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
-            log.Write("OpenRGB: " + failed + _path + ": " + ex.Message);
+            Note(log, "OpenRGB: " + failed + _path + ": " + ex.Message);
         }
+    }
+
+    // Caller holds _gate. A line about a save, unless one was logged too recently; the next one logged
+    // says how many were left out.
+    private void Note(ILog log, string line) {
+        long now = _clock.NowMilliseconds;
+        if (_lastLineMilliseconds is long last && now - last < MinimumLineGapMilliseconds) {
+            _linesLeftOut++;
+            return;
+        }
+
+        _lastLineMilliseconds = now;
+        log.Write(_linesLeftOut == 0
+            ? line
+            : line + " (" + _linesLeftOut.ToString(CultureInfo.InvariantCulture) + " earlier line(s) about saved looks left out)");
+        _linesLeftOut = 0;
     }
 
     // Caller holds _gate.

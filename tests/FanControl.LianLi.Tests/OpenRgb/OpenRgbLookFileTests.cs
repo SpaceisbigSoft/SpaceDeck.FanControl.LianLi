@@ -16,6 +16,7 @@ public sealed class OpenRgbLookFileTests : IDisposable {
 
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "lianli-openrgb-" + Guid.NewGuid().ToString("N"));
     private readonly FakeLogger _log = new FakeLogger();
+    private readonly FakeDeviceCallClock _clock = new FakeDeviceCallClock();
 
     public void Dispose() {
         if (Directory.Exists(_directory)) {
@@ -27,7 +28,7 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         }
     }
 
-    private OpenRgbLookFile Looks() => new OpenRgbLookFile(_directory);
+    private OpenRgbLookFile Looks() => new OpenRgbLookFile(_directory, new FakeDeviceCallClock());
 
     private void WriteText(string text) {
         Directory.CreateDirectory(_directory);
@@ -177,6 +178,82 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         Assert.Equal(new[] { "LianLi/0" }, Looks().Load(_log).Keys);
     }
 
+    private Galahad2RingLook SavedLook() => new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(new FakeLogger())["LianLi/0"];
+
+    // Any program on the PC can send SAVEMODE as fast as it likes: a save that changes nothing writes
+    // nothing and says nothing.
+    [Fact]
+    public void ASaveThatChangesNothing_WritesNothing_AndLogsNothing() {
+        var looks = new OpenRgbLookFile(_directory, _clock);
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+        File.Delete(looks.FilePath);
+
+        _clock.NowMilliseconds += OpenRgbLookFile.MinimumLineGapMilliseconds;
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+        looks.Flush(_log);
+
+        Assert.False(File.Exists(looks.FilePath));
+        Assert.Single(_log.Messages);
+    }
+
+    // Saves closer together than the write gap are kept, the newest written by the next save that is
+    // due, by Load, or by Flush.
+    [Fact]
+    public void SavesCloserThanTheWriteGap_AreKept_AndTheNewestWrittenLater() {
+        var looks = new OpenRgbLookFile(_directory, _clock);
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(1, 0, 0)), _log);
+        _clock.NowMilliseconds = OpenRgbLookFile.MinimumWriteGapMilliseconds - 1;
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(2, 0, 0)), _log);
+        Assert.Equal(new RgbColor(1, 0, 0), SavedLook().Colors[0]);
+
+        _clock.NowMilliseconds = OpenRgbLookFile.MinimumWriteGapMilliseconds;
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(3, 0, 0)), _log);
+        Assert.Equal(new RgbColor(3, 0, 0), SavedLook().Colors[0]);
+
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(4, 0, 0)), _log);
+        Assert.Equal(new RgbColor(4, 0, 0), looks.Load(_log)["LianLi/0"].Colors[0]);
+        Assert.Equal(new RgbColor(4, 0, 0), SavedLook().Colors[0]);
+
+        looks.Remove("LianLi/0", _log);
+        Assert.Equal(new RgbColor(4, 0, 0), SavedLook().Colors[0]);
+        looks.Flush(_log);
+        Assert.False(new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(_log).ContainsKey("LianLi/0"));
+        Assert.Equal("OpenRGB: the screen ring looks saved meanwhile are written to " + looks.FilePath, _log.Messages[^1]);
+    }
+
+    // A save is logged at most once a minute, the next line saying how many were left out.
+    [Fact]
+    public void SaveLines_AreLoggedAtMostOnceAMinute_CountingThoseLeftOut() {
+        var looks = new OpenRgbLookFile(_directory, _clock);
+        for (int i = 0; i < 4; i++) {
+            looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor((byte)i, 0, 0)), _log);
+            _clock.NowMilliseconds += OpenRgbLookFile.MinimumWriteGapMilliseconds;
+        }
+
+        looks.Remove("LianLi/2", _log);
+        _clock.NowMilliseconds = OpenRgbLookFile.MinimumLineGapMilliseconds;
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+
+        Assert.Equal(
+            new[] {
+                "OpenRGB: the screen ring's Direct look for LianLi/0 is saved in " + looks.FilePath,
+                "OpenRGB: the screen ring's Direct look for LianLi/0 is saved in " + looks.FilePath + " (4 earlier line(s) about saved looks left out)",
+            },
+            _log.Messages);
+        Assert.Equal(Red, SavedLook().Colors[0]);
+    }
+
+    [Fact]
+    public void Flush_WithNothingKept_WritesNothing() {
+        var looks = new OpenRgbLookFile(_directory, _clock);
+        looks.Flush(_log);
+        Assert.Empty(looks.Load(_log));
+        looks.Flush(_log);
+
+        Assert.False(File.Exists(looks.FilePath));
+        Assert.Empty(_log.Messages);
+    }
+
     [Fact]
     public void Machine_IsBesideThePluginLog()
         => Assert.Equal(
@@ -185,7 +262,9 @@ public sealed class OpenRgbLookFileTests : IDisposable {
 
     [Fact]
     public void MissingArguments_AreRejected() {
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbLookFile(null!));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbLookFile(null!, _clock));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbLookFile(_directory, null!));
+        Assert.Throws<ArgumentNullException>(() => Looks().Flush(null!));
         Assert.Throws<ArgumentNullException>(() => Looks().Load(null!));
         Assert.Throws<ArgumentNullException>(() => Looks().Save(null!, Galahad2RingLook.DirectOf(Red), _log));
         Assert.Throws<ArgumentNullException>(() => Looks().Save("a", null!, _log));

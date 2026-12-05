@@ -13,7 +13,7 @@ namespace FanControl.LianLi.Tests.OpenRgb;
 public class OpenRgbHostingTests {
     private readonly FakeLoopbackListenerApi _api = new FakeLoopbackListenerApi();
     private readonly FakeLogger _log = new FakeLogger();
-    private readonly OpenRgbLookFile _looks = new OpenRgbLookFile(Path.Combine(Path.GetTempPath(), "lianli-openrgb-hosting-" + Guid.NewGuid().ToString("N")));
+    private readonly OpenRgbLookFile _looks = new OpenRgbLookFile(Path.Combine(Path.GetTempPath(), "lianli-openrgb-hosting-" + Guid.NewGuid().ToString("N")), new FakeDeviceCallClock());
 
     private OpenRgbHosting NewHosting() => new OpenRgbHosting(_api, _looks, new FakeDeviceCallClock(), _log);
 

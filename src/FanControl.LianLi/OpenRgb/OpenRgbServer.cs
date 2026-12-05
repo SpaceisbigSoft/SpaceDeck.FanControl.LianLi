@@ -129,7 +129,10 @@ internal sealed class OpenRgbServer : IDisposable {
         }
     }
 
-    /// <summary>Close the listener and every client, and wait a bounded time for their threads. Idempotent.</summary>
+    /// <summary>
+    /// Close the listener and every client, wait a bounded time for their threads, and write any ring
+    /// look a client saved that is still kept for a later write. Idempotent.
+    /// </summary>
     public void Dispose() {
         if (Interlocked.Exchange(ref _stopSignalled, 1) == 1) {
             return;
@@ -154,6 +157,8 @@ internal sealed class OpenRgbServer : IDisposable {
         if (!stopped) {
             _log.Write("OpenRGB: a thread of the SDK server was still running at Close; it stops when its socket call returns");
         }
+
+        _looks.Flush(_log);
     }
 
     // The first byte of a packet, waited for as long as the client likes; false when the client has

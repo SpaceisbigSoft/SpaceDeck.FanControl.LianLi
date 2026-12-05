@@ -41,7 +41,7 @@ public sealed class LianLiPluginOpenRgbTests : IDisposable {
         }
     }
 
-    private OpenRgbLookFile Looks => new OpenRgbLookFile(_plugin);
+    private OpenRgbLookFile Looks => new OpenRgbLookFile(_plugin, new FakeDeviceCallClock());
 
     private LianLiPlugin NewPlugin()
         => new LianLiPlugin(
