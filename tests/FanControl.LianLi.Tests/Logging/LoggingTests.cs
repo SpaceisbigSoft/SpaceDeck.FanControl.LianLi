@@ -49,6 +49,38 @@ public class LoggingTests {
         }
     }
 
+    // As SYSTEM the temp directory is C:\Windows\Temp, where any user can create files: a logger with
+    // no fallback whose folder cannot be created logs nowhere, and never throws.
+    [Fact]
+    public void FileLogger_WithNoFallback_LogsNowhere_WhenItsFolderCannotBeCreated() {
+        string file = Path.GetTempFileName();
+        try {
+            string directory = Path.Combine(file, "FanControl.LianLi");
+            var logger = new FileLogger(directory, 1024, fallbackDirectory: null);
+
+            logger.Write("lost");
+
+            Assert.Equal(Path.Combine(directory, "plugin.log"), logger.FilePath);
+            Assert.False(File.Exists(logger.FilePath));
+        } finally {
+            File.Delete(file);
+        }
+    }
+
+    // A service account's profile is under the Windows folder (SYSTEM's in System32\config, LocalService's
+    // and NetworkService's in ServiceProfiles); only a user's own gets the temp directory to fall back to.
+    [Fact]
+    public void FileLogger_FallsBackToTemp_OnlyOutsideAServiceAccountsProfile() {
+        string windows = Path.Combine(Path.GetTempPath(), "Windows");
+        string temp = Path.Combine(windows, "Temp");
+
+        Assert.Null(FileLogger.FallbackDirectory(Path.Combine(windows, "System32", "config", "systemprofile", "AppData", "Local"), windows, temp));
+        Assert.Null(FileLogger.FallbackDirectory(Path.Combine(windows, "ServiceProfiles", "LocalService", "AppData", "Local"), windows + Path.DirectorySeparatorChar, temp));
+        Assert.Equal(temp, FileLogger.FallbackDirectory(Path.Combine(Path.GetTempPath(), "Users", "someone", "AppData", "Local"), windows, temp));
+        Assert.Equal(temp, FileLogger.FallbackDirectory(windows + "Old", windows, temp));
+        Assert.Equal(temp, FileLogger.FallbackDirectory(Path.Combine(windows, "x"), string.Empty, temp));
+    }
+
     [Fact]
     public void FileLogger_WriteFailure_NeverThrows() {
         // The log "file" is a directory, so every append fails; the logger must swallow it.

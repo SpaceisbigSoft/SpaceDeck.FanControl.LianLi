@@ -7,7 +7,9 @@ namespace FanControl.LianLi.Logging;
 /// <summary>
 /// Crash-safe file logger. Writes timestamped lines to
 /// <c>%LOCALAPPDATA%\FanControl.LianLi\plugin.log</c>, falling back to the
-/// system temp directory if that location cannot be created. Every operation
+/// user's temp directory if that location cannot be created - but never for a service account such
+/// as SYSTEM, whose temp directory is one every user can write to (see <see cref="FallbackDirectory"/>);
+/// it then logs nothing rather than log there. Every operation
 /// is guarded so that logging can never throw into the caller. The file is kept to
 /// a bounded size: once it passes the limit it becomes <c>plugin.log.1</c>
 /// (replacing the one before) and a fresh file starts, so a machine that runs for
@@ -30,8 +32,13 @@ internal sealed class FileLogger : ILog {
     private bool _rotationFailed;
 
     public FileLogger()
-        : this(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi")) {
+        : this(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi"),
+            DefaultMaximumBytes,
+            FallbackDirectory(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Path.GetTempPath())) {
     }
 
     /// <summary>Log to <c>plugin.log</c> in <paramref name="directory"/>, or in TEMP if it cannot be created.</summary>
@@ -40,7 +47,15 @@ internal sealed class FileLogger : ILog {
     }
 
     /// <summary>As <see cref="FileLogger(string)"/>, rotating once the file passes <paramref name="maximumBytes"/>.</summary>
-    internal FileLogger(string directory, long maximumBytes) {
+    internal FileLogger(string directory, long maximumBytes)
+        : this(directory, maximumBytes, Path.GetTempPath()) {
+    }
+
+    /// <summary>
+    /// As <see cref="FileLogger(string, long)"/>, logging in <paramref name="fallbackDirectory"/> when
+    /// <paramref name="directory"/> cannot be created, or nowhere when that is null.
+    /// </summary>
+    internal FileLogger(string directory, long maximumBytes, string? fallbackDirectory) {
         if (maximumBytes <= 0) {
             throw new ArgumentOutOfRangeException(nameof(maximumBytes));
         }
@@ -50,12 +65,28 @@ internal sealed class FileLogger : ILog {
         try {
             Directory.CreateDirectory(dir);
         }
-#pragma warning disable CA1031 // logging must never throw: any failure falls back to TEMP
+#pragma warning disable CA1031 // logging must never throw: any failure falls back, or leaves every write to fail quietly
         catch (Exception) {
-            dir = Path.GetTempPath();
+            dir = fallbackDirectory ?? directory;
         }
 #pragma warning restore CA1031
         _filePath = Path.Combine(dir, "plugin.log");
+    }
+
+    /// <summary>
+    /// Where to log when the plugin's own folder cannot be created: <paramref name="temporaryDirectory"/>,
+    /// unless <paramref name="localApplicationData"/> is under <paramref name="windowsDirectory"/>. That is
+    /// a service account's profile (<c>System32\config\systemprofile</c> for SYSTEM, <c>ServiceProfiles</c>
+    /// for LocalService and NetworkService), whose temp directory is the shared <c>C:\Windows\Temp</c>, where
+    /// any user can create files: a SYSTEM log there could be read, or its rotation's delete and move
+    /// redirected, by a standard user. So a service account gets null, and logs nothing instead.
+    /// </summary>
+    internal static string? FallbackDirectory(string localApplicationData, string windowsDirectory, string temporaryDirectory) {
+        bool serviceAccount = windowsDirectory.Length > 0
+            && localApplicationData.StartsWith(
+                windowsDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
+        return serviceAccount ? null : temporaryDirectory;
     }
 
     /// <summary>The resolved path the logger appends to (for diagnostics/tests).</summary>
