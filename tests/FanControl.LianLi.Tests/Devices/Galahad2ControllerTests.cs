@@ -1078,6 +1078,81 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
         Assert.Equal(1, replays);
     }
+
+    // Any local program can send the L-Connect mode as often as it likes: hand-backs are replayed at
+    // most once a second, those in between folded into one, and the log says so once per change of
+    // owner, not once per hand-back.
+    [Fact]
+    public void HandBacks_AreReplayedAtMostOnceASecond_AndLoggedOncePerChangeOfOwner() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return true;
+        });
+        for (int i = 0; i < 50; i++) {
+            handoff.HandBackToLConnect();
+            controller.ApplyPending();
+        }
+
+        Assert.Equal(1, replays);
+
+        handoff.HandBackToLConnect();
+        clock.Advance(TimeSpan.FromMilliseconds(999));
+        controller.ApplyPending();
+        controller.ApplyPending();
+        Assert.Equal(1, replays);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        controller.ApplyPending();
+        controller.ApplyPending();
+        Assert.Equal(2, replays);
+        Assert.Single(logger.Messages, m => m == "G0: the screen ring is handed back to L-Connect's look");
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        handoff.OfferLook(Effect(1));
+        controller.ApplyPending();
+        Assert.Single(RingWrites(transport));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        handoff.HandBackToLConnect();
+        controller.ApplyPending();
+        Assert.Equal(2, logger.Messages.Count(m => m == "G0: the screen ring is handed back to L-Connect's look"));
+    }
+
+    // The replay writes the ring's effect again, so a hand-back waits a second after the last effect,
+    // as another effect would, and an effect waits a second after a hand-back.
+    [Fact]
+    public void AHandBack_WaitsASecondAfterTheLastEffect_AndAnEffectASecondAfterAHandBack() {
+        var (controller, transport, clock, handoff, _) = NewScreen();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return true;
+        });
+        handoff.OfferLook(Effect(1));
+        controller.ApplyPending();
+        handoff.HandBackToLConnect();
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        controller.ApplyPending();
+        controller.ApplyPending();
+        Assert.Equal(0, replays);
+        Assert.True(handoff.TakeHandBack());
+
+        handoff.HandBackToLConnect();
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        controller.ApplyPending();
+        controller.ApplyPending();
+        Assert.Equal(1, replays);
+
+        transport.Clear();
+        handoff.OfferLook(Effect(2));
+        clock.Advance(TimeSpan.FromMilliseconds(999));
+        controller.ApplyPending();
+        Assert.Empty(RingWrites(transport));
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        controller.ApplyPending();
+        Assert.Single(RingWrites(transport));
+    }
 #endif
     // The HydroShift LCD RGB's fan duty is rescaled as L-Connect rescales it; its pump is not.
     [Fact]
