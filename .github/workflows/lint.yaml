@@ -56,9 +56,13 @@ jobs:
               uses: actions/checkout@v7.0.1
 
             - name: Install actionlint
+              # The tarball is checked against the SHA-256 the actionlint release publishes
+              # (actionlint_1.7.7_checksums.txt) before anything in it runs.
               run: |
                   cd /tmp
-                  curl -sSfL --retry 5 --retry-delay 3 --retry-all-errors https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz | tar xz actionlint
+                  curl -sSfL --retry 5 --retry-delay 3 --retry-all-errors -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+                  echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint.tar.gz" | sha256sum --check --strict
+                  tar xzf actionlint.tar.gz actionlint
                   sudo mv actionlint /usr/local/bin/actionlint
                   actionlint -version
 

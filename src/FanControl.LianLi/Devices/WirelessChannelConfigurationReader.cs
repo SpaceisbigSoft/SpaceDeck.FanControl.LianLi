@@ -14,13 +14,14 @@ namespace FanControl.LianLi.Devices;
 /// </summary>
 internal static class WirelessChannelConfigurationReader {
     /// <summary>
-    /// The saved channel (1-255) for the master at <paramref name="masterMacText"/>, or null when
-    /// there is no file, it is empty, or it holds 0 - which <c>RFController.Init</c> treats as "not
-    /// set". Throws <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/> when the
-    /// file cannot be read, and <see cref="FormatException"/> or <see cref="OverflowException"/> when it
-    /// does not hold a byte, as <c>Convert.ToByte</c> does in L-Connect.
+    /// The saved channel (1-255) for the master at <paramref name="masterMacText"/>, read through
+    /// <paramref name="documents"/>, or null when there is no file, it is empty, or it holds 0 - which
+    /// <c>RFController.Init</c> treats as "not set". Throws <see cref="IOException"/> or
+    /// <see cref="UnauthorizedAccessException"/> when the file cannot be read or is not trusted
+    /// (<see cref="LConnectDocumentGuard.Trust"/>), and <see cref="FormatException"/> or
+    /// <see cref="OverflowException"/> when it does not hold a byte, as <c>Convert.ToByte</c> does in L-Connect.
     /// </summary>
-    public static int? Read(string directory, string masterMacText) {
+    public static int? Read(string directory, string masterMacText, LConnectDocumentGuard documents) {
         if (directory is null) {
             throw new ArgumentNullException(nameof(directory));
         }
@@ -29,12 +30,16 @@ internal static class WirelessChannelConfigurationReader {
             throw new ArgumentNullException(nameof(masterMacText));
         }
 
+        if (documents is null) {
+            throw new ArgumentNullException(nameof(documents));
+        }
+
         string path = Path.Combine(directory, masterMacText + ".config");
-        if (!File.Exists(path)) {
+        if (!documents.FileExists(path)) {
             return null;
         }
 
-        string text = LConnectFile.ReadPlainText(path);
+        string text = documents.ReadPlainText(path);
         if (text.Length == 0) {
             return null;
         }

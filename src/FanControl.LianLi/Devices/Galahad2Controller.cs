@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Transport;
@@ -134,6 +135,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private DateTime? _lastEffectUtc;
     private DateTime? _lastDirectUtc;
     private bool _ringFailing;
+    private bool _ringHandedBack;          // the ring shows L-Connect's look, so the hand-back is logged once per change of owner
 #endif
 
     public Galahad2Controller(int index, IDeviceTransport transport, int productId, IClock clock, ILog log)
@@ -438,10 +440,11 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             }
 
             _frameTally.Sent(jpeg.Length, now, _clock.UtcNow);
-        }
-#pragma warning disable CA1031 // opt-in feature: a screen frame that cannot be written costs only that frame, never the duties or the status poll
-        catch (Exception ex) {
-#pragma warning restore CA1031
+        } catch (IOException ex) {
+            // A screen frame that cannot be written costs only that frame, never the duties or the
+            // status poll. Only a transfer that failed is dropped here - the transports report every
+            // one as an IOException, and fault their handle for the reopen themselves; anything else
+            // is a bug, and reaches the controller loop's per-controller catch.
             if (!_framesFailing) {
                 _framesFailing = true;
                 _log.Write(string.Format(
@@ -497,25 +500,36 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // newest. Like a frame, it waits while the cooler is off the bus, and a write that fails costs only
     // that look and is logged once until one is sent again. A ring handed back to L-Connect has its
     // look replayed as after a reconnect - by the next tick's replay, which the Lighting build
-    // registered and which shows L-Connect's look now that the handoff holds none of OpenRGB's.
+    // registered and which shows L-Connect's look now that the handoff holds none of OpenRGB's. That
+    // replay writes the ring's effect again, so a hand-back is paced like an effect: one taken less than
+    // a second after the last effect or hand-back stays waiting in the handoff, where any number of
+    // hand-backs meanwhile are one, so a client sending nothing but hand-backs costs one replay a second.
     private void SendRingLook() {
-        if (_handoff is not null && _handoff.TakeHandBack()) {
-            _reconnectReplay.Owe();
-            _log.Write(string.Format(CultureInfo.InvariantCulture, "G{0}: the screen ring is handed back to L-Connect's look", _index));
+        if (_handoff is null) {
+            return;
         }
 
-        if (_handoff is null || _transport.IsFaulted || _handoff.PeekLook() is not Galahad2RingLook look) {
+        DateTime now = _clock.UtcNow;
+        if (!IsWithin(_lastEffectUtc, now, MinimumEffectGap) && _handoff.TakeHandBack()) {
+            _lastEffectUtc = now;
+            _reconnectReplay.Owe();
+            if (!_ringHandedBack) {
+                _ringHandedBack = true;
+                _log.Write(string.Format(CultureInfo.InvariantCulture, "G{0}: the screen ring is handed back to L-Connect's look", _index));
+            }
+        }
+
+        if (_transport.IsFaulted || _handoff.PeekLook() is not Galahad2RingLook look) {
             return;
         }
 
         bool direct = look.Mode == Galahad2RingMode.Direct;
-        DateTime now = _clock.UtcNow;
-        DateTime? last = direct ? _lastDirectUtc : _lastEffectUtc;
-        if (last is DateTime then && ClockSpan.Since(now, then) < (direct ? MinimumDirectGap : MinimumEffectGap)) {
+        if (IsWithin(direct ? _lastDirectUtc : _lastEffectUtc, now, direct ? MinimumDirectGap : MinimumEffectGap)) {
             return;
         }
 
         _handoff.Taken(look);
+        _ringHandedBack = false;
         if (direct) {
             _lastDirectUtc = now;
         } else {
@@ -526,10 +540,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             foreach (byte[] packet in Galahad2RingEncoder.Encode(look)) {
                 _transport.Write(packet);
             }
-        }
-#pragma warning disable CA1031 // opt-in feature: a ring look that cannot be written costs only that look, never the duties or the status poll
-        catch (Exception ex) {
-#pragma warning restore CA1031
+        } catch (IOException ex) {
+            // A ring look that cannot be written costs only that look, never the duties or the status
+            // poll; as for a screen frame, only a transfer that failed (an IOException) is dropped here.
             if (!_ringFailing) {
                 _ringFailing = true;
                 _log.Write(string.Format(
@@ -548,6 +561,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _log.Write(string.Format(CultureInfo.InvariantCulture, "G{0}: the screen ring's looks are sent again", _index));
         }
     }
+
+    // Whether less than gap has passed since last; never when there is no last, or the clock went back.
+    private static bool IsWithin(DateTime? last, DateTime now, TimeSpan gap)
+        => last is DateTime then && ClockSpan.Since(now, then) < gap;
 
 #endif
     // The first read always goes ahead, so a slow write never costs the poll its answer; every later

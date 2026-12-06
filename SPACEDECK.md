@@ -23,6 +23,9 @@ general fix back upstream.
 - It also sends its readings to SpaceDeck's collector when one is installed (see "Readings into SpaceDeck").
 - The plugin type stays `FanControl.LianLi.Plugin.LianLiPlugin`, so the plugin's copy guard sees this build and an
   upstream build as copies of one plugin and lets only one of them drive the devices (the higher version: this one).
+- In the code, the fork adds two folders to the Plugin layer, `OpenRgb/` and `SpaceDeck/`, and three Transport
+  adapters for their pipes, service query and socket (`WindowsNamedPipeApi`, `WindowsServiceControlApi`,
+  `WindowsLoopbackListenerApi`). `AGENTS.md` and `.claude/rules/dotnet-architecture.md` describe where they sit.
 
 ## The Galahad II LCD's pump follows the motherboard header
 
@@ -70,7 +73,9 @@ plugin never reaches a device for it. FanControl, through the plugin, does all f
 - **How each end checks the other.** The plugin connects as a write-only client at the identification level, so the
   collector can see who it is but never act as it, and before writing anything checks that the pipe's server
   (`GetNamedPipeServerProcessId`) is the `SpaceDeckCollector` service's own process (`QueryServiceStatusEx`, asking
-  only for the query-status right); any other server is disconnected without a word. The collector, for its part,
+  only for the query-status right), asked both before the connect and again after it, so a service that stopped in
+  between cannot have left its process id to another program's pipe; any other server is disconnected without a
+  word. The collector, for its part,
   checks that the client is `FanControl.exe` or `FanControl.Service.exe` in a folder only administrators can write
   to, and disconnects anything that breaks its rules, which the plugin keeps to in one place each (`SpaceDeckText`
   for ids and names, `SpaceDeckDeviceGrouping` for the devices, `SpaceDeckPipeEncoder` for the lines).
@@ -101,7 +106,7 @@ are a JPEG's.
 - **Where.** The local pipe `\\.\pipe\SpaceDeck.Screen`, hosted by the collector's service, in the binary framing of
   SpaceDeck's `docs/SCREEN-PIPE.md`. The plugin connects from a thread of its own (`SpaceDeckScreenClient`) as a
   read-only client at the identification level, checks that the server is the `SpaceDeckCollector` service's process
-  before reading anything, and connects with the publisher's timing (250 ms, then a gap doubling from one second to
+  (asked before the connect and again after it, as the publisher does) before reading anything, and connects with the publisher's timing (250 ms, then a gap doubling from one second to
   thirty). Nothing is ever written to it. It starts only when the readings are sent and a Vision LCD is registered,
   and it has the publisher's off switch: no `SpaceDeckCollector` service, one log line, nothing more.
 - **What is checked.** Every message (`SpaceDeckScreenDecoder`): the `SDSF` magic, version 1, kind 1, an id of 1 to
@@ -157,7 +162,8 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   ring back to the look L-Connect saved for it. L-Connect saves the LCD coolers' looks under their model name
   (`Galahad2LCD`, `Galahad2LCDV2`), not their device path, and since v1.1.47 the reader finds them there. The plugin forgets the OpenRGB look, and the cooler's worker replays
   L-Connect's lighting as it does after a reconnect (on its next tick; the log says `G<n>: the screen ring is handed
-  back to L-Connect's look`). "Save to device" on it also removes the cooler's entry from `openrgb-looks.json`, so
+  back to L-Connect's look`, once each time the ring changes hands). The replay rewrites the ring's effect, so it is
+  paced like one: at most once a second, any hand-backs in between folded into one. "Save to device" on it also removes the cooler's entry from `openrgb-looks.json`, so
   L-Connect's look stays after FanControl restarts; without saving, a restart shows the saved OpenRGB look again. When
   L-Connect saved no ring look for the cooler (or one that follows a live sensor), the ring keeps what it shows.
 - **How a command reaches the ring.** Nothing a client sends is written to the cooler as it is: a command only
@@ -170,7 +176,9 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   `remembered-controllers.json` in `%LOCALAPPDATA%\FanControl.LianLi` (or the SYSTEM profile's, when FanControl
   runs as its service). A saved look - and, until FanControl restarts, the last look set through OpenRGB - is shown
   again at each start and after every reconnect instead of L-Connect's saved ring; L-Connect's fan light is still
-  replayed. A file that is missing, locked or corrupt is logged and L-Connect's ring is replayed as before.
+  replayed. A file that is missing, locked or corrupt is logged and L-Connect's ring is replayed as before. A save
+  that changes nothing writes nothing; the file is written at most once every two seconds (a save that comes sooner
+  is kept and written by the next one, or when the server stops), and saving is logged at most once a minute.
 - **Protocol.** The server speaks SDK protocol versions 0 to 6, agreeing on the lower of the client's and 6, and
   describes the controller in the layout of the agreed version (checked field by field against lian-li-linux's
   server). It answers REQUEST_CONTROLLER_COUNT, REQUEST_CONTROLLER_DATA (in the version the request asks for),
@@ -185,12 +193,16 @@ LEDs. The port is 6743, not OpenRGB's own 6742, so OpenRGB's own SDK server can 
   connects), a packet is at most 64 KiB and must arrive whole within 10 seconds of its first byte, and every packet
   must decode exactly - its size fields, no bytes left over, a controller, zone, LED and mode the ring has, the
   mode's own name, colour mode, colour count and direction. Anything else closes that client; each kind of failure
-  is logged once per server. An idle client stays connected, as OpenRGB's clients do.
+  is logged once per server. A client must send its first packet within 10 seconds of connecting (OpenRGB sends one
+  at once); after that an idle client stays connected, as OpenRGB's clients do. The names clients give are logged for
+  the first 8 clients per server only. A connection that fails before it is accepted is logged once and costs only
+  itself: the listener waits 250 ms and listens on.
 
 In the code: the OpenRGB types are in `src/FanControl.LianLi/OpenRgb/` (namespace `FanControl.LianLi.OpenRgb`,
 Plugin layer); the sockets are the Transport adapter `WindowsLoopbackListenerApi`, behind `ILoopbackListenerApi`.
-The server's threads are threads the plugin starts itself, and the ring write is guarded in `Galahad2Controller`
-like the opt-in lighting path, a failure costing only that look.
+The server's threads are threads the plugin starts itself. In `Galahad2Controller` a ring look (or a screen frame)
+whose write fails with an `IOException`, the transports' one type for a failed transfer, costs only that look and
+is logged once until one is sent; any other exception reaches the controller loop's per-controller catch.
 
 ## Building
 
@@ -198,7 +210,24 @@ The `SpaceDeck build` workflow (`.github/workflows/spacedeck.yaml`) runs on ever
 the standard and Lighting test suites with upstream's full-coverage gate, then the shipped DLL as a zip with this
 file, the licence and the third-party notices. It never publishes a release.
 
+- **Tests and the shipped DLL run apart.** The tests run in one job; the DLL is built in a second job, on a fresh
+  runner, that restores only the plugin project. The test packages (xunit, coverlet, whose MSBuild tasks run during
+  the build) never run where the DLL SpaceDeck installs into a SYSTEM service is built.
+- **Actions are pinned by commit SHA**, with the release tag in a comment beside each, so a moved tag cannot change
+  what runs. Dependabot bumps both.
+- **Version.** `2.0.<run number>`. GitHub keeps the run number per workflow file: if `spacedeck.yaml` is ever renamed,
+  or deleted and re-created, it starts again at 1, so raise the minor then (`2.1.x`), or the new builds would rank
+  below copies already installed and the copy guard would leave the old one driving the devices.
+- Upstream's own workflows (`build.yaml`, `release.yaml`, `dependabot-auto-merge.yml`) are left as upstream has
+  them, apart from the checksum checks on the actionlint and gitleaks downloads in `lint.yaml` and `security.yaml`.
+
 ## Installing
+
+FanControl must be installed in a folder only administrators can write to, such as
+`C:\Program Files (x86)\FanControl`. FanControl's service runs every plugin as SYSTEM, so a Plugins folder a standard
+user can write to lets that user run code as SYSTEM, by dropping a DLL there. The plugin checks the Plugins folder's
+permissions once per start; when anyone but SYSTEM, Administrators and TrustedInstaller can change it, it logs a
+warning and renames and deletes nothing there (see `docs/deployment.md`).
 
 1. Close FanControl.
 2. Move any other copy of the plugin (for example `Plugins\FanControl.LianLi.Lighting.dll`) **out of FanControl's

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using FanControl.LianLi.Plugin;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
 using Xunit;
@@ -278,5 +280,46 @@ public class WindowsNativeApiTests {
             Assert.NotNull(late);
             return true;
         });
+    }
+
+    // NT SERVICE\TrustedInstaller owns the system directory on every Windows install.
+    [WindowsFact]
+    public void FileOwnerApi_ReadsTheOwnerOfTheSystemDirectory_WhichIsNoReparsePoint() {
+        Assert.Equal(FakeFileOwnerApi.TrustedInstallerSid, WindowsFileOwnerApi.Instance.OwnerOf(Environment.SystemDirectory));
+        Assert.False(WindowsFileOwnerApi.Instance.IsReparsePoint(Environment.SystemDirectory));
+    }
+
+    // The system directory's access list lets only the system and administrators change it: the
+    // trustees and masks read are the ones a Program Files folder is judged on.
+    [WindowsFact]
+    public void FileOwnerApi_ReadsTheAccessListOfTheSystemDirectory() {
+        IReadOnlyList<KeyValuePair<string, int>> allowed = WindowsFileOwnerApi.Instance.AllowedAccessOf(Environment.SystemDirectory);
+
+        Assert.Contains(allowed, entry => entry.Key == FakeFileOwnerApi.TrustedInstallerSid);
+        Assert.Contains(allowed, entry => entry.Key == FakeFileOwnerApi.AdministratorsSid);
+        Assert.Null(PluginFolderAccessDecision.ChangeableBy(allowed));
+    }
+
+    [WindowsFact]
+    public void FileOwnerApi_APathNothingIsOn_Fails() {
+        string nowhere = Path.Combine(Path.GetTempPath(), "lianli-nowhere-" + Guid.NewGuid().ToString("N"));
+
+        Assert.Throws<IOException>(() => WindowsFileOwnerApi.Instance.AllowedAccessOf(nowhere));
+        Assert.Throws<IOException>(() => WindowsFileOwnerApi.Instance.OwnerOf(nowhere));
+        Assert.Throws<FileNotFoundException>(() => WindowsFileOwnerApi.Instance.IsReparsePoint(nowhere));
+    }
+
+    // Whoever runs the tests owns a file they create: their own account, or Administrators when
+    // the run is elevated.
+    [WindowsFact]
+    public void FileOwnerApi_ReadsTheOwnerOfAFileTheTestCreated() {
+        string path = Path.Combine(Path.GetTempPath(), "lianli-owner-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllText(path, "x");
+        try {
+            Assert.StartsWith("S-1-5-", WindowsFileOwnerApi.Instance.OwnerOf(path), StringComparison.Ordinal);
+            Assert.False(WindowsFileOwnerApi.Instance.IsReparsePoint(path));
+        } finally {
+            File.Delete(path);
+        }
     }
 }

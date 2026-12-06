@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using FanControl.LianLi.Protocol;
@@ -47,33 +46,53 @@ internal static class LConnectConfigurationReader
     };
 
     /// <summary>
-    /// Read every controller's saved look from <paramref name="directory"/>. Returns an empty
-    /// list when the directory is absent (L-Connect not installed). A file that cannot be read or
-    /// parsed (<see cref="LConnectWirelessConfiguration.IsSettingsFault"/>) is handed to
-    /// <paramref name="skipped"/> with the reason and left out; any other fault propagates.
+    /// Read every controller's saved look from <paramref name="directory"/>, through
+    /// <paramref name="documents"/>. Returns an empty list when the directory is absent (L-Connect not
+    /// installed). A folder or file that is not trusted (<see cref="LConnectDocumentGuard.Trust"/>), or
+    /// a file that cannot be read or parsed (<see cref="LConnectWirelessConfiguration.IsSettingsFault"/>),
+    /// is handed to <paramref name="skipped"/> with the reason and left out; any other fault propagates.
     /// </summary>
-    public static IReadOnlyList<LConnectControllerConfiguration> Read(string directory, Action<string, Exception> skipped)
+    public static IReadOnlyList<LConnectControllerConfiguration> Read(
+        string directory, LConnectDocumentGuard documents, Action<string, Exception> skipped)
     {
+        if (documents is null)
+        {
+            throw new ArgumentNullException(nameof(documents));
+        }
+
         if (skipped is null)
         {
             throw new ArgumentNullException(nameof(skipped));
         }
 
-        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+        if (string.IsNullOrEmpty(directory) || !documents.DirectoryExists(directory))
         {
             return Array.Empty<LConnectControllerConfiguration>();
         }
 
         var builders = new Dictionary<string, Builder>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (string folder in Directory.GetDirectories(directory))
+        foreach (string folder in documents.Directories(directory))
         {
-            foreach (string file in Directory.GetFiles(folder, "*.0"))
+            // Any user can add a folder here; one not L-Connect's is skipped without being opened.
+            string[] files;
+            try
+            {
+                documents.Trust(folder);
+                files = documents.Files(folder, "*.0");
+            }
+            catch (Exception ex) when (LConnectWirelessConfiguration.IsSettingsFault(ex))
+            {
+                skipped(folder, ex);
+                continue;
+            }
+
+            foreach (string file in files)
             {
                 JsonValue root;
                 try
                 {
-                    root = LConnectFile.Read(file);
+                    root = documents.ReadJson(file);
                 }
                 catch (Exception ex) when (LConnectWirelessConfiguration.IsSettingsFault(ex))
                 {

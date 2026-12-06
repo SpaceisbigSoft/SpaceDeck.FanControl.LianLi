@@ -13,9 +13,9 @@ namespace FanControl.LianLi.Tests.OpenRgb;
 public class OpenRgbHostingTests {
     private readonly FakeLoopbackListenerApi _api = new FakeLoopbackListenerApi();
     private readonly FakeLogger _log = new FakeLogger();
-    private readonly OpenRgbLookFile _looks = new OpenRgbLookFile(Path.Combine(Path.GetTempPath(), "lianli-openrgb-hosting-" + Guid.NewGuid().ToString("N")));
+    private readonly OpenRgbLookFile _looks = new OpenRgbLookFile(Path.Combine(Path.GetTempPath(), "lianli-openrgb-hosting-" + Guid.NewGuid().ToString("N")), new FakeDeviceCallClock());
 
-    private OpenRgbHosting NewHosting() => new OpenRgbHosting(_api, _looks, new FakeDeviceCallClock(), _log);
+    private OpenRgbHosting NewHosting() => new OpenRgbHosting(_api, _looks, new FakeDeviceCallClock(), new FakeTransferDelay(), _log);
 
     [Fact]
     public void NoRing_StartsNoServer() {
@@ -41,10 +41,12 @@ public class OpenRgbHostingTests {
     [Fact]
     public void NullArguments_AreRejected() {
         var clock = new FakeDeviceCallClock();
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(null!, _looks, clock, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, null!, clock, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, _looks, null!, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, _looks, clock, null!));
+        var delay = new FakeTransferDelay();
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(null!, _looks, clock, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, null!, clock, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, _looks, null!, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, _looks, clock, null!, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbHosting(_api, _looks, clock, delay, null!));
         Assert.Throws<ArgumentNullException>(() => NewHosting().Start(null!, "v"));
     }
 }

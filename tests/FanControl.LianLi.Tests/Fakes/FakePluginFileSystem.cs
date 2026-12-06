@@ -6,8 +6,9 @@ using FanControl.LianLi.Plugin;
 
 namespace FanControl.LianLi.Tests.Fakes;
 
-// An in-memory folder: each file has a write time and the assembly name its metadata gives, and
-// any operation can be made to fail the way the real one does.
+// An in-memory folder: each file has a write time and the assembly name its metadata gives, its
+// access list is a Program Files folder's unless a test sets another, and any operation can be made
+// to fail the way the real one does.
 internal sealed class FakePluginFileSystem : IPluginFileSystem {
     private readonly Dictionary<string, (DateTime Written, string AssemblyName)> _files =
         new Dictionary<string, (DateTime, string)>(StringComparer.OrdinalIgnoreCase);
@@ -25,6 +26,17 @@ internal sealed class FakePluginFileSystem : IPluginFileSystem {
     public Exception? FindFailure { get; set; }
 
     public Exception? ReadFailure { get; set; }
+
+    public Exception? AccessFailure { get; set; }
+
+    public int AccessReads { get; private set; }
+
+    /// <summary>The access-allowed entries of every folder: SYSTEM and Administrators in full, Users read and execute.</summary>
+    public IReadOnlyList<KeyValuePair<string, int>> AllowedAccess { get; set; } = new[] {
+        new KeyValuePair<string, int>("S-1-5-18", 0x1F01FF),
+        new KeyValuePair<string, int>("S-1-5-32-544", 0x1F01FF),
+        new KeyValuePair<string, int>("S-1-5-32-545", 0x1200A9),
+    };
 
     public IReadOnlyCollection<string> Files => _files.Keys.ToArray();
 
@@ -67,6 +79,15 @@ internal sealed class FakePluginFileSystem : IPluginFileSystem {
                 && Path.GetFileName(path).StartsWith("FanControl", StringComparison.Ordinal)
                 && path.EndsWith(".dll.removed", StringComparison.OrdinalIgnoreCase))
             .ToArray();
+    }
+
+    public IReadOnlyList<KeyValuePair<string, int>> AllowedAccessOf(string directory) {
+        AccessReads++;
+        if (AccessFailure != null) {
+            throw AccessFailure;
+        }
+
+        return AllowedAccess;
     }
 
     public string AssemblyNameOf(string path) {

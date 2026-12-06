@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
+using FanControl.LianLi.Tests.Fakes;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -18,11 +19,14 @@ public sealed class LConnectConfigReaderTests : IDisposable
 
     private readonly string _root;
     private readonly List<string> _skipped = new List<string>();
+    private readonly FakeFileOwnerApi _owners = new FakeFileOwnerApi();
+    private readonly LConnectDocumentGuard _documents;
 
     public LConnectConfigReaderTests()
     {
         _root = Path.Combine(Path.GetTempPath(), "lianli-lconnect-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_root);
+        _documents = FakeFileOwnerApi.Guard(_root, _owners);
     }
 
     public void Dispose()
@@ -40,7 +44,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
     [Fact]
     public void Read_MissingDirectory_ReturnsEmpty()
     {
-        Assert.Empty(LConnectConfigurationReader.Read(Path.Combine(_root, "does-not-exist"), (file, ex) => _skipped.Add(file)));
+        Assert.Empty(LConnectConfigurationReader.Read(Path.Combine(_root, "does-not-exist"), _documents, (file, ex) => _skipped.Add(file)));
     }
 
     [Fact]
@@ -100,8 +104,40 @@ public sealed class LConnectConfigReaderTests : IDisposable
     }
 
     [Fact]
-    public void Read_RequiresACallbackForSkippedFiles()
-        => Assert.Throws<ArgumentNullException>(() => LConnectConfigurationReader.Read(_root, null!));
+    public void Read_RequiresACallbackForSkippedFiles_AndTheGuard()
+    {
+        Assert.Throws<ArgumentNullException>(() => LConnectConfigurationReader.Read(_root, _documents, null!));
+        Assert.Throws<ArgumentNullException>(() => LConnectConfigurationReader.Read(_root, null!, (file, ex) => _skipped.Add(file)));
+    }
+
+    // Any standard user can add a folder or a file under ProgramData's L-Connect directory, and the
+    // plugin may read it as SYSTEM: a folder or file someone else owns is skipped (a folder without
+    // being opened), and L-Connect's own looks are still read.
+    [Fact]
+    public void Read_SkipsAFolderOrFileNotOwnedBySystemOrAdministrators_AndReadsTheRest()
+    {
+        WriteGzip(CreateFolder("controller0"), "p0", PortJson(0, mode: 1, speed: 2, direction: 0, brightness: 3, "{\"R\":1,\"G\":2,\"B\":3}"));
+        string planted = CreateFolder("planted");
+        WriteGzip(planted, "p1", PortJson(1, mode: 1, speed: 2, direction: 0, brightness: 3, "{\"R\":4,\"G\":5,\"B\":6}"));
+        _owners.Owners[planted] = FakeFileOwnerApi.UserSid;
+        string inTrustedFolder = Path.Combine(_root, "controller0", "p2.0");
+        WriteGzip(CreateFolder("controller0"), "p2", PortJson(2, mode: 1, speed: 2, direction: 0, brightness: 3, "{\"R\":7,\"G\":8,\"B\":9}"));
+        _owners.Owners[inTrustedFolder] = FakeFileOwnerApi.UserSid;
+        var reasons = new List<Exception>();
+
+        LConnectControllerConfiguration configuration = Assert.Single(
+            LConnectConfigurationReader.Read(_root, _documents, (file, ex) =>
+            {
+                _skipped.Add(file);
+                reasons.Add(ex);
+            }));
+
+        Assert.Equal(new[] { 0 }, configuration.Ports.Select(port => port.Port));
+        Assert.Equal(new[] { inTrustedFolder, planted }, _skipped.OrderBy(path => path, StringComparer.Ordinal));
+        Assert.All(reasons, ex => Assert.IsType<UnauthorizedAccessException>(ex));
+        Assert.Contains(reasons, ex => ex.Message == planted + " is owned by " + FakeFileOwnerApi.UserSid
+            + ", not by SYSTEM, Administrators or TrustedInstaller, so L-Connect's settings in it are not trusted");
+    }
 
     // A DeviceID with no interface segment is searched only up to the interface class GUID, which
     // every HID path carries, so a short instance hash cannot fall through to a token that matches all.
@@ -504,7 +540,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
         """;
 
     private IReadOnlyList<LConnectControllerConfiguration> Read()
-        => LConnectConfigurationReader.Read(_root, (file, ex) => _skipped.Add(file));
+        => LConnectConfigurationReader.Read(_root, _documents, (file, ex) => _skipped.Add(file));
 
     private string CreateFolder(string name)
     {
@@ -532,7 +568,7 @@ public sealed class LConnectConfigReaderTests : IDisposable
 
     [Fact]
     public void Read_AnEmptyDirectoryName_ReturnsEmpty()
-        => Assert.Empty(LConnectConfigurationReader.Read(string.Empty, (file, ex) => _skipped.Add(file)));
+        => Assert.Empty(LConnectConfigurationReader.Read(string.Empty, _documents, (file, ex) => _skipped.Add(file)));
 
     [Fact]
     public void Read_SkipsSettingsWithoutAnIdentity_OrAnInstanceToken()

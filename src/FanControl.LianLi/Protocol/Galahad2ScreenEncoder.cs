@@ -27,9 +27,11 @@ internal static class Galahad2ScreenEncoder {
     /// </summary>
     public const int MaximumJpegLength = 256 * 1024;
 
-    // Report id of the B packets (L-Connect's BCommandPacket), and the SendJpeg command byte.
+    // Report id of the B packets (L-Connect's BCommandPacket), and the only two B commands the plugin
+    // sends: SendJpeg, and SetLedColors (the screen ring's direct look, from Galahad2RingEncoder).
     private const byte ReportId = 0x02;
     private const byte SendJpegCommand = 0x0E;
+    private const byte SetLedColorsCommand = 0x14;
 
     /// <summary>
     /// The B packets of 0x0E SendJpeg for <paramref name="jpeg"/>, in the order they are written: one
@@ -50,9 +52,15 @@ internal static class Galahad2ScreenEncoder {
     /// <summary>
     /// The B packets that carry <paramref name="payload"/> for <paramref name="command"/>. Every packet
     /// repeats the payload's whole length and numbers itself from 0; a payload is at least one byte,
-    /// since no command the plugin sends this way has none.
+    /// since no command the plugin sends this way has none. <paramref name="command"/> is 0x0E
+    /// SendJpeg or 0x14 SetLedColors: any other byte throws, so no computed or decoded value can
+    /// reach the cooler's other B commands through here.
     /// </summary>
     public static IReadOnlyList<byte[]> EncodeCommand(byte command, byte[] payload) {
+        if (command != SendJpegCommand && command != SetLedColorsCommand) {
+            throw new ArgumentOutOfRangeException(nameof(command), command, "Only 0x0E SendJpeg and 0x14 SetLedColors are sent as B commands.");
+        }
+
         if (payload is null) {
             throw new ArgumentNullException(nameof(payload));
         }

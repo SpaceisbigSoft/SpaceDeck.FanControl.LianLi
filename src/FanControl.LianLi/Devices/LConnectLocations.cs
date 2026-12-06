@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Text;
+using FanControl.LianLi.Logging;
+using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.Devices;
 
@@ -8,7 +10,8 @@ namespace FanControl.LianLi.Devices;
 /// Where L-Connect keeps each document the plugin reads, all under one data directory
 /// (<c>%ProgramData%\Lian-Li\L-Connect 3</c> on a real machine). The layout is L-Connect's, not the
 /// plugin's, so it is written down once here; the plugin is given one of these so a test can point
-/// every reader at a fixture directory instead of the machine's own.
+/// every reader at a fixture directory instead of the machine's own. It also carries the guard every
+/// document under the data directory is read through (<see cref="Documents"/>).
 /// </summary>
 internal sealed class LConnectLocations {
     // How L-Connect keys the wireless settings document under its device directory.
@@ -16,17 +19,30 @@ internal sealed class LConnectLocations {
     private const string WirelessPumpSettingKey = "Pump";
     private const string WirelessFanScreenSettingKey = "WirelessLCD";
 
-    /// <summary>The locations under <paramref name="dataDirectory"/>.</summary>
-    public LConnectLocations(string dataDirectory) {
+    /// <summary>
+    /// The locations under <paramref name="dataDirectory"/>, whose documents are read only when
+    /// <paramref name="owners"/> says they are trusted, under the bound of <paramref name="gate"/>.
+    /// </summary>
+    public LConnectLocations(string dataDirectory, IFileOwnerApi owners, DeviceCallGate gate) {
         DataDirectory = dataDirectory ?? throw new ArgumentNullException(nameof(dataDirectory));
+        Documents = new LConnectDocumentGuard(dataDirectory, owners, gate);
     }
-
-    /// <summary>L-Connect's own data directory on this machine.</summary>
-    public static LConnectLocations Machine => new LConnectLocations(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Lian-Li", "L-Connect 3"));
 
     /// <summary>The root every other location sits under.</summary>
     public string DataDirectory { get; }
+
+    /// <summary>What every document under <see cref="DataDirectory"/> is read through.</summary>
+    public LConnectDocumentGuard Documents { get; }
+
+    /// <summary>
+    /// L-Connect's own data directory on this machine, its documents checked by their real owners and
+    /// read on the process's bounded threads, logging to <paramref name="log"/>.
+    /// </summary>
+    public static LConnectLocations Machine(ILog log)
+        => new LConnectLocations(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Lian-Li", "L-Connect 3"),
+            WindowsFileOwnerApi.Instance,
+            DeviceCallGate.ForProcess(new BoundedDeviceCallRunner(log), StopwatchDeviceCallClock.Instance, log));
 
     /// <summary>The per-device settings: the wired controllers' saved looks and the wireless pump and fan screen settings.</summary>
     public string DeviceDirectory => Path.Combine(DataDirectory, "device");

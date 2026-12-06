@@ -31,9 +31,11 @@ namespace FanControl.LianLi.Devices;
 /// </list>
 ///
 /// Every one of them is optional to fan control. A file that is missing is the normal case; one
-/// that is locked, unreadable, oversized, not gzip or not the JSON L-Connect writes is logged with
-/// its path and the reason and yields nothing, so it costs only its own feature - the saved channel,
-/// the saved look, or the saved screens - and never a fan.
+/// that is locked, unreadable, oversized, not gzip, not the JSON L-Connect writes, not trusted
+/// (<see cref="LConnectDocumentGuard.Trust"/>) or not read within its bound is logged with its path
+/// and the reason and yields nothing, so it costs only its own feature - the saved channel, the saved
+/// look, or the saved screens - and never a fan. Each is read inside the guard's bound, since some are
+/// read on the wireless controller's own loop.
 /// </summary>
 internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSource {
     // The most an effect stream can carry: its header counts the chunks in one byte, the header
@@ -53,6 +55,7 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
     private readonly string _wirelessDirectory;
     private readonly string _deviceDirectory;
+    private readonly LConnectDocumentGuard _documents;
     private readonly bool _readsEffects;
     private readonly ILog _log;
     private readonly IReadOnlyDictionary<string, WirelessAioPresentation> _presentations;
@@ -62,15 +65,22 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     /// Read L-Connect's wireless settings from <paramref name="wirelessDirectory"/> (its
     /// <c>slv3\config</c>), the per-device documents under <paramref name="deviceDirectory"/> (its
     /// <c>device</c>), the pump settings document at <paramref name="pumpSettingPath"/> and the fan
-    /// screen settings document at <paramref name="fanScreenSettingPath"/>.
-    /// <paramref name="readsEffects"/> is false in the builds that do not drive lighting, which then
-    /// never look for an effect or a device's sync switch. The pump and fan screen settings are read
+    /// screen settings document at <paramref name="fanScreenSettingPath"/>, all through
+    /// <paramref name="documents"/>. <paramref name="readsEffects"/> is false in the builds that do
+    /// not drive lighting, which then never look for an effect or a device's sync switch. The pump and fan screen settings are read
     /// here, once; a channel, an effect or a sync switch is read when it is asked for.
     /// </summary>
     public LConnectWirelessConfiguration(
-        string wirelessDirectory, string deviceDirectory, string pumpSettingPath, string fanScreenSettingPath, bool readsEffects, ILog log) {
+        string wirelessDirectory,
+        string deviceDirectory,
+        string pumpSettingPath,
+        string fanScreenSettingPath,
+        LConnectDocumentGuard documents,
+        bool readsEffects,
+        ILog log) {
         _wirelessDirectory = wirelessDirectory ?? throw new ArgumentNullException(nameof(wirelessDirectory));
         _deviceDirectory = deviceDirectory ?? throw new ArgumentNullException(nameof(deviceDirectory));
+        _documents = documents ?? throw new ArgumentNullException(nameof(documents));
         if (pumpSettingPath is null) {
             throw new ArgumentNullException(nameof(pumpSettingPath));
         }
@@ -92,7 +102,11 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
         }
 
         try {
-            return WirelessChannelConfigurationReader.Read(_wirelessDirectory, masterMacText);
+            int? channel = null;
+            _documents.Bounded(
+                "the saved channel read for master " + masterMacText,
+                documents => channel = WirelessChannelConfigurationReader.Read(_wirelessDirectory, masterMacText, documents));
+            return channel;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("channel for master " + masterMacText, Path.Combine(_wirelessDirectory, masterMacText + ".config"), ex);
             return null;
@@ -111,7 +125,11 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = Path.Combine(_wirelessDirectory, macText + ".effect");
         try {
-            return File.Exists(path) ? ParseEffect(LConnectFile.ReadPlainText(path)) : null;
+            WirelessSavedEffect? effect = null;
+            _documents.Bounded(
+                "the saved effect read for " + macText,
+                documents => effect = documents.FileExists(path) ? ParseEffect(documents.ReadPlainText(path)) : null);
+            return effect;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("lighting effect for " + macText, path, ex);
             return null;
@@ -130,7 +148,11 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = LConnectLocations.WirelessDeviceSettingPath(_deviceDirectory, macText, MotherboardArgbSyncSettingKey);
         try {
-            return File.Exists(path) && ParseMotherboardArgbSync(LConnectFile.Read(path));
+            bool sync = false;
+            _documents.Bounded(
+                "the saved sync switch read for " + macText,
+                documents => sync = documents.FileExists(path) && ParseMotherboardArgbSync(documents.ReadJson(path)));
+            return sync;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("sync switch for " + macText, path, ex);
             return false;
@@ -163,7 +185,11 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
 
         string path = Path.Combine(_wirelessDirectory, LockedDevicesFileName);
         try {
-            return File.Exists(path) ? ParseLockedDevices(LConnectFile.ReadPlainText(path), masterMacText) : null;
+            IReadOnlyList<WirelessLockedDevice>? locked = null;
+            _documents.Bounded(
+                "the locked device list read",
+                documents => locked = documents.FileExists(path) ? ParseLockedDevices(documents.ReadPlainText(path), masterMacText) : null);
+            return locked;
         } catch (Exception ex) when (IsSettingsFault(ex)) {
             Report("locked device list", path, ex);
             return null;
@@ -538,12 +564,14 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     private IReadOnlyDictionary<string, WirelessAioPresentation> ReadPumpSettings(string path) {
         var none = new Dictionary<string, WirelessAioPresentation>(StringComparer.Ordinal);
         try {
-            if (!File.Exists(path)) {
+            string? text = null;
+            _documents.Bounded("the pump settings read", documents => text = documents.FileExists(path) ? documents.ReadText(path) : null);
+            if (text is null) {
                 return none;
             }
 
             var problems = new List<string>();
-            IReadOnlyDictionary<string, WirelessAioPresentation> presentations = ParsePumpSettings(LConnectFile.ReadText(path), problems);
+            IReadOnlyDictionary<string, WirelessAioPresentation> presentations = ParsePumpSettings(text, problems);
             foreach (string problem in problems) {
                 _log.Write("wireless: saved screen settings for " + problem + "; that water block keeps L-Connect's default screen");
             }
@@ -558,12 +586,14 @@ internal sealed class LConnectWirelessConfiguration : IWirelessConfigurationSour
     private IReadOnlyDictionary<string, WirelessFanScreenPresentation> ReadFanScreenSettings(string path) {
         var none = new Dictionary<string, WirelessFanScreenPresentation>(StringComparer.Ordinal);
         try {
-            if (!File.Exists(path)) {
+            string? text = null;
+            _documents.Bounded("the fan screen settings read", documents => text = documents.FileExists(path) ? documents.ReadText(path) : null);
+            if (text is null) {
                 return none;
             }
 
             var problems = new List<string>();
-            IReadOnlyDictionary<string, WirelessFanScreenPresentation> presentations = ParseFanScreenSettings(LConnectFile.ReadText(path), problems);
+            IReadOnlyDictionary<string, WirelessFanScreenPresentation> presentations = ParseFanScreenSettings(text, problems);
             foreach (string problem in problems) {
                 _log.Write("wireless: saved screen settings for " + problem + "; that group's screens get L-Connect's default entry");
             }

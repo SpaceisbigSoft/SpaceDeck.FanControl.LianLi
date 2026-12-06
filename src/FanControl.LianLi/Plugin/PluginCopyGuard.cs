@@ -17,7 +17,9 @@ namespace FanControl.LianLi.Plugin;
 /// refresh no longer creates the older copy and the winner takes over, though its assembly stays
 /// loaded. A loser whose winner never starts (disabled in FanControl's settings, say) drives the
 /// fans itself. Held process-wide, like <see cref="PluginRuntime"/>, because FanControl creates a
-/// new plugin object on every refresh.
+/// new plugin object on every refresh. Nothing is renamed or deleted in a Plugins folder anyone but the
+/// system and administrators can change (<see cref="PluginFolderAccessDecision"/>): there the other
+/// copies are left for the user to delete by hand.
 /// </summary>
 internal sealed class PluginCopyGuard {
     // Added to a removed copy's file name. FanControl only loads files ending in .dll, and Windows
@@ -46,6 +48,11 @@ internal sealed class PluginCopyGuard {
     // itself (see IsRunning).
     private readonly HashSet<string> _seenGone = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private bool _leftoversChecked;
+
+    // Why FanControl's Plugins folder is not left to this copy to change, or null when it is; asked
+    // once per process, the first time the folder is known, and logged then.
+    private string? _folderRefusal;
+    private bool _folderChecked;
 
     // The plugin instance this copy's claim is held for, or null when this copy holds none.
     private object? _owner;
@@ -323,7 +330,7 @@ internal sealed class PluginCopyGuard {
             return;
         }
 
-        string? refusal = Refusal(other, own, plugins);
+        string? refusal = Refusal(other, own, plugins, log);
         if (refusal != null) {
             log.Write("the other copy of the plugin (" + other.ToString() + ") was left in place: " + refusal
                 + ". Close FanControl and delete it from FanControl's Plugins folder");
@@ -344,7 +351,7 @@ internal sealed class PluginCopyGuard {
         }
     }
 
-    private static string? Refusal(PluginCopy other, PluginCopy own, string? plugins) {
+    private string? Refusal(PluginCopy other, PluginCopy own, string? plugins, ILog log) {
         if (plugins is null) {
             return "this copy was not loaded from a FanControl Plugins folder";
         }
@@ -362,9 +369,37 @@ internal sealed class PluginCopyGuard {
         }
 
         string name = Path.GetFileName(other.Location);
-        return name.StartsWith(PluginFilePrefix, StringComparison.Ordinal) && name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
-            ? null
-            : "its file is not named like a FanControl plugin";
+        if (!name.StartsWith(PluginFilePrefix, StringComparison.Ordinal) || !name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) {
+            return "its file is not named like a FanControl plugin";
+        }
+
+        return FolderRefusal(plugins, log);
+    }
+
+    // Whether this copy may rename and delete files in FanControl's Plugins folder: null when only the
+    // system and administrators can change the folder, else why not. A folder whose access list cannot
+    // be read is not changed either. Decided, and logged, once per process.
+    private string? FolderRefusal(string plugins, ILog log) {
+        if (_folderChecked) {
+            return _folderRefusal;
+        }
+
+        _folderChecked = true;
+        try {
+            string? trustee = PluginFolderAccessDecision.ChangeableBy(_files.AllowedAccessOf(plugins));
+            if (trustee != null) {
+                _folderRefusal = "FanControl's Plugins folder " + plugins + " can be changed by " + trustee + ", not only by administrators";
+            }
+        } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+            _folderRefusal = "the access list of FanControl's Plugins folder " + plugins + " could not be read: " + ex.Message;
+        }
+
+        if (_folderRefusal != null) {
+            log.Write("warning: " + _folderRefusal + ". So this copy of the plugin renames and deletes no file in it: any other copy of the plugin "
+                + "there must be deleted by hand. Install FanControl in a folder only administrators can write to, such as Program Files");
+        }
+
+        return _folderRefusal;
     }
 
     // Delete the files earlier starts renamed, once per process. One that is still mapped by this
@@ -375,6 +410,10 @@ internal sealed class PluginCopyGuard {
         }
 
         _leftoversChecked = true;
+        if (FolderRefusal(plugins, log) != null) {
+            return;
+        }
+
         IReadOnlyList<string> found;
         try {
             found = _files.Find(plugins, PluginFilePrefix + "*.dll" + RemovedSuffix);

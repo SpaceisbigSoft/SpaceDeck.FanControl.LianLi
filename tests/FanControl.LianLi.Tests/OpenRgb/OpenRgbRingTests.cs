@@ -54,9 +54,10 @@ public class OpenRgbRingTests {
     public void SetMode_ShowsTheMode() {
         var ring = new OpenRgbRing("LianLi/0", _handoff);
 
-        ring.SetMode(2, new OpenRgbModeSetting(OpenRgbRingMode.All[2], 0, 3, 0, new[] { Red }));
+        Galahad2RingLook? returned = ring.SetMode(2, new OpenRgbModeSetting(OpenRgbRingMode.All[2], 0, 3, 0, new[] { Red }));
 
         Galahad2RingLook shown = _handoff.PeekLook()!;
+        Assert.Same(shown, returned); // the look made under the ring's lock, which SAVEMODE saves
         Assert.Equal(Galahad2RingMode.Static, shown.Mode);
         Assert.Equal(3, shown.Brightness);
         Assert.Equal(Galahad2RingMode.Static, ring.Look!.Mode);
@@ -67,7 +68,7 @@ public class OpenRgbRingTests {
         var ring = new OpenRgbRing("LianLi/0", _handoff);
         ring.SetMode(2, new OpenRgbModeSetting(OpenRgbRingMode.All[2], 0, 3, 0, new[] { Red }));
 
-        ring.SetMode(8, OpenRgbModeSetting.DefaultFor(OpenRgbRingMode.All[8]));
+        Assert.Null(ring.SetMode(8, OpenRgbModeSetting.DefaultFor(OpenRgbRingMode.All[8])));
 
         Assert.Null(ring.Look);
         Assert.Null(_handoff.PeekLook());

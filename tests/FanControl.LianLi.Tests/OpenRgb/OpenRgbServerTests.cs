@@ -2,9 +2,11 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Threading;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.OpenRgb;
+using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
 using Xunit;
 
@@ -20,6 +22,11 @@ public sealed class OpenRgbServerTests : IDisposable {
     private readonly FakeLoopbackListenerApi _api = new FakeLoopbackListenerApi();
     private readonly FakeLogger _log = new FakeLogger();
     private readonly CoolerHandoff _cooler = new CoolerHandoff(new FakeClock());
+    private readonly OpenRgbLookFile _looks;
+
+    public OpenRgbServerTests() {
+        _looks = new OpenRgbLookFile(_directory, new FakeDeviceCallClock());
+    }
 
     public void Dispose() {
         if (Directory.Exists(_directory)) {
@@ -27,9 +34,9 @@ public sealed class OpenRgbServerTests : IDisposable {
         }
     }
 
-    private OpenRgbServer NewServer(FakeDeviceCallClock? clock = null)
+    private OpenRgbServer NewServer(FakeDeviceCallClock? clock = null, FakeTransferDelay? delay = null)
         => new OpenRgbServer(
-            new[] { new OpenRgbRing("LianLi/0", _cooler) }, new OpenRgbLookFile(_directory), "2.0.9", _api, clock ?? new FakeDeviceCallClock(), _log);
+            new[] { new OpenRgbRing("LianLi/0", _cooler) }, _looks, "2.0.9", _api, clock ?? new FakeDeviceCallClock(), delay ?? new FakeTransferDelay(), _log);
 
     private static byte[] U32(long value) => new OpenRgbWriter().UInt32(value).ToArray();
 
@@ -48,9 +55,69 @@ public sealed class OpenRgbServerTests : IDisposable {
 
         Assert.Equal(new[] { OpenRgbProtocol.Packet(0, 40, U32(6)), OpenRgbProtocol.Packet(0, 0, U32(1)) }, client.Writes);
         Assert.True(client.Disposed);
-        Assert.Equal(System.Threading.Timeout.Infinite, client.Timeouts[0]);
+        Assert.Equal(OpenRgbServer.FirstPacketTimeoutMilliseconds, client.Timeouts[0]); // a first packet is due at once
+        Assert.Contains(System.Threading.Timeout.Infinite, client.Timeouts); // after it, a client may idle
         Assert.All(client.Timeouts.Skip(1).Where(t => t != System.Threading.Timeout.Infinite), t => Assert.InRange(t, 1, 10000));
         Assert.Equal(new[] { "OpenRGB: client \"OpenRGB\" connected" }, _log.Messages);
+    }
+
+    // Any program can connect as often as it likes under any name: the names of the first few are
+    // logged, then one line says the rest are not.
+    [Fact]
+    public void ClientNames_AreLoggedForTheFirstFewClientsOnly() {
+        using OpenRgbServer server = NewServer();
+        for (int i = 0; i < OpenRgbServer.MaximumClientNamesLogged + 3; i++) {
+            var client = new FakeLoopbackConnection();
+            client.Send(OpenRgbProtocol.Packet(0, 50, System.Text.Encoding.ASCII.GetBytes("client " + i + "\0")));
+            server.Serve(client);
+        }
+
+        Assert.Equal(
+            Enumerable.Range(0, OpenRgbServer.MaximumClientNamesLogged)
+                .Select(i => "OpenRGB: client \"client " + i + "\" connected")
+                .Append("OpenRGB: more clients connected; their names are not logged until the next refresh"),
+            _log.Messages);
+    }
+
+    // A connection that fails before it is accepted costs only itself: the listener says so once,
+    // waits a moment after each failure and listens on.
+    [Fact]
+    public void AFailedAccept_IsLoggedOnce_AndTheServerListensOn() {
+        var delay = new FakeTransferDelay();
+        delay.OnWait = () => {
+            if (delay.Waits.Count == 3) {
+                _api.Listener.AcceptFails = null;
+            }
+        };
+        _api.Listener.AcceptFails = new SocketException((int)SocketError.ConnectionReset);
+        using OpenRgbServer server = NewServer(delay: delay);
+        var client = new FakeLoopbackConnection { BlockWhenEmpty = true };
+        client.Send(OpenRgbProtocol.Packet(0, 40, U32(6)));
+        _api.Listener.Connect(client);
+
+        server.Start();
+
+        Assert.True(SpinWait.SpinUntil(() => client.Writes.Count == 1, TimeSpan.FromSeconds(10)));
+        Assert.Equal(new[] { 250, 250, 250 }, delay.Waits.ToArray());
+        Assert.Single(_log.Messages, m => m.StartsWith("OpenRGB: a client could not be accepted (", StringComparison.Ordinal)
+            && m.EndsWith("); the server listens on, waiting 250 ms after each failure (logged once until one is accepted)", StringComparison.Ordinal));
+        Assert.Contains("OpenRGB: clients are accepted again", _log.Messages);
+        Assert.False(server.HasStopped);
+    }
+
+    [Fact]
+    public void AFailedAccept_AsTheServerStops_EndsTheListenerQuietly() {
+        var delay = new FakeTransferDelay();
+        OpenRgbServer server = NewServer(delay: delay);
+        server.Start();
+        Assert.True(_api.Listener.Accepting.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        _api.Listener.AcceptFails = new SocketException((int)SocketError.Interrupted);
+
+        server.Dispose();
+
+        Assert.True(server.HasStopped);
+        Assert.Empty(delay.Waits);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("accepted") || m.Contains("stopped"));
     }
 
     [Fact]
@@ -206,6 +273,22 @@ public sealed class OpenRgbServerTests : IDisposable {
         Assert.Equal(new[] { "OpenRGB: a thread of the SDK server was still running at Close; it stops when its socket call returns" }, _log.Messages);
     }
 
+    // A look a client saved too soon after the last write is kept for a later one; the server's stop
+    // is the last chance, so it is written then.
+    [Fact]
+    public void Dispose_WritesALookStillKept() {
+        var log = new FakeLogger();
+        OpenRgbServer server = NewServer();
+        _looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(1, 2, 3)), log);
+        _looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(4, 5, 6)), log);
+        Assert.Equal(new RgbColor(1, 2, 3), new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(log)["LianLi/0"].Colors[0]);
+
+        server.Dispose();
+
+        Assert.Equal(new RgbColor(4, 5, 6), new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(log)["LianLi/0"].Colors[0]);
+        Assert.Equal("OpenRGB: the screen ring looks saved meanwhile are written to " + _looks.FilePath, _log.Messages[^1]);
+    }
+
     [Fact]
     public void AServerNeverStarted_HasStopped()
         => Assert.True(NewServer().HasStopped);
@@ -213,14 +296,16 @@ public sealed class OpenRgbServerTests : IDisposable {
     [Fact]
     public void NullArguments_AreRejected() {
         var rings = Array.Empty<OpenRgbRing>();
-        var looks = new OpenRgbLookFile(_directory);
+        OpenRgbLookFile looks = _looks;
         var clock = new FakeDeviceCallClock();
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(null!, looks, "v", _api, clock, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, null!, "v", _api, clock, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, null!, _api, clock, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", null!, clock, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", _api, null!, _log));
-        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", _api, clock, null!));
+        var delay = new FakeTransferDelay();
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(null!, looks, "v", _api, clock, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, null!, "v", _api, clock, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, null!, _api, clock, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", null!, clock, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", _api, null!, delay, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", _api, clock, null!, _log));
+        Assert.Throws<ArgumentNullException>(() => new OpenRgbServer(rings, looks, "v", _api, clock, delay, null!));
         using OpenRgbServer server = NewServer();
         Assert.Throws<ArgumentNullException>(() => server.Serve(null!));
         Assert.Throws<ArgumentNullException>(() => server.Accept(null!));

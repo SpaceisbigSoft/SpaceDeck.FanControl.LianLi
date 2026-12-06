@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Tests.Fakes;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -11,10 +12,13 @@ public sealed class StartStopConfigReaderTests : IDisposable {
     private const string DevicePath = @"\\?\hid#vid_0cf2&pid_a102&mi_01#d&71d6ab5&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
 
     private readonly string _dir;
+    private readonly FakeFileOwnerApi _owners = new FakeFileOwnerApi();
+    private readonly LConnectDocumentGuard _documents;
 
     public StartStopConfigReaderTests() {
         _dir = Path.Combine(Path.GetTempPath(), "lianli-startstop-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
+        _documents = FakeFileOwnerApi.Guard(_dir, _owners);
     }
 
     public void Dispose() {
@@ -45,7 +49,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
                 ""StandardSpeed"":{""Mode"":1,""IsStartStop"":false}}}}
         ]}");
 
-        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4);
+        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents);
 
         Assert.Equal(new[] { true, false, false, false }, flags);
     }
@@ -58,7 +62,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
                 ""Quiet"":{""Mode"":0,""IsStartStop"":true}}}}
         ]}");
 
-        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4);
+        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents);
 
         Assert.Equal(new[] { false, false, true, false }, flags);
     }
@@ -77,7 +81,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
                 ""PWM"":{""Mode"":9,""IsStartStop"":false}}}}
         ]}");
 
-        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4);
+        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents);
 
         Assert.Equal(new[] { true, true, false, false }, flags);
     }
@@ -85,7 +89,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
     [Fact]
     public void Read_MissingDirectory_ReturnsAllOff() {
         bool[] flags = StartStopConfigurationReader.Read(
-            Path.Combine(_dir, "does-not-exist"), DevicePath, 4);
+            Path.Combine(_dir, "does-not-exist"), DevicePath, 4, _documents);
 
         Assert.Equal(new[] { false, false, false, false }, flags);
     }
@@ -93,7 +97,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
     [Fact]
     public void Read_MissingProfileFile_ReturnsAllOff() {
         // Directory exists but holds no file for this device path.
-        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4);
+        bool[] flags = StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents);
 
         Assert.Equal(new[] { false, false, false, false }, flags);
     }
@@ -102,14 +106,14 @@ public sealed class StartStopConfigReaderTests : IDisposable {
     public void Read_CorruptProfile_Throws() {
         WriteProfile("{ this is not valid json");
 
-        Assert.ThrowsAny<Exception>(() => StartStopConfigurationReader.Read(_dir, DevicePath, 4));
+        Assert.ThrowsAny<Exception>(() => StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents));
     }
 
     [Fact]
     public void Read_ProfileWithoutGroups_LeavesEveryChannelOff() {
         WriteProfile(@"{""Other"":1}");
 
-        Assert.Equal(new bool[4], StartStopConfigurationReader.Read(_dir, DevicePath, 4));
+        Assert.Equal(new bool[4], StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents));
     }
 
     [Fact]
@@ -121,7 +125,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
             {""GroupIndex"":9,""RPMSetting"":{""Mode"":0,""Profiles"":{""Quiet"":{""Mode"":0,""IsStartStop"":true}}}}
         ]}");
 
-        Assert.Equal(new[] { false, false, true, false }, StartStopConfigurationReader.Read(_dir, DevicePath, 4));
+        Assert.Equal(new[] { false, false, true, false }, StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents));
     }
 
     [Theory]
@@ -132,7 +136,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
     public void Read_NothingToLookUp_LeavesEveryChannelOff(string directory, string devicePath, int channelCount) {
         WriteProfile(@"{""SubProfiles"":[{""GroupIndex"":0,""RPMSetting"":{""Mode"":0,""Profiles"":{""Q"":{""Mode"":0,""IsStartStop"":true}}}}]}");
 
-        bool[] flags = StartStopConfigurationReader.Read(directory == "dir" ? _dir : directory, devicePath, channelCount);
+        bool[] flags = StartStopConfigurationReader.Read(directory == "dir" ? _dir : directory, devicePath, channelCount, _documents);
 
         Assert.All(flags, flag => Assert.False(flag));
         Assert.Equal(Math.Max(channelCount, 0), flags.Length);
@@ -149,6 +153,17 @@ public sealed class StartStopConfigReaderTests : IDisposable {
         ]}");
 
         // Group 2's matching profile saves no switch at all: that is "off", not an error.
-        Assert.Equal(new bool[4], StartStopConfigurationReader.Read(_dir, DevicePath, 4));
+        Assert.Equal(new bool[4], StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents));
+    }
+
+    // A profile anyone but SYSTEM, Administrators or TrustedInstaller owns may have been planted by a
+    // standard user to change what a 0% request does; it is refused for the caller to log.
+    [Fact]
+    public void Read_AProfileNotOwnedBySystemOrAdministrators_IsRefused() {
+        WriteProfile(@"{""SubProfiles"":[{""GroupIndex"":0,""RPMSetting"":{""Mode"":0,""Profiles"":{""Q"":{""Mode"":0,""IsStartStop"":true}}}}]}");
+        _owners.Owners[Path.Combine(_dir, StartStopConfigurationReader.ProfileFileName(DevicePath))] = FakeFileOwnerApi.UserSid;
+
+        Assert.Throws<UnauthorizedAccessException>(() => StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents));
+        Assert.Throws<ArgumentNullException>(() => StartStopConfigurationReader.Read(_dir, DevicePath, 4, null!));
     }
 }

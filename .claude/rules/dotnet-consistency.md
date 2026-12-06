@@ -4,7 +4,7 @@ Consistency is non-negotiable. Every file must look like it was written by the s
 
 ## Before Writing Code
 
-1. Find the closest existing example in the same layer (`Transport/`, `Protocol/`, `Devices/`, `Worker/`, `Logging/`, the plugin root).
+1. Find the closest existing example in the same layer (`Transport/`, `Protocol/`, `Devices/`, `Worker/`, `Logging/`, the plugin root, and the fork's `OpenRgb/` and `SpaceDeck/`).
 2. Replicate its structure exactly - file naming, type layout, constructor shape, member ordering, doc-comment style, test shape.
 3. If no example exists in that layer, follow the rules in `.claude/rules/dotnet-architecture.md` and pick the structure that the rest of the assembly would have used.
 
@@ -16,7 +16,7 @@ Verify before marking work complete:
 
 - [ ] File naming follows `{Concept}{Role}.cs` - one primary type per file, type name matches file name.
 - [ ] The file is in the correct layer and depends only downward (`Plugin -> Worker -> Devices -> Transport -> Protocol -> Logging`).
-- [ ] Native USB calls appear only in `Transport/`'s thin `Windows*` adapters, and no HidSharp at all - the rest of the code knows only `IDeviceTransport` and byte buffers. A bounded call that makes more than one native call checks its token before each.
+- [ ] Native USB calls (and every other operating-system call: files' security, pipes, services, sockets) appear only in `Transport/`'s thin `Windows*` adapters, and no HidSharp at all - the rest of the code knows only `IDeviceTransport` and byte buffers. A bounded call that makes more than one native call checks its token before each.
 - [ ] Protocol encoders are pure: no I/O, no clock, no mutable state; same input yields the same bytes.
 - [ ] Keepalive timing goes through the injected clock, never `DateTime.Now`/`DateTime.UtcNow`/`Stopwatch` read directly.
 - [ ] Only the `IPlugin3` type is `public`; everything new is `internal`. Tests reach internals via `InternalsVisibleTo`, never by widening visibility.

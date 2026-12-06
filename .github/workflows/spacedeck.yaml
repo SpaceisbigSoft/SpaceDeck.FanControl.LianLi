@@ -5,6 +5,12 @@ name: SpaceDeck build
 # the upstream Build workflow for the standard and Lighting variants, then builds the one DLL
 # SpaceDeck ships - the Lighting variant, named FanControl.LianLi-SpaceDeck - and keeps it as a
 # workflow artifact. It never publishes a release; a release is made by hand when the owner asks.
+#
+# Two jobs on two fresh runners: `test` restores and runs the test packages (xunit, coverlet's
+# MSBuild tasks), and `build` restores and builds only the plugin project, whose one package is
+# the SDK's own implicit NETStandard.Library, so no test-time package ever runs where the shipped
+# DLL is built. Actions are pinned by commit SHA, the release tag beside each; Dependabot keeps
+# both up to date.
 
 on:
     workflow_dispatch: {}
@@ -21,7 +27,7 @@ permissions:
     contents: read
 
 jobs:
-    build:
+    test:
         runs-on: windows-latest
         # A test that hangs fails the run instead of holding a runner for hours.
         timeout-minutes: 20
@@ -32,23 +38,12 @@ jobs:
                 shell: bash
         steps:
             - name: Checkout
-              uses: actions/checkout@v7.0.1
-              with:
-                  fetch-depth: 0
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
             - name: Setup .NET
-              uses: actions/setup-dotnet@v6.1.0
+              uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
               with:
                   global-json-file: global.json
-
-            - name: Compute Version
-              id: vars
-              # 2.0.x: SpaceDeck's builds rank above every upstream 1.x copy, so when two copies of
-              # the plugin are loaded, the plugin's copy guard leaves the SpaceDeck build driving the
-              # devices. run_number is monotonic, so each build gets a higher patch than the last.
-              run: |
-                  echo "version=2.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-                  echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
             - name: Restore
               run: dotnet restore
@@ -65,11 +60,47 @@ jobs:
             - name: Test Lighting
               run: dotnet test -c Release -p:EnableLighting=true -p:CollectCoverage=true
 
+    build:
+        # Only after the tests pass, on a runner of its own that has never restored a test package.
+        needs: test
+        runs-on: windows-latest
+        timeout-minutes: 20
+        env:
+            CI: 'true'
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - name: Checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+
+            - name: Setup .NET
+              uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+              with:
+                  global-json-file: global.json
+
+            - name: Compute Version
+              id: vars
+              # 2.0.x: SpaceDeck's builds rank above every upstream 1.x copy, so when two copies of
+              # the plugin are loaded, the plugin's copy guard leaves the SpaceDeck build driving the
+              # devices. run_number is monotonic, so each build gets a higher patch than the last.
+              # It is kept per workflow file, though, and starts again at 1 if this file is renamed
+              # or deleted and re-created: raise the minor (2.1.x, then 2.2.x) when that happens, or
+              # a new build would rank below copies already installed.
+              run: |
+                  echo "version=2.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+                  echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+            - name: Restore Plugin
+              # The plugin project alone: the test project, and its packages, are never restored here.
+              run: dotnet restore src/FanControl.LianLi/FanControl.LianLi.csproj
+
             - name: Build SpaceDeck
               # The Lighting variant under SpaceDeck's file name. The plugin's Name (and so every
               # FanControl binding, '<Name>/<sensor id>') is the Lighting build's own, so curves bound
-              # to the upstream Lighting build stay bound. Built after the tests, which rebuild the
-              # plugin at the default version and name.
+              # to the upstream Lighting build stay bound.
               run: >
                   dotnet build src/FanControl.LianLi/FanControl.LianLi.csproj
                   -c Release --no-restore -o artifacts/spacedeck
@@ -95,7 +126,7 @@ jobs:
                   Get-FileHash "$stage/FanControl.LianLi-SpaceDeck.dll" -Algorithm SHA256 | Format-List
 
             - name: Upload
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
               with:
                   name: FanControl.LianLi-SpaceDeck-v${{ steps.vars.outputs.version }}
                   path: |

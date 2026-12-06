@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using FanControl.LianLi.Plugin;
+using FanControl.LianLi.Tests.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Plugin;
@@ -77,5 +79,16 @@ public sealed class PluginFileSystemTests : IDisposable {
         File.Copy(typeof(PluginFileSystem).Assembly.Location, path);
 
         Assert.Equal("FanControl.LianLi", _files.AssemblyNameOf(path));
+    }
+
+    // A folder in the test user's own temp directory: the user has full control of it, so it is not
+    // a folder the copy guard may change.
+    [WindowsFact]
+    public void AllowedAccessOf_ReadsTheFoldersAccessList() {
+        IReadOnlyList<KeyValuePair<string, int>> allowed = _files.AllowedAccessOf(_directory);
+
+        Assert.NotEmpty(allowed);
+        Assert.All(allowed, entry => Assert.StartsWith("S-1-", entry.Key, StringComparison.Ordinal));
+        Assert.NotNull(PluginFolderAccessDecision.ChangeableBy(allowed));
     }
 }

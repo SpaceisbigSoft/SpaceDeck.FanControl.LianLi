@@ -17,27 +17,32 @@ namespace FanControl.LianLi.Devices;
 /// </summary>
 internal static class StartStopConfigurationReader {
     /// <summary>
-    /// Read the per-channel start/stop flags for the controller at <paramref name="devicePath"/>.
-    /// Returns a <paramref name="channelCount"/>-length array, <c>false</c> on every channel with no
-    /// saved profile (directory or file absent - e.g. L-Connect not installed). Throws
-    /// <see cref="FormatException"/> / <see cref="IOException"/> on a corrupt profile so the caller
-    /// can log it and fall back.
+    /// Read the per-channel start/stop flags for the controller at <paramref name="devicePath"/>,
+    /// through <paramref name="documents"/>. Returns a <paramref name="channelCount"/>-length array,
+    /// <c>false</c> on every channel with no saved profile (directory or file absent - e.g. L-Connect
+    /// not installed). Throws <see cref="FormatException"/> / <see cref="IOException"/> on a corrupt
+    /// profile, and <see cref="UnauthorizedAccessException"/> on one that is not trusted
+    /// (<see cref="LConnectDocumentGuard.Trust"/>), so the caller can log it and fall back.
     /// </summary>
-    public static bool[] Read(string profileDirectory, string devicePath, int channelCount) {
+    public static bool[] Read(string profileDirectory, string devicePath, int channelCount, LConnectDocumentGuard documents) {
+        if (documents is null) {
+            throw new ArgumentNullException(nameof(documents));
+        }
+
         var flags = new bool[Math.Max(channelCount, 0)]; // default: start/stop off on every channel
         if (string.IsNullOrEmpty(profileDirectory)
             || string.IsNullOrEmpty(devicePath)
             || channelCount <= 0
-            || !Directory.Exists(profileDirectory)) {
+            || !documents.DirectoryExists(profileDirectory)) {
             return flags;
         }
 
         string file = Path.Combine(profileDirectory, ProfileFileName(devicePath));
-        if (!File.Exists(file)) {
+        if (!documents.FileExists(file)) {
             return flags;
         }
 
-        JsonValue root = LConnectFile.Read(file);
+        JsonValue root = documents.ReadJson(file);
         JsonValue? subProfiles = root.Member("SubProfiles");
         if (subProfiles is null) {
             return flags;

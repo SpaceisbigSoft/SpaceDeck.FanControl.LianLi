@@ -2,22 +2,26 @@ using System;
 using System.IO;
 using System.Threading;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.Tests.Fakes;
 
 // A throwaway stand-in for L-Connect's data directory, so no test ever reads the machine's own
 // (a developer running the suite on Windows may well have L-Connect installed). Created empty;
-// a test writes whatever documents it needs under Locations, and Dispose removes the lot.
+// a test writes whatever documents it needs under Locations, and Dispose removes the lot. Every
+// document in it is SYSTEM's, as L-Connect's own are, unless a test says otherwise through Owners,
+// and its reads run inline.
 internal sealed class LConnectDirectory : IDisposable {
     public LConnectDirectory() {
-        Locations = new LConnectLocations(
-            Path.Combine(Path.GetTempPath(), "lianli-lconnect-" + Guid.NewGuid().ToString("N")));
+        Locations = NewLocations(Path.Combine(Path.GetTempPath(), "lianli-lconnect-" + Guid.NewGuid().ToString("N")), Owners);
         Directory.CreateDirectory(Locations.DataDirectory);
     }
 
     // Locations under a directory that does not exist: L-Connect was never installed.
-    public static LConnectLocations Absent => new LConnectLocations(
-        Path.Combine(Path.GetTempPath(), "lianli-no-lconnect-" + Guid.NewGuid().ToString("N")));
+    public static LConnectLocations Absent => NewLocations(
+        Path.Combine(Path.GetTempPath(), "lianli-no-lconnect-" + Guid.NewGuid().ToString("N")), new FakeFileOwnerApi());
+
+    public FakeFileOwnerApi Owners { get; } = new FakeFileOwnerApi();
 
     public LConnectLocations Locations { get; }
 
@@ -33,4 +37,7 @@ internal sealed class LConnectDirectory : IDisposable {
             }
         }
     }
+
+    private static LConnectLocations NewLocations(string dataDirectory, FakeFileOwnerApi owners)
+        => new LConnectLocations(dataDirectory, owners, new DeviceCallGate(new InlineDeviceCallRunner(), new FakeDeviceCallClock(), new FakeLogger()));
 }

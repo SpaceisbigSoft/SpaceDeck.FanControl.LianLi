@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.Plugin;
 
@@ -34,4 +35,8 @@ internal sealed class PluginFileSystem : IPluginFileSystem {
     // and an assembly's metadata always names it, so Name is never null here.
     /// <inheritdoc />
     public string AssemblyNameOf(string path) => AssemblyName.GetAssemblyName(path).Name!;
+
+    /// <inheritdoc />
+    public IReadOnlyList<KeyValuePair<string, int>> AllowedAccessOf(string directory)
+        => WindowsFileOwnerApi.Instance.AllowedAccessOf(directory);
 }

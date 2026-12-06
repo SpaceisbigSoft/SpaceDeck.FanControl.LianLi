@@ -227,9 +227,15 @@ internal sealed class SpaceDeckPublisher : IDisposable {
             return null;
         }
 
+        // The service is asked again once the server is known: its process id was read before the
+        // connect, and a service that stopped in between can have left that id to another process,
+        // whose pipe the connect then reached. The server is the collector only if the service still
+        // runs in it after the connect.
         int server;
+        int? collectorAfter;
         try {
             server = connection.ReadServerProcessId();
+            collectorAfter = _services.QueryProcessId(ServiceName);
         } catch {
             connection.Dispose();
             throw;
@@ -243,6 +249,16 @@ internal sealed class SpaceDeckPublisher : IDisposable {
                 server,
                 ServiceName,
                 collector.Value), now);
+            return null;
+        }
+
+        if (collectorAfter != server) {
+            connection.Dispose();
+            Failed(string.Format(
+                CultureInfo.InvariantCulture,
+                "the {0} service no longer runs in process {1}, the pipe's server, so it was left without a word",
+                ServiceName,
+                server), now);
             return null;
         }
 

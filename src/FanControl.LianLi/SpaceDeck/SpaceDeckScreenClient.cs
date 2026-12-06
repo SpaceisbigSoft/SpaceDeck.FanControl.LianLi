@@ -187,9 +187,14 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
             return null;
         }
 
+        // The service is asked again once the server is known, as the publisher does: a service
+        // that stopped between the first question and the connect can have left its process id to
+        // another process, whose pipe the connect then reached.
         int server;
+        int? collectorAfter;
         try {
             server = connection.ReadServerProcessId();
+            collectorAfter = _services.QueryProcessId(SpaceDeckPublisher.ServiceName);
         } catch {
             connection.Dispose();
             throw;
@@ -203,6 +208,16 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
                 server,
                 SpaceDeckPublisher.ServiceName,
                 collector.Value), now);
+            return null;
+        }
+
+        if (collectorAfter != server) {
+            connection.Dispose();
+            Failed(string.Format(
+                CultureInfo.InvariantCulture,
+                "the {0} service no longer runs in process {1}, the screen pipe's server, so it was left unread",
+                SpaceDeckPublisher.ServiceName,
+                server), now);
             return null;
         }
 
