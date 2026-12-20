@@ -809,7 +809,7 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
 
         Assert.Equal(2, BPackets(transport).Count);
-        Assert.Single(logger.Messages, m => m == "G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the rest of it was dropped and no frames are sent for 30 s (logged once until one is sent)");
+        Assert.Single(logger.Messages, m => m == "G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the rest of it was dropped and no frames are sent for 15 s (logged once until one is sent)");
 
         transport.Clear();
         controller.SetTarget(FanChannel, 40);

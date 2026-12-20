@@ -78,8 +78,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     /// </summary>
     public static readonly TimeSpan FrameTimeLimit = TimeSpan.FromSeconds(1);
 
-    /// <summary>How long no frames are sent after one that ran over <see cref="FrameTimeLimit"/>, so a struggling cooler keeps answering its status poll.</summary>
-    public static readonly TimeSpan SlowFramePause = TimeSpan.FromSeconds(30);
+    /// <summary>
+    /// How long no frames are sent after one that ran over <see cref="FrameTimeLimit"/>, so a struggling
+    /// cooler keeps answering its status poll. Kept under the cooler's own failsafe (it shows its own
+    /// screen about 20 s after the last frame), so a pause does not flick the screen to the cooler's.
+    /// </summary>
+    public static readonly TimeSpan SlowFramePause = TimeSpan.FromSeconds(15);
 
     // The bucket counts in ticks' worth of refill: a frame costs a second's ticks and every tick of the
     // clock adds MostFramesPerSecond, so a thirtieth of a second is not rounded to whole ticks.
