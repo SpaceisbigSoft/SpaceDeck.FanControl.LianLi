@@ -39,6 +39,7 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
     private string? _lastFailure;            // the last rebuild failure logged, so a repeat of it is not
     private int _failedAttempts;
     private bool _notFound;                  // the last rebuild failed because Windows has no such device
+    private bool _silenceLogged;             // the device was said to be missing, or not answering, in the fault log
     private readonly IDeviceCallClock _clock;
     private readonly long _since;            // when the stand-in was made, which its controller has been away from
     private bool _building;
@@ -173,8 +174,7 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
                     return (_connection.Inner as IDeviceHealthSource)?.Condition ?? DeviceCondition.Ok;
                 }
 
-                return DeviceCondition.Failing(
-                    _clock.NowMilliseconds - _since, _failedAttempts, _notFound ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed);
+                return ConditionWhileAway();
             }
         }
     }
@@ -310,9 +310,29 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         }
 #pragma warning disable CA1031 // resilience: a failed rebuild is logged and retried on the backoff; an exception escaping this thread would end FanControl's process
         catch (Exception ex) {
+            DeviceCondition? silence = null;
             lock (_lock) {
                 _failedAttempts++;
                 _notFound = ex is DeviceNotFoundException;
+                DeviceCondition away = ConditionWhileAway();
+                if (away.IsSilent && !_silenceLogged) {
+                    _silenceLogged = true;
+                    silence = away;
+                }
+            }
+
+            // Once, when it has been away long enough to count as missing or not answering, as the
+            // built controllers say it: the attempt lines below are in the ordinary log, which an
+            // outage that lasts can write over.
+            if (silence != null) {
+                _log.WriteFault(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "C{0}: the controller is {1} ({2}), for {3} s now, after {4} attempt(s); nothing reaches it and it has no readings until it is back",
+                    _index,
+                    silence.Health == DeviceHealth.Missing ? "not connected" : "not answering",
+                    silence.Reason,
+                    silence.Seconds,
+                    _attempts));
             }
 
             // Logged when it first fails and when the reason changes, not on every retry: the line
@@ -352,6 +372,10 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
 #pragma warning restore CA1031
     }
 
+    // The condition of a device the rebuilds have not reached yet. Called under _lock.
+    private DeviceCondition ConditionWhileAway() => DeviceCondition.Failing(
+        _clock.NowMilliseconds - _since, _failedAttempts, _notFound ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed);
+
     private static void StartThread(ThreadStart work)
         => new Thread(work) { IsBackground = true, Name = "LianLiReconnect" }.Start();
 
@@ -389,6 +413,7 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
     // rebuild ran: nothing will drive the controller, so the caller disposes it.
     private bool Adopt(IFanDevice built) {
         var connection = new Connection(built, _channels, _fanSpeeds, _temperatures);
+        bool wasSilent;
         lock (_lock) {
             _building = false;
 
@@ -399,6 +424,7 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
             }
 
             _connection = connection;
+            wasSilent = _silenceLogged;
             if (_reconnectReplay != null) {
                 built.ReplayOnReconnect(_reconnectReplay);
             }
@@ -424,6 +450,10 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
                 _attempts,
                 connection.MatchedChannels,
                 _channels.Length));
+        if (wasSilent) {
+            _log.WriteFault(string.Format(CultureInfo.InvariantCulture, "C{0}: the controller is back", _index));
+        }
+
         Adopted?.Invoke(this, built);
         return true;
     }
