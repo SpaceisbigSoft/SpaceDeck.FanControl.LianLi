@@ -40,6 +40,13 @@ internal interface IDeviceTransport : IDisposable {
     DeviceCondition Condition { get; }
 
     /// <summary>
+    /// The device was reset by other means than this transport, so its failures until now say little
+    /// about it: a reopen that is waited for comes after the schedule's first gap at the latest.
+    /// Called on the worker thread only.
+    /// </summary>
+    void RetrySoon();
+
+    /// <summary>
     /// Write a raw output report. A write starts a new request/reply exchange, so both transports
     /// first discard whatever input is queued and unread: read the reply to one write before making
     /// the next. No-ops if the stream is not writable.

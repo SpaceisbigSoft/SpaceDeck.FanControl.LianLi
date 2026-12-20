@@ -839,6 +839,23 @@ public class HidTransportTests {
     }
 
     [Fact]
+    public void RetrySoon_TriesTheDeviceAfterTheFirstGap() {
+        using HidTransport transport = Open();
+        var opens = new List<long>();
+        void Write(HidTransport t) {
+            _hid.Transfers.Clear();
+            _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true });
+            t.Write(new byte[] { 0x01 });
+        }
+
+        Offer(transport, 36000, Write, opens);
+        transport.RetrySoon();
+        Offer(transport, 42000, Write, opens);
+
+        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 41000 }, opens);
+    }
+
+    [Fact]
     public void ACancelTheDriverNeverCompletes_HoldsOneCall_AndOpensNothingMore() {
         using HidTransport transport = Open();
         var stuck = new FakeHidTransfer { Pending = true, CancelCompletes = false };

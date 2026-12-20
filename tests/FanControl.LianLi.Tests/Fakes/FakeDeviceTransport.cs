@@ -95,6 +95,11 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
     /// <summary>Settable so a test can have the transport say its device has stopped answering.</summary>
     public DeviceCondition Condition { get; set; } = DeviceCondition.Ok;
 
+    /// <summary>Number of <see cref="RetrySoon"/> calls.</summary>
+    public int RetrySoonCount { get; private set; }
+
+    public void RetrySoon() => RetrySoonCount++;
+
     public void Write(byte[] report) {
         if (FailWrites || (FailWrite?.Invoke(report) ?? false)) {
             throw new IOException("simulated device write failure");

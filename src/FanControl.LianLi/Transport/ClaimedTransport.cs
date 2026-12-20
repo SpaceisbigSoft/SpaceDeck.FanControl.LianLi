@@ -30,6 +30,8 @@ internal sealed class ClaimedTransport : IDeviceTransport {
 
     public DeviceCondition Condition => _inner.Condition;
 
+    public void RetrySoon() => _inner.RetrySoon();
+
     public void Write(byte[] report) => _inner.Write(report);
 
     public void SetFeature(byte[] report) => _inner.SetFeature(report);

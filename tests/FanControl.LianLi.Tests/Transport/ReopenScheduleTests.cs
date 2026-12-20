@@ -57,6 +57,18 @@ public class ReopenScheduleTests {
         Assert.InRange(tries.Count, 20, 25);
     }
 
+    [Fact]
+    public void ADeviceThatWasReset_IsTriedAfterTheFirstGap_OrAtOnceWhenNotTriedYet() {
+        _schedule.RetrySoon();
+        Assert.False(_schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer"));
+        _schedule.RetrySoon();
+        Assert.Equal(new long[] { 0, 5000, 15000, 35000 }, Offer(36000, OpensThenFails));
+
+        _schedule.RetrySoon();
+
+        Assert.Equal(new long[] { 41000, 46000, 56000 }, Offer(60000, OpensThenFails));
+    }
+
     // Its fans and pump hold their last speed between two tries, so one that takes a new speed at each
     // is not left waiting for half a minute.
     [Fact]

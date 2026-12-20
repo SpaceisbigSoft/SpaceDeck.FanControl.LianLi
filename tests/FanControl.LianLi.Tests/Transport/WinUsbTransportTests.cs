@@ -344,7 +344,7 @@ public class WinUsbTransportTests {
         _clock.NowMilliseconds = 9000;
         Assert.Throws<OperationCanceledException>(() => Assert.Single(_calls.Abandoned)(FakeDeviceCallRunner.Cancelled));
         for (int i = 0; i < 10; i++) {
-            Assert.Throws<IOException>(() => transport.Write(Packet(3)));
+            Assert.Throws<DeviceReopenPendingException>(() => transport.Write(Packet(3)));
         }
 
         _clock.NowMilliseconds = 4500 + DoublingBackoff.DeviceFirstGapMilliseconds; // the backoff's next try
@@ -661,7 +661,7 @@ public class WinUsbTransportTests {
         // without touching the device.
         for (int i = 0; i < 10; i++) {
             _clock.NowMilliseconds += 400;
-            IOException skipped = Assert.Throws<IOException>(() => transport.Read(64));
+            IOException skipped = Assert.Throws<DeviceReopenPendingException>(() => transport.Read(64));
             Assert.Equal("WinUsb_ReadPipe skipped: WinUSB handle faulted, reopen pending.", skipped.Message);
         }
 
@@ -670,6 +670,22 @@ public class WinUsbTransportTests {
         transport.Write(Packet(3));
         Assert.Equal(3, OpenCount);
         Assert.Equal("  reopened " + Path + " after 12 faulted transfer(s)", Assert.Single(_log.Messages));
+    }
+
+    // The device was reset: the next try no longer waits out the gap its failures had reached.
+    [Fact]
+    public void RetrySoon_TriesTheDongleAfterTheFirstGap() {
+        using WinUsbTransport transport = Open();
+        _api.OnCall = call => {
+            if (call.StartsWith("WritePipe", StringComparison.Ordinal)) {
+                _api.WriteResults.Enqueue((false, 0, 31));
+            }
+        };
+        Assert.Equal(new long[] { 100, 5100, 15100, 35100 }, Offer(transport, 36000, t => t.Write(Packet(1))));
+
+        transport.RetrySoon();
+
+        Assert.Equal(new long[] { 41000, 46000 }, Offer(transport, 50000, t => t.Write(Packet(1))));
     }
 
     [Fact]

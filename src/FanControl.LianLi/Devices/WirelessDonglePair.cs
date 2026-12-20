@@ -18,7 +18,10 @@ namespace FanControl.LianLi.Devices;
 /// (<c>RFController.ResetTx</c> sends it through the receiver, <c>ResetRx</c> through the
 /// transmitter). Writes and reads are counted apart, as L-Connect keeps <c>iSendErr</c> and
 /// <c>iReadErr</c> apart, and each count restarts on a success of its own kind and after its
-/// reset. Reopening a faulted handle is the transport's own job; this only adds the reset.
+/// reset. A transfer the transport refuses because a reopen is not due yet
+/// (<see cref="DeviceReopenPendingException"/>) tried nothing on the dongle, so it neither adds to a
+/// count nor restarts it. Reopening a faulted handle is the transport's own job; this only adds the
+/// reset, and asks the transport to try the dongle soon after it.
 /// </summary>
 internal sealed class WirelessDonglePair : IDisposable {
     // WinUsb.RfSend: iSendErr >= 5 resets the dongle and starts the count again; RfRead does the
@@ -54,10 +57,10 @@ internal sealed class WirelessDonglePair : IDisposable {
     /// <summary>Whether the transmitter's handle is known not to reach it at the moment: nothing written reaches the air.</summary>
     public bool IsTransmitterFaulted => _transmitter.Transport.IsFaulted;
 
-    /// <summary>Write one packet to the transmitter. A failure is counted, then rethrown.</summary>
+    /// <summary>Write one packet to the transmitter. A failure is counted, unless the transport refused the write, then rethrown.</summary>
     public void WriteTransmitter(byte[] packet) => Write(_transmitter, _receiver, packet);
 
-    /// <summary>Write one packet to the receiver. A failure is counted, then rethrown.</summary>
+    /// <summary>Write one packet to the receiver. A failure is counted, unless the transport refused the write, then rethrown.</summary>
     public void WriteReceiver(byte[] packet) => Write(_receiver, _transmitter, packet);
 
     /// <summary>Read a reply of <paramref name="length"/> bytes from the transmitter. An empty reply, or a failure, is counted.</summary>
@@ -81,10 +84,16 @@ internal sealed class WirelessDonglePair : IDisposable {
         try {
             dongle.Transport.Write(packet);
             dongle.WriteFailures = 0;
+        } catch (DeviceReopenPendingException) {
+            throw;
         } catch {
             if (++dongle.WriteFailures >= FailuresBeforeReset) {
+                // Set before the reset, which can fail its way back here; a reset that was refused
+                // leaves the dongle due one, sent at its next failure.
                 dongle.WriteFailures = 0;
-                Reset(dongle, partner, "failed " + FailuresBeforeReset + " writes in a row");
+                if (!Reset(dongle, partner, "failed " + FailuresBeforeReset + " writes in a row")) {
+                    dongle.WriteFailures = FailuresBeforeReset;
+                }
             }
 
             throw;
@@ -98,6 +107,8 @@ internal sealed class WirelessDonglePair : IDisposable {
         byte[] reply;
         try {
             reply = dongle.Transport.Read(length);
+        } catch (DeviceReopenPendingException) {
+            throw;
         } catch {
             CountEmptyRead(dongle, partner);
             throw;
@@ -114,18 +125,22 @@ internal sealed class WirelessDonglePair : IDisposable {
 
     private void CountEmptyRead(Dongle dongle, Dongle partner) {
         if (++_emptyReads >= FailuresBeforeReset) {
+            // As in Write: a reset that was refused is still due.
             _emptyReads = 0;
-            Reset(dongle, partner, "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles");
+            if (!Reset(dongle, partner, "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles")) {
+                _emptyReads = FailuresBeforeReset;
+            }
         }
     }
 
     // The reset goes out as an ordinary write to the partner, so it is itself counted against the
     // partner, as L-Connect's reset is an RfSend. Its own failure is logged, not thrown: the
     // caller is already failing with the write that triggered it, or reading nothing, and that is
-    // the error to report.
-    private void Reset(Dongle failing, Dongle through, string why) {
+    // the error to report. False when the partner's transport refused it, so it was never tried.
+    private bool Reset(Dongle failing, Dongle through, string why) {
         try {
             Write(through, failing, WirelessProtocol.EncodeDongleReset());
+            failing.Transport.RetrySoon();
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: {1} {2}; reset it through the {3}",
@@ -133,6 +148,7 @@ internal sealed class WirelessDonglePair : IDisposable {
                 failing.Name,
                 why,
                 through.Name));
+            return true;
         }
 #pragma warning disable CA1031 // resilience: the reset is tried once and logged; the failure that triggered it is what the caller reports
         catch (Exception ex) {
@@ -144,6 +160,7 @@ internal sealed class WirelessDonglePair : IDisposable {
                 why,
                 through.Name,
                 ex.Message));
+            return !(ex is DeviceReopenPendingException);
         }
 #pragma warning restore CA1031
     }

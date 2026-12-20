@@ -23,11 +23,18 @@ internal sealed class FakeWirelessDongle : IDeviceTransport {
     /// <summary>When set, every read throws.</summary>
     public Exception? ReadFailure { get; set; }
 
+    /// <summary>When set, every transfer is refused, as by a transport whose next reopen is not due.</summary>
+    public bool ReopenPending { get; set; }
+
     public int Generation { get; set; }
 
     public bool IsFaulted { get; set; }
 
     public DeviceCondition Condition => DeviceCondition.Ok;
+
+    public int RetrySoonCount { get; private set; }
+
+    public void RetrySoon() => RetrySoonCount++;
 
     public int DisposeCount { get; private set; }
 
@@ -36,6 +43,10 @@ internal sealed class FakeWirelessDongle : IDeviceTransport {
     public bool CanWrite => true;
 
     public void Write(byte[] report) {
+        if (ReopenPending) {
+            throw new DeviceReopenPendingException("simulated refused write");
+        }
+
         if (FailWrite?.Invoke(report) == true) {
             throw new IOException("simulated write failure");
         }
@@ -51,6 +62,10 @@ internal sealed class FakeWirelessDongle : IDeviceTransport {
 
     public byte[] Read(int length) {
         ReadCount++;
+        if (ReopenPending) {
+            throw new DeviceReopenPendingException("simulated refused read");
+        }
+
         if (ReadFailure != null) {
             throw ReadFailure;
         }

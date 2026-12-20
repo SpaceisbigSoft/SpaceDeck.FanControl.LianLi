@@ -538,11 +538,140 @@ public sealed class ControllerReconnectTests {
         Assert.True(firstColours.Value - clockCompleted.Value >= TimeSpan.FromMilliseconds(1200));
     }
 
+    // A healthy transmitter fails two writes three seconds apart. The transfers refused until the
+    // reopen is due are no failures of the dongle, so nothing is reset and the speeds, the one set
+    // meanwhile included, go out again at the first try.
+    [Fact]
+    public void Wireless_TwoTransmitterFaultsThreeSecondsApart_ResetNothing_AndTheSpeedsResumeWithTheReopen() {
+        using WirelessSpeeds run = StartSpeeds();
+        run.Tick();
+        run.Transmitter.WriteResults.Enqueue((false, 0, 31));
+        run.Tick();
+        run.Tick();
+        run.Tick();
+        int faultedAt = run.Second;
+        run.Transmitter.WriteResults.Enqueue((false, 0, 31));
+        run.Controller.SetTarget(0, 80);
+        for (int i = 0; i < 120; i++) {
+            run.Tick();
+        }
+
+        Assert.DoesNotContain(run.Receiver.Written, IsDongleReset);
+        Assert.DoesNotContain(run.Transmitter.Written, IsDongleReset);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("writes in a row"));
+        (int resumedAt, byte pwm) = run.FirstSpeedAfter(faultedAt + 1);
+        Assert.InRange(resumedAt, faultedAt + 2, faultedAt + 7);
+        Assert.Equal(WirelessProtocol.FanPwm(80, 10), pwm);
+    }
+
+    // A transmitter that takes no write at all until it is reset: five tries of the device itself
+    // bring the reset, through the receiver, and once it has come back, missing from the bus at the
+    // first try or not, the speeds follow within seconds instead of at the end of the longest gap.
+    [Theory]
+    [InlineData(0, 6)]
+    [InlineData(1, 11)]
+    public void Wireless_ADeadTransmitter_IsResetAfterFiveTries_AndTheSpeedsResumeSoonAfter(int missingAfterReset, int resumesWithin) {
+        using WirelessSpeeds run = StartSpeeds();
+        run.Tick();
+        int failed = 0;
+        int resetAt = 0;
+        run.Transmitter.OnCall = call => {
+            if (resetAt == 0 && call.StartsWith("WritePipe", StringComparison.Ordinal)) {
+                failed++;
+                run.Transmitter.WriteResults.Enqueue((false, 0, 31));
+            }
+        };
+        run.Receiver.OnCall = call => {
+            if (resetAt == 0 && call.StartsWith("WritePipe", StringComparison.Ordinal) && IsDongleReset(run.Receiver.Written.LastOrDefault())) {
+                resetAt = run.Second;
+                for (int i = 0; i < missingAfterReset; i++) {
+                    run.Transmitter.OpenDeviceErrors.Enqueue(ErrorFileNotFound);
+                }
+            }
+        };
+        int diedAt = run.Second;
+        run.Controller.SetTarget(0, 80);
+        for (int i = 0; i < 120; i++) {
+            run.Tick();
+        }
+
+        Assert.Equal(5, failed);
+        Assert.InRange(resetAt, diedAt + 30, diedAt + 45);
+        Assert.Single(run.Receiver.Written, IsDongleReset);
+        Assert.DoesNotContain(run.Transmitter.Written, IsDongleReset);
+        (int resumedAt, byte pwm) = run.FirstSpeedAfter(resetAt);
+        Assert.InRange(resumedAt, resetAt + 1, resetAt + resumesWithin);
+        Assert.Equal(WirelessProtocol.FanPwm(80, 10), pwm);
+    }
+
+    // WinUsb's reset of a dongle: 0x15 and nothing else.
+    private static bool IsDongleReset(byte[]? packet)
+        => packet != null && packet.Length == 64 && packet[0] == 0x15 && packet.Skip(1).All(b => b == 0);
+
+    // One bound fan group driven at 40 %, both dongles' reopen schedules on a clock the ticks move on
+    // by a second each.
+    private WirelessSpeeds StartSpeeds() {
+        var rig = new FakeWirelessRig();
+        rig.Records.Add(new FakeWirelessRecord(new byte[] { 0xA0, 0, 0, 0, 0, 1 }, FakeWirelessRig.MasterMac) {
+            FanCountByte = 1,
+            FanTypes = new byte[] { 20, 0, 0, 0 },
+        });
+        var deviceClock = new FakeDeviceCallClock();
+        (WinUsbTransport transmitterTransport, WinUsbTransport receiverTransport, FakeWinUsbApi transmitter, FakeWinUsbApi receiver) =
+            OpenDongles(rig, new DeviceCallGate(new FakeDeviceCallRunner(), deviceClock, _log));
+        var controller = new WirelessController(
+            0, transmitterTransport, receiverTransport, new FakeWirelessConfiguration(), _clock, new FakeDelay(_clock), _log, new WirelessProcessState());
+        controller.SetTarget(0, 40);
+        return new WirelessSpeeds(controller, transmitter, receiver, () => transmitterTransport.IsFaulted, () => {
+            deviceClock.NowMilliseconds += 1000;
+            Tick(controller);
+        });
+    }
+
+    private sealed class WirelessSpeeds : IDisposable {
+        private readonly Action _tick;
+        private readonly Func<bool> _transmitterFaulted;
+        private readonly List<(int Second, byte Pwm)> _speeds = new List<(int Second, byte Pwm)>();
+
+        public WirelessSpeeds(
+            WirelessController controller, FakeWinUsbApi transmitter, FakeWinUsbApi receiver, Func<bool> transmitterFaulted, Action tick) {
+            Controller = controller;
+            Transmitter = transmitter;
+            Receiver = receiver;
+            _transmitterFaulted = transmitterFaulted;
+            _tick = tick;
+        }
+
+        public WirelessController Controller { get; }
+
+        public FakeWinUsbApi Transmitter { get; }
+
+        public FakeWinUsbApi Receiver { get; }
+
+        public int Second { get; private set; }
+
+        // Tick, noting the second when a speed (the first chunk of a payload: the command at packet
+        // byte 5, the first slot's PWM at 21) went out on a transmitter still open at the end of it.
+        public void Tick() {
+            Second++;
+            int before = Transmitter.Written.Count;
+            _tick();
+            byte[]? speed = Transmitter.Written.Skip(before).LastOrDefault(w => w[0] == 0x10 && w[1] == 0 && w[5] == 0x10);
+            if (speed != null && !_transmitterFaulted()) {
+                _speeds.Add((Second, speed[21]));
+            }
+        }
+
+        public (int Second, byte Pwm) FirstSpeedAfter(int second) => _speeds.First(sent => sent.Second > second);
+
+        public void Dispose() => Controller.Dispose();
+    }
+
     // Both dongles opened on the real transport over fresh scripted APIs, before anything is scripted to fail.
-    private (WinUsbTransport Transmitter, WinUsbTransport Receiver, FakeWinUsbApi TransmitterApi, FakeWinUsbApi ReceiverApi) OpenDongles(FakeWirelessRig rig) {
+    private (WinUsbTransport Transmitter, WinUsbTransport Receiver, FakeWinUsbApi TransmitterApi, FakeWinUsbApi ReceiverApi) OpenDongles(FakeWirelessRig rig, DeviceCallGate? sharedGate = null) {
         var transmitter = new FakeWinUsbApi { ReplyFor = packet => packet[0] == 0x11 ? rig.MasterReply() : null };
         var receiver = new FakeWinUsbApi { ReplyFor = packet => packet[0] == 0x10 ? rig.ListReply(packet[1]) : null };
-        DeviceCallGate gate = NewGate();
+        DeviceCallGate gate = sharedGate ?? NewGate();
         WinUsbTransport transmitterTransport = WinUsbTransport.Open(TransmitterPath, WinUsbPipePolicy.Dongle, _log, transmitter, gate, new FakeTransferDelay(), CancellationToken.None);
         WinUsbTransport receiverTransport = WinUsbTransport.Open(ReceiverPath, WinUsbPipePolicy.Dongle, _log, receiver, gate, new FakeTransferDelay(), CancellationToken.None);
         return (transmitterTransport, receiverTransport, transmitter, receiver);

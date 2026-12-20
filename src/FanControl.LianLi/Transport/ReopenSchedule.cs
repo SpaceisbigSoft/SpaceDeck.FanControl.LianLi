@@ -98,6 +98,16 @@ internal sealed class ReopenSchedule {
         return true;
     }
 
+    /// <summary>
+    /// The device was reset: the next try comes after the first gap at the latest, not after the gap its
+    /// failures had reached. One not tried yet in this outage is still tried at once.
+    /// </summary>
+    public void RetrySoon() {
+        if (_tries > 0) {
+            _backoff.Shorten();
+        }
+    }
+
     /// <summary>The device was opened again: it is on trial from now.</summary>
     public void Opened() {
         _openedAt = _clock.NowMilliseconds;

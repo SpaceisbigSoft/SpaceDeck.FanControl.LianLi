@@ -215,6 +215,8 @@ internal sealed class HidTransport : IDeviceTransport {
 
     public DeviceCondition Condition => _reopens.Condition;
 
+    public void RetrySoon() => _reopens.RetrySoon();
+
     public void Write(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));

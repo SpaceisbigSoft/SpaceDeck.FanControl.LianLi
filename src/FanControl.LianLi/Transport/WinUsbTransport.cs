@@ -158,6 +158,8 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
     public DeviceCondition Condition => _reopens.Condition;
 
+    public void RetrySoon() => _reopens.RetrySoon();
+
     public void Write(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));
@@ -420,7 +422,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         }
 
         if (!_reopens.ShouldAttempt()) {
-            throw new IOException(string.Format(
+            throw new DeviceReopenPendingException(string.Format(
                 CultureInfo.InvariantCulture, "{0} skipped: WinUSB handle faulted, reopen pending.", operation));
         }
 

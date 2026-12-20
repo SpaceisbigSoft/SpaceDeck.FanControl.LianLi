@@ -132,6 +132,11 @@ since it follows the motherboard's header. The plugin goes on trying the cooler,
   after an hour and then hourly, and one line when it is back. The lines that say it stopped and that it is back are
   also kept in `plugin-faults.log` beside `plugin.log` (256 KB, and one previous file), which the ordinary log's
   rotation does not reach.
+- **The wireless dongles** are tried the same way. Unlike a cooler they do get reset, as L-Connect does it: a
+  dongle that failed five writes in a row (or read nothing five times) is reset through the other one. Only tries of
+  the dongle itself count (a transfer, or a reopen that failed), not the transfers refused between two tries, so a
+  dongle with a passing fault is not reset. A dead one is reset after about thirty-five seconds, and is then tried
+  again within five. Each reset is a line in the log, so a dongle that stays dead costs about one a minute.
 
 ## The GA II LCD's screen
 
