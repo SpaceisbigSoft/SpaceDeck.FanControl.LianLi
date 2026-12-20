@@ -53,6 +53,28 @@ public class CoolerHandoffTests {
     }
 
     [Fact]
+    public void WhileFramesAreNotTaken_OneWaitingAndEveryOneOffered_AreDropped_AndNobodyIsWoken() {
+        var handoff = new CoolerHandoff(_clock);
+        handoff.OfferFrame(new byte[] { 1 });
+        int wakes = 0;
+        handoff.WakeWith(() => wakes++);
+
+        handoff.TakeFrames(false);
+        handoff.TakeFrames(false);
+        handoff.OfferFrame(new byte[] { 2 });
+
+        Assert.Null(handoff.TakeFrame());
+        Assert.Equal(0, wakes);
+        Assert.Equal(2, handoff.TakeDroppedFrames());
+
+        handoff.TakeFrames(true);
+        handoff.OfferFrame(new byte[] { 3 });
+        handoff.TakeFrames(true);
+        Assert.Equal(1, wakes);
+        Assert.NotNull(handoff.TakeFrame());
+    }
+
+    [Fact]
     public void EveryFrameDroppedUnsent_IsCounted_ReplacedOrExpired_AndTheCountStartsAgainOnceTaken() {
         var handoff = new CoolerHandoff(_clock);
         Assert.Equal(0, handoff.TakeDroppedFrames());

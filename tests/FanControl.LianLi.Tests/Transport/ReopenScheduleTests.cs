@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
+using Xunit;
+
+namespace FanControl.LianLi.Tests.Transport;
+
+/// <summary>
+/// The reopen schedule on a hand-set clock: when it tries, that an open alone never starts it afresh,
+/// what condition it gives meanwhile, and how few lines an outage costs.
+/// </summary>
+public class ReopenScheduleTests {
+    private readonly FakeDeviceCallClock _clock = new FakeDeviceCallClock();
+    private readonly FakeLogger _log = new FakeLogger();
+    private readonly ReopenSchedule _schedule;
+
+    public ReopenScheduleTests() {
+        _schedule = new ReopenSchedule("dev", _clock, _log);
+    }
+
+    // Offers a try every tenth of a second until the clock reads until, failing each with tried, and
+    // returns when the tries were made.
+    private List<long> Offer(long until, Action tried) {
+        var times = new List<long>();
+        for (; _clock.NowMilliseconds < until; _clock.NowMilliseconds += 100) {
+            if (_schedule.ShouldAttempt()) {
+                times.Add(_clock.NowMilliseconds);
+                tried();
+            }
+        }
+
+        return times;
+    }
+
+    private void OpensThenFails() {
+        _schedule.Opened();
+        _schedule.Succeeded(answered: false);
+        Assert.True(_schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer"));
+    }
+
+    [Fact]
+    public void Constructor_RejectsMissingDependencies() {
+        Assert.Throws<ArgumentNullException>(() => new ReopenSchedule(null!, _clock, _log));
+        Assert.Throws<ArgumentNullException>(() => new ReopenSchedule("dev", null!, _log));
+        Assert.Throws<ArgumentNullException>(() => new ReopenSchedule("dev", _clock, null!));
+    }
+
+    [Fact]
+    public void ADeviceThatOpensAndFailsAgain_IsTriedLessAndLessOften_NotOnEveryTransfer() {
+        Assert.Equal(DeviceHealth.Ok, _schedule.Condition.Health);
+        Assert.False(_schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer"));
+
+        List<long> tries = Offer(600000, OpensThenFails);
+
+        Assert.Equal(new long[] { 0, 5000, 15000, 35000, 65000, 95000 }, tries.Take(6));
+        Assert.InRange(tries.Count, 20, 25);
+    }
+
+    [Fact]
+    public void TheGapGrowsAcrossOpensThatFailAndTransfersThatFail() {
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        int tries = 0;
+
+        List<long> times = Offer(66000, () => {
+            if (tries++ % 2 == 0) {
+                _schedule.OpenFailed(DeviceFaultReason.OpenFailed, "refused");
+            } else {
+                OpensThenFails();
+            }
+        });
+
+        Assert.Equal(new long[] { 0, 5000, 15000, 35000, 65000 }, times);
+    }
+
+    [Fact]
+    public void OnlyASuccessTenSecondsAfterTheOpen_StartsTheScheduleAfresh() {
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _clock.NowMilliseconds = 1000;
+        _schedule.Succeeded(answered: true);
+        _clock.NowMilliseconds = 3000;
+        Assert.True(_schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung"));
+        Assert.False(_schedule.ShouldAttempt()); // the gap of the first try still runs
+
+        _clock.NowMilliseconds = 5000;
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _clock.NowMilliseconds = 14999;
+        _schedule.Succeeded(answered: true);
+        Assert.Equal(DeviceHealth.Recovering, _schedule.Condition.Health);
+        _clock.NowMilliseconds = 15000;
+        _schedule.Succeeded(answered: true);
+        Assert.Same(DeviceCondition.Ok, _schedule.Condition);
+        Assert.Equal(
+            new[] { "  reopened dev after 1 faulted transfer(s)", "  dev works again after 15 s and 2 tries" }, _log.Messages);
+        Assert.Empty(_log.Faults);
+
+        Assert.False(_schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung"));
+        Assert.True(_schedule.ShouldAttempt());
+    }
+
+    [Fact]
+    public void AFaultAfterHoursOfHealth_IsTriedAtOnce_AndARecoveryAtTheFirstTryCostsOneLine() {
+        _clock.NowMilliseconds = 3 * 3600 * 1000;
+        _schedule.Succeeded(answered: true);
+        Assert.False(_schedule.Faulted(DeviceFaultReason.TransferFailed, "gone"));
+
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _clock.NowMilliseconds += ReopenSchedule.HealthyAfterMilliseconds;
+        _schedule.Succeeded(answered: true);
+
+        Assert.Equal("  reopened dev after 1 faulted transfer(s)", Assert.Single(_log.Messages));
+    }
+
+    [Fact]
+    public void AnHourOfHang_CostsAFewLines_AndADayOneAnHour() {
+        _schedule.Succeeded(answered: true);
+        _clock.NowMilliseconds = 700;
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        Offer(3600000, OpensThenFails);
+
+        Assert.Equal(
+            new[] {
+                "  reopened dev after 1 faulted transfer(s)",
+                "  dev has not answered for 15 s, after 3 tries; first error: hung; latest: no answer; last good transfer: 700 ms before. It is tried again every 30 s",
+                "  dev still not back after 600 s and 22 tries; latest error: no answer",
+            },
+            _log.Messages);
+        Assert.Equal(_log.Messages[1], Assert.Single(_log.Faults));
+
+        Offer(24 * 3600 * 1000, OpensThenFails);
+        Assert.Equal(3 + 23, _log.Messages.Count);
+    }
+
+    [Fact]
+    public void TheSummary_SaysWhenTheErrorIsStillTheSame() {
+        _schedule.Faulted(DeviceFaultReason.NotFound, "gone");
+        Offer(601000, () => _schedule.OpenFailed(DeviceFaultReason.NotFound, "gone"));
+
+        Assert.Equal(
+            "  dev has not been connected for 15 s, after 3 tries; first error: gone; latest: gone; last good transfer: none. It is tried again every 30 s",
+            _log.Messages[0]);
+        Assert.EndsWith("latest error: the same", _log.Messages[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Condition_IsRecoveringThenNotAnswering_UntilTheDeviceAnswersARead() {
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        Offer(15000, OpensThenFails);
+        Assert.Equal(DeviceHealth.Recovering, _schedule.Condition.Health);
+        Offer(16000, OpensThenFails);
+        Assert.Equal(DeviceHealth.NotAnswering, _schedule.Condition.Health);
+        Assert.Equal(16, _schedule.Condition.Seconds);
+        Assert.Equal(DeviceFaultReason.ReadTimeout, _schedule.Condition.Reason);
+
+        // It opens and takes a write: no more than a hung device does.
+        _clock.NowMilliseconds = 35000;
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _schedule.Succeeded(answered: false);
+        Assert.Equal(DeviceHealth.NotAnswering, _schedule.Condition.Health);
+        _schedule.Succeeded(answered: true);
+        Assert.Equal(DeviceHealth.Recovering, _schedule.Condition.Health);
+
+        // Failing again before it has proved itself, it is not given another fifteen seconds.
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        Assert.Equal(DeviceHealth.NotAnswering, _schedule.Condition.Health);
+
+        _clock.NowMilliseconds = 65000;
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _clock.NowMilliseconds = 75000;
+        _schedule.Succeeded(answered: true);
+        Assert.Equal(DeviceHealth.Ok, _schedule.Condition.Health);
+        Assert.Equal(2, _log.Faults.Count);
+        Assert.Equal("  dev works again after 75 s and 5 tries", _log.Faults[1]);
+    }
+
+    [Fact]
+    public void Condition_OfADeviceWindowsDoesNotHave_IsMissing() {
+        _schedule.Faulted(DeviceFaultReason.TransferFailed, "gone");
+        Offer(16000, () => _schedule.OpenFailed(DeviceFaultReason.NotFound, "no device"));
+
+        Assert.Equal(DeviceHealth.Missing, _schedule.Condition.Health);
+        Assert.Equal(DeviceFaultReason.NotFound, _schedule.Condition.Reason);
+    }
+
+    // The monotonic clock runs on while the PC sleeps, and nothing is offered meanwhile.
+    [Fact]
+    public void AnOutageThatASleepInterrupts_IsMeasuredFromTheWake_WhichTriesAtOnce() {
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        Offer(6000, OpensThenFails);
+
+        _clock.NowMilliseconds = 8 * 3600 * 1000;
+        Assert.True(_schedule.ShouldAttempt());
+        OpensThenFails();
+
+        Assert.Equal(DeviceHealth.Recovering, _schedule.Condition.Health);
+        Assert.Equal(0, _schedule.Condition.Seconds);
+        Assert.Empty(_log.Faults);
+    }
+}

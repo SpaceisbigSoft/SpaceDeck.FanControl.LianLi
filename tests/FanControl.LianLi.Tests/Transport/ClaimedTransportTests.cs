@@ -22,6 +22,7 @@ public sealed class ClaimedTransportTests {
         Assert.Equal(inner.Generation, claimed.Generation);
         inner.IsFaulted = true;
         Assert.True(claimed.IsFaulted);
+        Assert.Same(inner.Condition, claimed.Condition);
         Assert.Same(inner, claimed.Inner);
 
         claimed.Dispose();

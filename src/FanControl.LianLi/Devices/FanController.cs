@@ -241,7 +241,7 @@ internal sealed class FanController : IFanDevice {
     }
 
     /// <summary>Read every channel's RPM into the cache, ignoring implausible (garbage) readings.</summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
         lock (_lock) {
             _polls++;
         }
@@ -276,6 +276,8 @@ internal sealed class FanController : IFanDevice {
                 _log.Write(line);
             }
         }
+
+        return PollOutcome.Polled;
     }
 
     public void Dispose() {

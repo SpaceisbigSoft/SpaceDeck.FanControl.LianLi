@@ -60,8 +60,7 @@ internal sealed class FakeFanGroupDevice : IFanDevice, IFanSpeedSource, IDrivenS
     public void ApplyPending() {
     }
 
-    public void PollRpm() {
-    }
+    public PollOutcome PollRpm() => PollOutcome.Polled;
 
     public void ForgetReadings() {
     }

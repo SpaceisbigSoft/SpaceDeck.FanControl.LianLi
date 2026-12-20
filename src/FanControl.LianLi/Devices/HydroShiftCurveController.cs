@@ -203,7 +203,7 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
     /// command is a stale one and is ignored, logged once per run, so the caches keep their last
     /// good values instead of taking a tachometer's bytes for a temperature.
     /// </summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
         lock (_lock) {
             _polls++;
         }
@@ -233,6 +233,8 @@ internal sealed class HydroShiftCurveController : IFanDevice, ITemperatureSource
         if (status.HasValue) {
             RecordSyncState(status.Value.FollowsMotherboard);
         }
+
+        return PollOutcome.Polled;
     }
 
     public void Dispose() {

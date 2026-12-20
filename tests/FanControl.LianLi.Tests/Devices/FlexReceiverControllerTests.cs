@@ -463,7 +463,7 @@ public sealed class FlexReceiverControllerTests {
         rig.Transport.FailReads = true;
         controller.SetTarget(0, 80);
         Assert.Throws<IOException>(controller.ApplyPending);
-        Assert.Throws<IOException>(controller.PollRpm);
+        Assert.Throws<IOException>(() => controller.PollRpm());
         Assert.DoesNotContain(rig.Transport.Writes, w => w[0] == 0x13);
         Assert.Empty(controller.DrivenSensorIds);
 
@@ -486,7 +486,7 @@ public sealed class FlexReceiverControllerTests {
         controller.SettleOwnership();
         controller.SetTarget(0, 40);
         api.WriteResults.Enqueue((false, 0, 31));
-        Assert.Throws<IOException>(controller.PollRpm);
+        Assert.Throws<IOException>(() => controller.PollRpm());
         Assert.Equal(1, transport.Generation);
         Assert.False(controller.IsDrivingChain);
         api.Written.Clear();
@@ -514,7 +514,7 @@ public sealed class FlexReceiverControllerTests {
         controller.SettleOwnership();
         controller.SetTarget(0, 40);
         api.WriteResults.Enqueue((false, 0, 31));
-        Assert.Throws<IOException>(controller.PollRpm);
+        Assert.Throws<IOException>(() => controller.PollRpm());
         api.Written.Clear();
 
         api.Replies.Enqueue((Status(OtherMac, 2, 900, 900), 0));

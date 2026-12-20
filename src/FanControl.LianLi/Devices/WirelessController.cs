@@ -433,16 +433,18 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     /// Nothing is read while the master is unknown, as <c>RefreshList</c> reads nothing without one.
     /// A sensor added, or a device driven again that kept its sensors, raises <see cref="TopologyChanged"/>.
     /// </summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
         DateTime now = _clock.UtcNow;
         if (ClockSpan.Since(now, _lastReadUtc) < CycleInterval) {
-            return;
+            return PollOutcome.Skipped;
         }
 
         _lastReadUtc = now;
         if (Refresh()) {
             TopologyChanged?.Invoke(this, EventArgs.Empty);
         }
+
+        return PollOutcome.Polled;
     }
 
     /// <summary>Release both dongles.</summary>

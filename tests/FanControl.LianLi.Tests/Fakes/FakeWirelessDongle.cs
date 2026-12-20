@@ -27,6 +27,8 @@ internal sealed class FakeWirelessDongle : IDeviceTransport {
 
     public bool IsFaulted { get; set; }
 
+    public DeviceCondition Condition => DeviceCondition.Ok;
+
     public int DisposeCount { get; private set; }
 
     public int ReadCount { get; private set; }

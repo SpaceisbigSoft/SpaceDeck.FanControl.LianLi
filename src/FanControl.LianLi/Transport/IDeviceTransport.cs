@@ -33,6 +33,13 @@ internal interface IDeviceTransport : IDisposable {
     bool IsFaulted { get; }
 
     /// <summary>
+    /// Whether the device answers, for how long it has not, and why. A handle that faults and is
+    /// reopened in a moment only makes it <see cref="DeviceHealth.Recovering"/>. Read on the worker
+    /// thread only.
+    /// </summary>
+    DeviceCondition Condition { get; }
+
+    /// <summary>
     /// Write a raw output report. A write starts a new request/reply exchange, so both transports
     /// first discard whatever input is queued and unread: read the reply to one write before making
     /// the next. No-ops if the stream is not writable.

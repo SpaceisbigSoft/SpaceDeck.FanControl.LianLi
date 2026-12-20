@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -752,5 +753,111 @@ public class WinUsbTransportTests {
         Assert.Equal(
             "  close of " + Path + " timed out after 2000 ms; handles left for Windows to reclaim",
             Assert.Single(_log.Messages));
+    }
+
+    // ---------- a device that opens and does not work ----------
+
+    private List<long> Offer(WinUsbTransport transport, long until, Action<WinUsbTransport> transfer) {
+        var opens = new List<long>();
+        for (; _clock.NowMilliseconds < until; _clock.NowMilliseconds += 100) {
+            int before = OpenCount;
+            try {
+                transfer(transport);
+            } catch (IOException) {
+                // Every transfer of these tests fails; when each was let through to the device is asserted.
+            }
+
+            if (OpenCount > before) {
+                opens.Add(_clock.NowMilliseconds);
+            }
+        }
+
+        return opens;
+    }
+
+    [Theory]
+    [InlineData(121, true)] // ERROR_SEM_TIMEOUT: the pipe timeout ran out
+    [InlineData(31, false)]
+    public void ADongleThatOpensButTakesNoWrite_IsTriedLessAndLessOften_AndClosedAfterEachTry(int error, bool timedOut) {
+        using WinUsbTransport transport = Open();
+
+        List<long> opens = Offer(transport, 3600000, t => {
+            _api.WriteResults.Clear();
+            _api.WriteResults.Enqueue((false, 0, error));
+            t.Write(Packet(1));
+        });
+
+        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 65100, 95100 }, opens.Take(6));
+        Assert.InRange(_log.Messages.Count, 1, 9);
+        Assert.Equal(DeviceHealth.NotAnswering, transport.Condition.Health);
+        Assert.Equal(timedOut ? DeviceFaultReason.WriteTimeout : DeviceFaultReason.TransferFailed, transport.Condition.Reason);
+        Assert.All(_api.Interfaces, handle => Assert.Equal(1, handle.Releases));
+        Assert.All(_api.Devices, handle => Assert.Equal(1, handle.Releases));
+    }
+
+    [Fact]
+    public void ADongleThatTakesWritesButWhoseReadsFail_IsTriedLessAndLessOften() {
+        using WinUsbTransport transport = Open();
+
+        List<long> opens = Offer(transport, 100000, t => {
+            _api.Replies.Clear();
+            t.Write(Packet(1));
+            _api.Replies.Enqueue((null, 31));
+            t.Read(64);
+        });
+
+        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 65100, 95100 }, opens);
+    }
+
+    [Fact]
+    public void ADongleThatIsUnplugged_IsMissing_AndAReopenThatTimesOutIsNot() {
+        using WinUsbTransport transport = Open();
+        Fault(transport);
+        for (int i = 0; i < 4; i++) {
+            _api.OpenDeviceErrors.Enqueue(2);
+        }
+
+        Offer(transport, 20000, t => t.Write(Packet(1)));
+        Assert.Equal(DeviceHealth.Missing, transport.Condition.Health);
+
+        _calls.TimesOut = operation => operation.StartsWith("reopen", StringComparison.Ordinal);
+        _clock.NowMilliseconds = 35000;
+        Assert.Throws<IOException>(() => transport.Write(Packet(1)));
+        Assert.Equal(DeviceHealth.NotAnswering, transport.Condition.Health);
+    }
+
+    [Fact]
+    public void ADongleThatAnswersAgain_EndsTheOutageAfterTenSeconds() {
+        using WinUsbTransport transport = Open();
+        Fault(transport);
+        _api.OpenDeviceErrors.Enqueue(5);
+        Assert.Throws<IOException>(() => transport.Write(Packet(1)));
+        _clock.NowMilliseconds = 5000;
+        transport.Write(Packet(1));
+        Assert.Equal(DeviceHealth.Recovering, transport.Condition.Health);
+
+        _clock.NowMilliseconds = 15000;
+        _api.Replies.Enqueue((Packet(7), 0));
+        transport.Read(64);
+
+        Assert.Same(DeviceCondition.Ok, transport.Condition);
+    }
+
+    [Fact]
+    public void AFailedTrialWhoseHandlesWillNotClose_IsLoggedOnce_UntilACloseWorks() {
+        using WinUsbTransport transport = Open();
+        Fault(transport);
+        _api.OnCall = call => {
+            if (call.StartsWith("OpenDevice", StringComparison.Ordinal)) {
+                _api.WriteResults.Enqueue((false, 0, 31));
+            }
+        };
+        _calls.TimesOut = operation => operation.StartsWith("close", StringComparison.Ordinal);
+        Assert.Throws<IOException>(() => transport.Write(Packet(1)));
+        _calls.Abandoned.ToList().ForEach(call => call(CancellationToken.None));
+        _clock.NowMilliseconds = 5000;
+        Assert.Throws<IOException>(() => transport.Write(Packet(1)));
+
+        Assert.Single(_log.Messages, m => m.Contains("close of " + Path + " timed out", StringComparison.Ordinal));
     }
 }

@@ -24,6 +24,25 @@ internal sealed class FakeLogger : ILog {
     /// <summary>When set, a line containing this text throws after it is recorded, as a failing sink would.</summary>
     public string? FailOn { get; set; }
 
+    private readonly List<string> _faults = new List<string>();
+
+    /// <summary>The lines written as faults, which are in <see cref="Messages"/> too, as a snapshot.</summary>
+    public IReadOnlyList<string> Faults {
+        get {
+            lock (_gate) {
+                return _faults.ToArray();
+            }
+        }
+    }
+
+    public void WriteFault(string message) {
+        lock (_gate) {
+            _faults.Add(message);
+        }
+
+        Write(message);
+    }
+
     public void Write(string message) {
         lock (_gate) {
             _messages.Add(message);

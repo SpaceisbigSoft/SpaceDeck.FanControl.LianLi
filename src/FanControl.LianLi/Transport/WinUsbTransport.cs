@@ -18,7 +18,7 @@ namespace FanControl.LianLi.Transport;
 /// pipe timeouts of the device's <see cref="WinUsbPipePolicy"/>; there are no HID reports, so the
 /// feature and input-report calls are not supported. Every call that reaches the device - transfer,
 /// reopen, close - is bounded. A device that stops taking writes or stops answering requests is
-/// marked faulted and reopened on the same path on the <see cref="DoublingBackoff"/> schedule, the
+/// marked faulted and reopened on the same path on the <see cref="ReopenSchedule"/>, the
 /// recovery L-Connect's own RF code relies on (<c>WinUsb.RfSend</c> closes the dongle on any failed
 /// write and opens it again on the next call).
 /// </summary>
@@ -80,12 +80,14 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     private bool _flushFailing;
     private bool _draining;
 
+    // Whether the last close failed or timed out, so a run of them is logged once as well.
+    private bool _closeFailing;
+
     private volatile bool _faulted;
-    private readonly DoublingBackoff _reopenBackoff;
+    private readonly ReopenSchedule _reopens;
 
     // Each operation's name on this device, built once (see Describe).
     private readonly Dictionary<string, string> _described = new Dictionary<string, string>(StringComparer.Ordinal);
-    private int _faultedTransfers;
     private int _generation;
     private int _disposed;
 
@@ -104,7 +106,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         _api = api;
         _calls = calls;
         _delay = delay;
-        _reopenBackoff = new DoublingBackoff(DoublingBackoff.DeviceFirstGapMilliseconds, DoublingBackoff.DeviceMaximumGapMilliseconds, calls.Clock);
+        _reopens = new ReopenSchedule(devicePath, calls.Clock, log);
     }
 
     /// <summary>
@@ -154,6 +156,8 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
     public bool IsFaulted => _faulted;
 
+    public DeviceCondition Condition => _reopens.Condition;
+
     public void Write(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));
@@ -191,7 +195,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             () => cancelOutcome = CancelPendingTransfers(opened));
 
         if (!completed) {
-            throw FailedWrite(string.Format(
+            throw FailedWrite(DeviceFaultReason.WriteTimeout, string.Format(
                 CultureInfo.InvariantCulture,
                 "WinUsb_WritePipe timed out after {0} ms; {1}",
                 timeout,
@@ -201,14 +205,16 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         RecordFlush(flushed, flushError);
 
         if (!written) {
-            throw FailedWrite(string.Format(
+            throw FailedWrite(error == ErrorSemTimeout ? DeviceFaultReason.WriteTimeout : DeviceFaultReason.TransferFailed, string.Format(
                 CultureInfo.InvariantCulture, "WinUsb_WritePipe failed (error {0})", error));
         }
 
         if (transferred != report.Length) {
-            throw FailedWrite(string.Format(
+            throw FailedWrite(DeviceFaultReason.TransferFailed, string.Format(
                 CultureInfo.InvariantCulture, "WinUsb_WritePipe wrote {0} of {1} bytes", transferred, report.Length));
         }
+
+        _reopens.Succeeded(answered: false);
     }
 
     // A flush that fails leaves whatever WinUSB still held in front of the next reply. The reply
@@ -269,8 +275,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             () => cancelOutcome = CancelPendingTransfers(opened));
 
         if (!completed) {
-            Fault();
-            throw new IOException(string.Format(
+            throw Fault(DeviceFaultReason.ReadTimeout, string.Format(
                 CultureInfo.InvariantCulture,
                 "WinUsb_ReadPipe timed out after {0} ms; {1}; device unresponsive, handle faulted.",
                 timeout,
@@ -278,8 +283,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         }
 
         if (error != 0) {
-            Fault();
-            throw new IOException(string.Format(
+            throw Fault(DeviceFaultReason.TransferFailed, string.Format(
                 CultureInfo.InvariantCulture, "WinUsb_ReadPipe failed (error {0}); handle faulted.", error));
         }
 
@@ -292,6 +296,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             throw new DeviceReplyMissingException("WinUSB interrupt-IN read returned no data.");
         }
 
+        _reopens.Succeeded(answered: true);
         RecordDrain(total - length);
         return buffer;
     }
@@ -351,18 +356,23 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
     // Every failed write is a handle fault, as it is in L-Connect: pause as L-Connect does, latch the
     // fault so the next transfer reopens the dongle, and report the failure with the device.
-    private IOException FailedWrite(string failure) {
+    private IOException FailedWrite(DeviceFaultReason reason, string failure) {
         _delay.Wait(FailedWriteSettleMilliseconds);
-        Fault();
-        return new IOException(failure + "; handle faulted.");
+        return Fault(reason, failure + "; handle faulted.");
     }
 
     // The handle no longer reaches the device: latch the fault and move the generation on, as
     // HidTransport does and for the same reason - the next transfer reopens the device inside its
-    // own call, and the controller above must see the loss before that transfer goes out.
-    private void Fault() {
+    // own call, and the controller above must see the loss before that transfer goes out. One that was
+    // reopened and has failed again is closed at once, as there too. Returns the failure to throw.
+    private IOException Fault(DeviceFaultReason reason, string failure) {
         _faulted = true;
         _generation++;
+        if (_reopens.Faulted(reason, failure)) {
+            Close(_opened);
+        }
+
+        return new IOException(failure);
     }
 
     // Cancel a transfer that ran out its bound, and say how, for the fault line. Both pipes are
@@ -409,8 +419,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             return;
         }
 
-        _faultedTransfers++;
-        if (!_reopenBackoff.ShouldAttempt()) {
+        if (!_reopens.ShouldAttempt()) {
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "{0} skipped: WinUSB handle faulted, reopen pending.", operation));
         }
@@ -436,6 +445,8 @@ internal sealed class WinUsbTransport : IDeviceTransport {
                 ReopenTimeoutMilliseconds,
                 () => { });
         } catch (IOException ex) {
+            _reopens.OpenFailed(
+                ex is DeviceNotFoundException ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed, ex.Message);
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} skipped: reopen of {1} failed: {2}",
@@ -446,6 +457,9 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
         OpenedInterface? reopened = handoff.Take();
         if (reopened is null) {
+            _reopens.OpenFailed(
+                DeviceFaultReason.OpenFailed,
+                string.Format(CultureInfo.InvariantCulture, "reopen timed out after {0} ms", ReopenTimeoutMilliseconds));
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} skipped: reopen of {1} timed out after {2} ms; device not answering Windows, handle still faulted.",
@@ -456,10 +470,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
         _opened = reopened;
         _faulted = false;
-        _reopenBackoff.Reset();
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture, "  reopened {0} after {1} faulted transfer(s)", _devicePath, _faultedTransfers));
-        _faultedTransfers = 0;
+        _reopens.Opened();
     }
 
     // Open the device through its USB device interface and bind WinUSB to it, then set the per-pipe
@@ -469,7 +480,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         IWinUsbApi api, string devicePath, WinUsbPipePolicy policy, CancellationToken token) {
         token.ThrowIfCancellationRequested();
         SafeHandle device = api.OpenDevice(devicePath, out int error)
-            ?? throw new IOException(string.Format(
+            ?? throw DeviceNotFoundException.ForOpen(error, string.Format(
                 CultureInfo.InvariantCulture, "Failed to open WinUSB device at {0} (error {1}).", devicePath, error));
 
         SafeHandle? usbInterface;
@@ -538,15 +549,20 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             return;
         }
 
-        OpenedInterface opened = _opened;
+        Close(_opened);
+    }
+
+    // The bounded close Dispose and a failed trial share; see Dispose. A device that stays wedged is
+    // closed after every failed trial, so a close that keeps failing is logged once until one works.
+    private void Close(OpenedInterface opened) {
         bool closed;
         try {
             closed = _calls.TryRunCleanup(
                 _devicePath, Describe("close"), _ => opened.Dispose(), CloseTimeoutMilliseconds, () => { });
         }
-#pragma warning disable CA1031 // host boundary: Dispose runs on plugin-owned threads, where an exception ends the FanControl service; the failure is logged
+#pragma warning disable CA1031 // host boundary: a close runs on plugin-owned threads, where an exception ends the FanControl service; the failure is logged
         catch (Exception ex) {
-            _log.Write(string.Format(
+            LogCloseFailure(string.Format(
                 CultureInfo.InvariantCulture,
                 "  close of {0} failed: {1}: {2}; handles left for Windows to reclaim",
                 _devicePath,
@@ -557,11 +573,21 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 #pragma warning restore CA1031
 
         if (!closed) {
-            _log.Write(string.Format(
+            LogCloseFailure(string.Format(
                 CultureInfo.InvariantCulture,
                 "  close of {0} timed out after {1} ms; handles left for Windows to reclaim",
                 _devicePath,
                 CloseTimeoutMilliseconds));
+            return;
+        }
+
+        _closeFailing = false;
+    }
+
+    private void LogCloseFailure(string line) {
+        if (!_closeFailing) {
+            _closeFailing = true;
+            _log.Write(line);
         }
     }
 

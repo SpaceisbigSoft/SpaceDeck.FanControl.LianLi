@@ -21,6 +21,9 @@ public sealed class PluginLoggerLogTests {
 
         Assert.True(SpinWait.SpinUntil(() => host.Messages.Count == 50, TimeSpan.FromSeconds(5)));
         Assert.Equal(Enumerable.Range(0, 50).Select(i => "m" + i), host.Messages);
+        log.WriteFault("fault");
+        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count == 51, TimeSpan.FromSeconds(5)));
+        Assert.Equal("fault", host.Messages[50]);
     }
 
     [Fact]

@@ -28,6 +28,8 @@ internal sealed class ClaimedTransport : IDeviceTransport {
 
     public bool IsFaulted => _inner.IsFaulted;
 
+    public DeviceCondition Condition => _inner.Condition;
+
     public void Write(byte[] report) => _inner.Write(report);
 
     public void SetFeature(byte[] report) => _inner.SetFeature(report);

@@ -1648,6 +1648,8 @@ public sealed class LianLiPluginLifecycleTests {
 
         public bool IsFaulted => false;
 
+        public DeviceCondition Condition => DeviceCondition.Ok;
+
         public void Write(byte[] report) {
         }
 

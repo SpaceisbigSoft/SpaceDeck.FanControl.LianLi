@@ -1,0 +1,137 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using FanControl.LianLi.Devices;
+using FanControl.LianLi.Protocol;
+using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
+using FanControl.LianLi.Worker;
+using Xunit;
+
+namespace FanControl.LianLi.Tests.Devices;
+
+/// <summary>
+/// A Galahad II Vision LCD whose USB side hangs - it opens, and no transfer on it ever completes - under
+/// the whole stack: the loop, the controller and the real HID transport over a scripted hid.dll, with
+/// SpaceDeck's frames coming in all the while.
+/// </summary>
+public sealed class Galahad2HangTests : IDisposable {
+    private const int VisionProductId = 0x7395;
+    private const string Path = @"\\?\hid#vid_0416&pid_7395&mi_01#fake";
+
+    private readonly FakeHidApi _hid = new FakeHidApi();
+    private readonly FakeDeviceCallClock _callClock = new FakeDeviceCallClock();
+    private readonly FakeClock _clock = new FakeClock();
+    private readonly FakeLogger _log = new FakeLogger();
+    private readonly CoolerHandoff _handoff;
+    private readonly Galahad2Controller _controller;
+    private readonly ControllerLoop _loop;
+    private bool _hung;
+
+    public Galahad2HangTests() {
+        _handoff = new CoolerHandoff(_clock);
+        var gate = new DeviceCallGate(new FakeDeviceCallRunner(), _callClock, _log);
+        HidTransport transport = HidTransport.Open(
+            new HidInterface(0x0416, VisionProductId, Path, new HidCapabilities(0xFF1B, 64, 1024, 33)), _hid, _log, gate, new FakeTransferDelay(), CancellationToken.None);
+        _controller = new Galahad2Controller(0, transport, VisionProductId, _clock, _log, _handoff);
+        _loop = new ControllerLoop(0, _controller, _log, 1000);
+        _hid.OnCall = call => {
+            if (call.StartsWith("WriteFile", StringComparison.Ordinal)) {
+                _hid.Transfers.Clear();
+                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung });
+            } else if (call.StartsWith("ReadFile", StringComparison.Ordinal)) {
+                _hid.Transfers.Clear();
+                byte[] reply = CommandPacket.Build(0x81, 0x04, 0xB0, 0x0A, 0xF0, 1, 30, 5);
+                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung, Reply = reply });
+            }
+        };
+    }
+
+    // The loop was never started, so stopping it releases the controller here.
+    public void Dispose() {
+        _loop.Dispose();
+        _controller.Dispose();
+    }
+
+    // Twenty-five frames a second for this long, the loop woken for each as the worker runs it: the
+    // ticks it ran, which are the frames that woke it and the one a second it makes of its own accord.
+    private void Run(int seconds) {
+        bool woken = false;
+        _handoff.WakeWith(() => woken = true);
+        for (int frame = 0; frame < seconds * 25; frame++) {
+            _clock.Advance(TimeSpan.FromMilliseconds(40));
+            _callClock.NowMilliseconds += 40;
+            woken = false;
+            _handoff.OfferFrame(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
+            if (woken || frame % 25 == 0) {
+                _loop.Tick();
+            }
+        }
+    }
+
+    [Fact]
+    public void AnHourOfHang_IsQuiet_ClearsTheReadings_AndEndsByItself_WithThePumpsCommandFirst() {
+        _controller.SetTarget(0, 40);
+        Run(60);
+        Assert.Equal(30.5f, _controller.GetTemperature(0));
+        Assert.Contains(_hid.Written, packet => packet[0] == 0x02);
+        int linesBefore = _log.Messages.Count;
+
+        _hung = true;
+        Run(14);
+        Assert.Equal(30.5f, _controller.GetTemperature(0)); // as long as a wake may take
+        Assert.Equal(DeviceHealth.Recovering, _controller.Condition.Health);
+        Run(6);
+        Assert.Null(_controller.GetTemperature(0));
+        Assert.Equal(DeviceHealth.NotAnswering, _controller.Condition.Health);
+        int writtenWhenSilent = _hid.Written.Count;
+        Run(3580);
+
+        Assert.InRange(_hid.Written.Count - writtenWhenSilent, 1, 125); // a try every thirty seconds
+        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x02);
+        string[] lines = _log.Messages.Skip(linesBefore).ToArray();
+        Assert.DoesNotContain(lines, line => line.Contains("recovered", StringComparison.Ordinal) || line.Contains("again after", StringComparison.Ordinal));
+        Assert.InRange(lines.Length, 3, 15);
+
+        _hung = false;
+        int writtenBefore = _hid.Written.Count;
+        Run(45);
+        Assert.Equal(30.5f, _controller.GetTemperature(0));
+        Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
+        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), _hid.Written[writtenBefore].Take(64));
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
+        Assert.Equal("G0: the cooler answers again", _log.Faults.First(line => line.Contains("answers again", StringComparison.Ordinal)));
+    }
+
+    // The commands that could change the cooler for good, or reset it and stop its pump for a moment:
+    // upload, reset, streaming and test mode.
+    [Fact]
+    public void WhateverHappens_OnlyTheKnownCommandsAreSent() {
+        _controller.SetTarget(0, 40);
+        Run(20);
+        _hung = true;
+        Run(200);
+        _hung = false;
+        Run(60);
+
+        var commands = new HashSet<(byte Report, byte Command)>(_hid.Written.Select(packet => (packet[0], packet[1])));
+        Assert.Equal(
+            new[] { ((byte)0x01, (byte)0x81), ((byte)0x01, (byte)0x8A), ((byte)0x01, (byte)0x8B), ((byte)0x02, (byte)0x0E) },
+            commands.OrderBy(sent => sent.Report).ThenBy(sent => sent.Command));
+    }
+
+    [Fact]
+    public void AWakeThatTakesFourSeconds_IsNeverNotAnswering() {
+        _controller.SetTarget(0, 40);
+        Run(20);
+        _hung = true;
+        Run(4);
+        _hung = false;
+        Run(30);
+
+        Assert.Empty(_log.Faults);
+        Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
+        Assert.Equal(30.5f, _controller.GetTemperature(0));
+    }
+}

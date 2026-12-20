@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -782,5 +783,136 @@ public class HidTransportTests {
             "  close of " + Path + " failed: InvalidOperationException: close refused; handles left for Windows to reclaim",
             Assert.Single(_log.Messages));
         Assert.Equal(1, Control().Releases);
+    }
+
+    // ---------- a device that opens and does not work ----------
+
+    private void Offer(HidTransport transport, long until, Action<HidTransport> transfer, List<long> opens) {
+        for (; _clock.NowMilliseconds < until; _clock.NowMilliseconds += 100) {
+            int before = _hid.HandlesOf("stream").Count;
+            try {
+                transfer(transport);
+            } catch (IOException) {
+                // Every transfer of these tests fails; when each was let through to the device is asserted.
+            }
+
+            if (_hid.HandlesOf("stream").Count > before) {
+                opens.Add(_clock.NowMilliseconds);
+            }
+        }
+    }
+
+    [Fact]
+    public void ACoolerThatOpensButTakesNoWrite_IsTriedLessAndLessOften_AndCostsTheLogAFewLines() {
+        using HidTransport transport = Open();
+        var opens = new List<long>();
+
+        Offer(transport, 3600000, t => {
+            _hid.Transfers.Clear();
+            _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true });
+            t.Write(new byte[] { 0x01 });
+        }, opens);
+
+        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 65100, 95100 }, opens.Take(6));
+        Assert.InRange(opens.Count(at => at < 600000), 18, 25);
+        Assert.InRange(_log.Messages.Count, 1, 9);
+        Assert.Equal(DeviceHealth.NotAnswering, transport.Condition.Health);
+        Assert.Equal(DeviceFaultReason.WriteTimeout, transport.Condition.Reason);
+        Assert.All(_hid.HandlesOf("stream"), stream => Assert.Equal(1, stream.Releases)); // each trial's closed as it failed
+        Assert.All(_hid.HandlesOf("control"), control => Assert.Equal(1, control.Releases));
+    }
+
+    [Fact]
+    public void ACoolerThatTakesWritesButAnswersNoRead_IsTriedLessAndLessOften() {
+        using HidTransport transport = Open();
+        var opens = new List<long>();
+
+        Offer(transport, 100000, t => {
+            _hid.Transfers.Clear();
+            t.Write(new byte[] { 0x01 });
+            _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true });
+            t.Read(64);
+        }, opens);
+
+        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 65100, 95100 }, opens);
+        Assert.Equal(DeviceFaultReason.ReadTimeout, transport.Condition.Reason);
+    }
+
+    [Fact]
+    public void ACancelTheDriverNeverCompletes_HoldsOneCall_AndOpensNothingMore() {
+        using HidTransport transport = Open();
+        var stuck = new FakeHidTransfer { Pending = true, CancelCompletes = false };
+        _hid.Transfers.Enqueue(stuck);
+        var opens = new List<long>();
+
+        Offer(transport, 600000, t => t.Write(new byte[] { 0x01 }), opens);
+
+        Assert.Empty(opens);
+        Assert.Same(stuck, Assert.Single(_hid.Started));
+        Assert.Equal(DeviceFaultReason.OpenFailed, transport.Condition.Reason);
+
+        stuck.Released!();
+        _clock.NowMilliseconds += DoublingBackoff.DeviceMaximumGapMilliseconds;
+        transport.Write(new byte[] { 0x01 });
+        Assert.Equal(2, _hid.HandlesOf("stream").Count);
+    }
+
+    [Fact]
+    public void ADeviceThatIsUnplugged_IsMissing_AndAReopenThatTimesOutIsNot() {
+        using HidTransport transport = Open();
+        Fault(transport);
+        Assert.Equal(DeviceFaultReason.TransferFailed, transport.Condition.Reason);
+        for (int i = 0; i < 4; i++) {
+            _hid.StreamOpenErrors.Enqueue(2);
+        }
+
+        Offer(transport, 20000, t => t.SetFeature(new byte[] { 0xE0 }), new List<long>());
+        Assert.Equal(DeviceHealth.Missing, transport.Condition.Health);
+
+        _calls.TimesOut = operation => operation.StartsWith("reopen", StringComparison.Ordinal);
+        _clock.NowMilliseconds = 35000;
+        Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+        Assert.Equal(DeviceHealth.NotAnswering, transport.Condition.Health);
+        Assert.Equal(DeviceFaultReason.OpenFailed, transport.Condition.Reason);
+    }
+
+    [Fact]
+    public void AControlTransferThatWorksAgain_EndsTheOutageAfterTenSeconds() {
+        using HidTransport transport = Open();
+        Fault(transport);
+        transport.SetFeature(new byte[] { 0xE0 });
+        Assert.Equal(DeviceHealth.Recovering, transport.Condition.Health);
+
+        _clock.NowMilliseconds = ReopenSchedule.HealthyAfterMilliseconds;
+        transport.GetInputReport(0xE0, 65);
+
+        Assert.Same(DeviceCondition.Ok, transport.Condition);
+    }
+
+    [Fact]
+    public void AFailedTrialWhoseHandlesWillNotClose_IsLoggedOnce_UntilACloseWorks() {
+        using HidTransport transport = Open();
+        Fault(transport);
+        _hid.OnCall = call => {
+            if (call.StartsWith("OpenStreamHandle", StringComparison.Ordinal)) {
+                _hid.TransferResults.Enqueue(1167);
+            }
+        };
+        _calls.TimesOut = operation => operation.StartsWith("close", StringComparison.Ordinal);
+        Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+        _calls.Abandoned.ToList().ForEach(call => call(CancellationToken.None));
+        _clock.NowMilliseconds = 5000;
+        Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+
+        Assert.Single(_log.Messages, m => m.Contains("close of " + Path + " timed out", StringComparison.Ordinal));
+
+        _calls.Abandoned.ToList().ForEach(call => call(CancellationToken.None));
+        _calls.TimesOut = _ => false;
+        _clock.NowMilliseconds = 15000;
+        Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+        _calls.TimesOut = operation => operation.StartsWith("close", StringComparison.Ordinal);
+        _clock.NowMilliseconds = 35000;
+        Assert.Throws<IOException>(() => transport.SetFeature(new byte[] { 0xE0 }));
+        Assert.Equal(2, _log.Messages.Count(m => m.Contains("close of " + Path + " timed out", StringComparison.Ordinal)));
     }
 }

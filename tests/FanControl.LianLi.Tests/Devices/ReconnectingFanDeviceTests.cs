@@ -124,6 +124,44 @@ public class ReconnectingFanDeviceTests {
         Assert.True(device.IsConnected);
     }
 
+    // Until its controller is built the stand-in speaks for a device that is away: at first that is
+    // what a wake looks like, then it is missing or there and not opening, by its last failure.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Condition_IsThatOfADeviceNotReached_ThenTheControllersOwn(bool unplugged) {
+        var clock = new FakeDeviceCallClock();
+        FakeFanDevice? built = null;
+        var device = NewDevice(
+            () => built ?? throw (unplugged ? new DeviceNotFoundException("gone") : new IOException("refused")), clock: clock);
+        Assert.Equal(PollOutcome.Skipped, device.PollRpm());
+        Assert.Equal(DeviceHealth.Recovering, device.Condition.Health);
+
+        for (; clock.NowMilliseconds <= 16000; clock.NowMilliseconds += 1000) {
+            device.PollRpm();
+        }
+
+        Assert.Equal(unplugged ? DeviceHealth.Missing : DeviceHealth.NotAnswering, device.Condition.Health);
+        Assert.Equal(unplugged ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed, device.Condition.Reason);
+        Assert.Equal(17, device.Condition.Seconds);
+
+        built = new FakeFanDevice("ctl/0", "ctl/1"); // one that does not measure it
+        clock.NowMilliseconds = 40000;
+        device.PollRpm();
+        Assert.Same(DeviceCondition.Ok, device.Condition);
+    }
+
+    [Fact]
+    public void Condition_OnceConnected_IsTheControllersOwn() {
+        var transport = new FakeDeviceTransport { Condition = new DeviceCondition(DeviceHealth.Missing, 20, DeviceFaultReason.NotFound) };
+        var cooler = new Galahad2Controller(0, transport, 0x7395, new FakeClock(), new FakeLogger());
+        ReconnectingFanDevice device = NewDevice(() => cooler);
+        device.PollRpm();
+        device.PollRpm();
+
+        Assert.Same(transport.Condition, device.Condition);
+    }
+
     [Fact]
     public void ARepeatedRebuildFailureIsLoggedOnce_AndAChangedOneAgain() {
         string[] failures = { "not yet", "not yet", "gone" };
@@ -550,10 +588,12 @@ public class ReconnectingFanDeviceTests {
         public void ForgetReadings() {
         }
 
-        public void PollRpm() {
+        public PollOutcome PollRpm() {
             if (_controls.Count == 1) {
                 _controls.Add("ctl/1");
             }
+
+            return PollOutcome.Polled;
         }
 
         public void ReplayOnReconnect(Func<bool> replay) {

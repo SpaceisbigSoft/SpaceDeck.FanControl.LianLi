@@ -336,9 +336,9 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     /// speed, add a reading for a fan reported for the first time while the chain is driven here,
     /// and notice the chain changing hands with the wireless controller.
     /// </summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
         if (_anotherReceiver || !TryReadStatus(out WirelessDeviceRecord status)) {
-            return;
+            return PollOutcome.Skipped;
         }
 
         _lastStatus = status;
@@ -381,6 +381,8 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         if (change is FlexReceiverChange noticed) {
             Changed?.Invoke(this, noticed);
         }
+
+        return PollOutcome.Polled;
     }
 
     public void Dispose() {

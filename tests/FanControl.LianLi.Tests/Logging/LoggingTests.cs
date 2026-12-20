@@ -143,6 +143,29 @@ public class LoggingTests {
         }
     }
 
+    // A fault's lines are kept in a file of their own as well, which the ordinary log's rotation does
+    // not reach.
+    [Fact]
+    public void FileLogger_AFaultsLine_IsStillInItsOwnFile_OnceTheLogHasBeenWrittenOver() {
+        string dir = Path.Combine(Path.GetTempPath(), "lianli-log-" + Guid.NewGuid().ToString("N"));
+        try {
+            var logger = new FileLogger(dir, maximumBytes: 64);
+            logger.Write("ordinary");
+            logger.WriteFault("not answering");
+            Assert.Equal(Path.Combine(dir, "plugin-faults.log"), logger.FaultFilePath);
+            Assert.EndsWith("  not answering", File.ReadAllLines(logger.FilePath)[1]);
+
+            for (int i = 0; i < 4; i++) {
+                logger.Write(new string('a', 80));
+            }
+
+            Assert.DoesNotContain("not answering", File.ReadAllText(logger.FilePath) + File.ReadAllText(logger.PreviousFilePath));
+            Assert.EndsWith("  not answering", Assert.Single(File.ReadAllLines(logger.FaultFilePath)));
+        } finally {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void FileLogger_RejectsANonPositiveLimit()
         => Assert.Throws<ArgumentOutOfRangeException>(() => new FileLogger(Path.GetTempPath(), 0));

@@ -46,8 +46,11 @@ internal interface IFanDevice : IDisposable {
     /// <summary>Push any changed-or-stale channel targets to the hardware.</summary>
     void ApplyPending();
 
-    /// <summary>Read every channel's RPM into the cache, ignoring implausible readings.</summary>
-    void PollRpm();
+    /// <summary>
+    /// Read every channel's RPM into the cache, ignoring implausible readings. Says whether the device
+    /// was read at all; one that could not be reached throws.
+    /// </summary>
+    PollOutcome PollRpm();
 
     /// <summary>
     /// Forget every reading - fan speeds and any temperature - so each reads null until the device
