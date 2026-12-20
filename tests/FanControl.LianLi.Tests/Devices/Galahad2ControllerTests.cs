@@ -836,6 +836,56 @@ public class Galahad2ControllerTests {
         Assert.Single(logger.Messages, m => m == "G0: screen frames are sent again (10 bytes in 1 packets)");
     }
 
+    // The limit is checked before each packet, so a frame that runs over on its last packet (or its
+    // only one) goes out whole: it still pauses frames and is logged, with nothing cut.
+    [Fact]
+    public void AFrameThatRunsOverOnItsLastPacket_IsWhole_AndFramesPause() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.OnWrite = report => {
+            if (report[0] == 0x02) {
+                clock.Advance(TimeSpan.FromMilliseconds(1200));
+            }
+        };
+
+        handoff.OfferFrame(Jpeg(10)); // one packet
+        controller.ApplyPending();
+
+        Assert.Single(BPackets(transport));
+        Assert.Single(logger.Messages, m => m == "G0: a screen frame took longer than 1000 ms to write (1200 ms), so no frames are sent for 15 s (logged once until one is sent)");
+
+        transport.Clear();
+        clock.Advance(TimeSpan.FromSeconds(10));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Empty(BPackets(transport));
+
+        // Two packets whose second runs over: whole, paused again, not logged again.
+        transport.OnWrite = report => {
+            if (report[0] == 0x02) {
+                clock.Advance(TimeSpan.FromMilliseconds(600));
+            }
+        };
+        clock.Advance(Galahad2Controller.SlowFramePause);
+        handoff.OfferFrame(Jpeg(2000)); // two packets
+        controller.ApplyPending();
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m.StartsWith("G0: a screen frame took longer", StringComparison.Ordinal));
+
+        transport.Clear();
+        clock.Advance(TimeSpan.FromSeconds(10));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Empty(BPackets(transport));
+
+        // A frame within the limit after the pause goes out and ends the run.
+        transport.OnWrite = null;
+        clock.Advance(Galahad2Controller.SlowFramePause);
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Single(BPackets(transport));
+        Assert.Single(logger.Messages, m => m == "G0: screen frames are sent again (10 bytes in 1 packets)");
+    }
+
     // Only a transfer that failed is dropped with its frame: anything else is a bug, and reaches the
     // controller loop's per-controller catch instead of reading as "could not be sent".
     [Fact]

@@ -549,7 +549,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             foreach (byte[] packet in packets) {
                 // Measured from the frame's start; a clock that stepped back mid-frame reads as no time.
                 if (_clock.UtcNow - now > FrameTimeLimit) {
-                    DropSlowFrame(now);
+                    PauseSlowFrames(now, cut: true);
                     return;
                 }
 
@@ -558,6 +558,13 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
             _lastFrameEndedUtc = _clock.UtcNow;
             _frameTally.Sent(jpeg.Length, now, _lastFrameEndedUtc);
+
+            // The check above runs only before a packet, so a frame that ran over on its last packet
+            // (or its only one) is whole, but the cooler struggled all the same.
+            if (_lastFrameEndedUtc - now > FrameTimeLimit) {
+                PauseSlowFrames(now, cut: false);
+                return;
+            }
         } catch (IOException ex) {
             // A screen frame that cannot be written costs only that frame, never the duties or the
             // status poll. Only a transfer that failed is dropped here - the transports report every
@@ -599,14 +606,16 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         return false;
     }
 
-    private void DropSlowFrame(DateTime started) {
+    private void PauseSlowFrames(DateTime started, bool cut) {
         _lastFrameEndedUtc = _clock.UtcNow;
         _framesPausedUtc = _lastFrameEndedUtc;
         if (!_framesFailing) {
             _framesFailing = true;
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
-                "G{0}: a screen frame took longer than {1:0} ms to write ({2:0} ms so far), so the rest of it was dropped and no frames are sent for {3:0} s (logged once until one is sent)",
+                cut
+                    ? "G{0}: a screen frame took longer than {1:0} ms to write ({2:0} ms so far), so the rest of it was dropped and no frames are sent for {3:0} s (logged once until one is sent)"
+                    : "G{0}: a screen frame took longer than {1:0} ms to write ({2:0} ms), so no frames are sent for {3:0} s (logged once until one is sent)",
                 _index,
                 FrameTimeLimit.TotalMilliseconds,
                 (_lastFrameEndedUtc - started).TotalMilliseconds,
