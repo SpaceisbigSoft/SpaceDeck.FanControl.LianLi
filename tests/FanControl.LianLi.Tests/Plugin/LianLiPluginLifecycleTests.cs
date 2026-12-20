@@ -843,6 +843,7 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.True(runtime.TryTakeRefresh(plugin, out string reason));
         Assert.Equal("a controller came back with sensors the scan did not have", reason);
         Assert.Contains("nothing to register yet but a refresh is already wanted; a placeholder sensor is registered so FanControl hears it", logger.Messages);
+        Assert.Contains("registered 0 control(s): none", logger.Messages);
         plugin.Close();
     }
 

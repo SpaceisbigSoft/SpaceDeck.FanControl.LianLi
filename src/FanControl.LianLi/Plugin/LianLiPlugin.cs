@@ -1412,10 +1412,28 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 : "nothing to register yet but a device is still to come; a placeholder sensor is registered so FanControl hears the refresh that follows it");
         }
 
+        LogRegistered(controls, registered);
         StartPublishing(container);
 #if ENABLE_LIGHTING
         StartOpenRgb();
 #endif
+    }
+
+    // What FanControl was given, so a log shows which ids a curve can be bound to: an id that
+    // changed, or went missing, is why a binding was lost.
+    private void LogRegistered(List<KeyValuePair<IFanDevice, int>> controls, Dictionary<string, string> registered) {
+        var controlIds = new HashSet<string>(controls.Select(control => control.Key.Describe(control.Value).ControlId), StringComparer.Ordinal);
+        string[] readings = registered.Keys.Where(id => !controlIds.Contains(id)).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "registered {0} control(s): {1}",
+            controlIds.Count,
+            controlIds.Count == 0 ? "none" : string.Join(", ", controlIds.OrderBy(id => id, StringComparer.Ordinal))));
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "registered {0} reading(s): {1}",
+            readings.Length,
+            readings.Length == 0 ? "none" : string.Join(", ", readings)));
     }
 
     // SpaceDeck's build: send what was just registered to the SpaceDeck collector, from a thread of
