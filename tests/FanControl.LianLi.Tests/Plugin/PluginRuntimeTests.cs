@@ -313,6 +313,31 @@ public sealed class PluginRuntimeTests {
         Assert.Equal(new[] { "a", "b" }, store.Stored.Select(c => c.Key));
     }
 
+    // The file counts as read only once what it holds is merged: a save in between (another
+    // instance's worker) is refused, rather than writing the file over without the saved controllers.
+    [Fact]
+    public void Persist_WhileTheReadFileIsBeingMerged_SavesNothing() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("a", Remembered("a", 0), clock.UtcNow));
+        var runtime = new PluginRuntime(clock, store);
+        var logger = new FakeLogger();
+        bool saved = false;
+        clock.OnRead = () => {
+            if (!saved) {
+                saved = true;
+                runtime.Persist(logger);
+            }
+        };
+
+        runtime.Restore(logger);
+
+        Assert.Equal(0, store.Saves);
+        Assert.Contains("remembered controllers not saved: the saved ones have not been read yet", logger.Messages);
+        runtime.Persist(logger);
+        Assert.Equal("a", Assert.Single(store.Stored).Key);
+    }
+
     // A clock that stepped back (a dual-boot clock, a time sync at boot) forgets nothing: what was
     // seen "in the future" was seen a moment ago.
     [Fact]

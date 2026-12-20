@@ -117,12 +117,11 @@ internal sealed class PluginRuntime {
         }
 
         IReadOnlyList<StoredController>? read = _store.Load(log);
-        lock (_sync) {
-            _restoring = false;
-            _restored = read != null;
-        }
-
         if (read is null) {
+            lock (_sync) {
+                _restoring = false;
+            }
+
             return;
         }
 
@@ -131,6 +130,11 @@ internal sealed class PluginRuntime {
         int kept = 0;
         int expired = 0;
         lock (_sync) {
+            // Read only once what the file holds is merged, in this same lock: a save between the
+            // two would write the file over without it.
+            _restoring = false;
+            _restored = true;
+
             // A scan that ran before this read numbered its controllers without the file. Any build
             // it started that is still running carries those numbers, so a new epoch begins: what
             // such a build reports is not remembered (see NumberingEpoch).
