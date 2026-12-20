@@ -84,6 +84,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private readonly Guid _instance = Guid.NewGuid();
     private SpaceDeckPublisher? _publisher;
 
+    // SpaceDeck's build: how long FanControl goes between two updates of this plugin object.
+    private readonly UpdateGapDecision _updateGaps = new UpdateGapDecision();
+
     // SpaceDeck's build: the client Load started for the coolers' screens, if any; swapped like the publisher.
     private SpaceDeckScreenClient? _screenClient;
 
@@ -211,6 +214,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     public void Initialize() {
         lock (_sync) {
             StopPublishing();
+            _updateGaps.Restart();
             _idle = !Activate();
             if (_idle) {
                 Reset();
@@ -1510,6 +1514,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     public void Update() {
         if (_idle) {
             return;
+        }
+
+        if (_updateGaps.Updated(_clock.UtcNow) is string gap) {
+            _log.Write(gap);
         }
 
         CaptureReadings();

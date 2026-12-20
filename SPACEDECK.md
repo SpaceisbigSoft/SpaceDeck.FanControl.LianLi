@@ -84,6 +84,10 @@ plugin never reaches a device for it. FanControl, through the plugin, does all f
   updated (which removes the service for a moment), while FanControl runs. Whatever fails here - the catalog, a
   capture, the pipe - is logged and costs only the readings.
 
+The plugin also logs when FanControl itself stalls: `FanControl did not update the plugin for 4200 ms` for each gap
+of more than three seconds between two updates, at most twenty an hour (`UpdateGapDecision`). A PC that slept makes
+one as well; a refresh does not.
+
 In the code: the SpaceDeck-only Plugin-layer types are in `src/FanControl.LianLi/SpaceDeck/` (namespace
 `FanControl.LianLi.SpaceDeck`); the two native calls are the Transport adapters `WindowsNamedPipeApi` and
 `WindowsServiceControlApi`, behind `INamedPipeApi` and `IServiceControlApi`, and every write is bounded by the same
