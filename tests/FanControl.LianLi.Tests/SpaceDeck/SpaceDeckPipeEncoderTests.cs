@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using FanControl.LianLi.SpaceDeck;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.SpaceDeck;
@@ -53,6 +56,35 @@ public class SpaceDeckPipeEncoderTests {
                 + "{\"id\":\"LianLi/1\",\"name\":\"Odd\",\"kind\":\"fans\",\"screen\":{\"width\":1,\"height\":1024,\"format\":\"j\\\"g\"}}"
                 + "],\"sensors\":[]}\n",
             SpaceDeckPipeEncoder.Catalog(hardware, Array.Empty<SpaceDeckSensor>()));
+    }
+
+    [Fact]
+    public void Health_NamesEachStateAndReason_AndLeavesTheReasonOutForADeviceThatAnswers() {
+        var conditions = new[] {
+            DeviceCondition.Ok,
+            new DeviceCondition(DeviceHealth.Recovering, 3, DeviceFaultReason.TransferFailed),
+            new DeviceCondition(DeviceHealth.NotAnswering, 420, DeviceFaultReason.WriteTimeout),
+            new DeviceCondition(DeviceHealth.NotAnswering, 421, DeviceFaultReason.ReadTimeout),
+            new DeviceCondition(DeviceHealth.NotAnswering, 422, DeviceFaultReason.OpenFailed),
+            new DeviceCondition(DeviceHealth.NotAnswering, 423, DeviceFaultReason.NoReply),
+            new DeviceCondition(DeviceHealth.Missing, 86400, DeviceFaultReason.NotFound),
+        };
+
+        string line = SpaceDeckPipeEncoder.Health(
+            conditions.Select((condition, i) => new KeyValuePair<string, DeviceCondition>("LianLi/" + i, condition)).ToArray());
+
+        Assert.Equal(
+            "{\"t\":\"health\",\"devices\":["
+                + "{\"id\":\"LianLi/0\",\"state\":\"ok\",\"seconds\":0},"
+                + "{\"id\":\"LianLi/1\",\"state\":\"recovering\",\"seconds\":3,\"reason\":\"transfer-failed\"},"
+                + "{\"id\":\"LianLi/2\",\"state\":\"notAnswering\",\"seconds\":420,\"reason\":\"write-timeout\"},"
+                + "{\"id\":\"LianLi/3\",\"state\":\"notAnswering\",\"seconds\":421,\"reason\":\"read-timeout\"},"
+                + "{\"id\":\"LianLi/4\",\"state\":\"notAnswering\",\"seconds\":422,\"reason\":\"open-failed\"},"
+                + "{\"id\":\"LianLi/5\",\"state\":\"notAnswering\",\"seconds\":423,\"reason\":\"no-reply\"},"
+                + "{\"id\":\"LianLi/6\",\"state\":\"missing\",\"seconds\":86400,\"reason\":\"not-found\"}"
+                + "]}\n",
+            line);
+        Assert.Throws<ArgumentNullException>(() => SpaceDeckPipeEncoder.Health(null!));
     }
 
     [Fact]

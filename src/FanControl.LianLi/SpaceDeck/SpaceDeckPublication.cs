@@ -41,20 +41,21 @@ internal sealed class SpaceDeckPublication {
     /// Null when there is no reading to send, in which case nothing is started.
     /// </summary>
     public SpaceDeckPublisher? Start(string plugin, Guid instance, IPluginSensorsContainer container)
-        => Start(plugin, instance, container, Array.Empty<string>());
+        => Start(plugin, instance, container, Array.Empty<string>(), new Dictionary<string, IDeviceHealthSource>());
 
     /// <summary>
     /// Start publishing as <see cref="Start(string, Guid, IPluginSensorsContainer)"/> does, with a
-    /// screen on each device whose id is in <paramref name="screens"/>.
+    /// screen on each device whose id is in <paramref name="screens"/>, and say whether each device in
+    /// <paramref name="health"/>, by its id, answers.
     /// </summary>
-    public SpaceDeckPublisher? Start(string plugin, Guid instance, IPluginSensorsContainer container, IEnumerable<string> screens) {
+    public SpaceDeckPublisher? Start(string plugin, Guid instance, IPluginSensorsContainer container, IEnumerable<string> screens, IReadOnlyDictionary<string, IDeviceHealthSource> health) {
         SpaceDeckReadings readings = SpaceDeckReadings.From(container, screens, _log);
         if (readings.Catalog.Sensors.Count == 0) {
             return null;
         }
 
         var publisher = new SpaceDeckPublisher(
-            readings, _pipe, _services, _runner, _clock, _log, plugin, VersionOf(typeof(SpaceDeckPublication).Assembly), instance);
+            readings, _pipe, _services, _runner, _clock, _log, plugin, VersionOf(typeof(SpaceDeckPublication).Assembly), instance, health);
         publisher.Start();
         return publisher;
     }

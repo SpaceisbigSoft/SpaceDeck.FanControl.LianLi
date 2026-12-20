@@ -48,7 +48,7 @@ public class SpaceDeckPublicationTests {
         var container = new FakeSensorsContainer();
         container.FanSensors.Add(new FakePluginSensor("LianLi/0/ch1/fan", "Lian Li GA II LCD Pump RPM", 2800f));
 
-        using SpaceDeckPublisher? publisher = NewPublication().Start("Lian Li Uni", Guid.NewGuid(), container, new[] { "LianLi/0" });
+        using SpaceDeckPublisher? publisher = NewPublication().Start("Lian Li Uni", Guid.NewGuid(), container, new[] { "LianLi/0" }, new Dictionary<string, IDeviceHealthSource>());
 
         Assert.NotNull(publisher);
         Assert.True(SpinWait.SpinUntil(() => _services.Queries.Count == 1, TimeSpan.FromSeconds(10)));

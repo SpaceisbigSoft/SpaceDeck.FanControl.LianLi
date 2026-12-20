@@ -83,6 +83,7 @@ plugin never reaches a device for it. FanControl, through the plugin, does all f
   line and goes on asking Windows for the service, at most every thirty seconds, so SpaceDeck can be installed, or
   updated (which removes the service for a moment), while FanControl runs. Whatever fails here - the catalog, a
   capture, the pipe - is logged and costs only the readings.
+- **Whether the coolers answer.** See "A cooler that stops answering".
 
 The plugin also logs when FanControl itself stalls: `FanControl did not update the plugin for 4200 ms` for each gap
 of more than three seconds between two updates, at most twenty an hour (`UpdateGapDecision`). A PC that slept makes
@@ -96,6 +97,39 @@ publisher's own thread (a thread the plugin starts itself) and two guards at the
 the catalog in `Load` and capturing the values in `Update`, in the same spirit as the opt-in lighting path. FanControl
 creates a new plugin object on every refresh, so each object is one connection with its own `instance` id; the
 collector keeps its catalog across them.
+
+## A cooler that stops answering
+
+A cooler's USB side can hang: Windows still lists it and still opens it, but no transfer on it ever completes, and
+closing FanControl does not help (restarting the device in Windows does). The pump of a Vision LCD is not affected,
+since it follows the motherboard's header. The plugin goes on trying the cooler, says so, and stays out of the way:
+
+- **The tries.** A handle that faults is reopened at once, then after a gap that doubles from five seconds to thirty
+  (`ReopenSchedule`, shared by the HID and the WinUSB transport). An open that succeeds no longer ends that: only a
+  transfer that succeeds ten seconds or more after the open, with no fault in between, does. A cooler that opens and
+  fails again has its handles closed at once, so Windows can restart it while FanControl runs. Nothing is sent to it
+  but the duties and the status request it is sent anyway, the pump's command first. The plugin never resets or
+  restarts a cooler.
+- **The state.** `recovering` for the first moments, which is what a wake looks like. After fifteen seconds and three
+  failed tries, `notAnswering`, or `missing` when Windows has no such device; `notAnswering` too when the transfers
+  succeed but the status request has gone unanswered for fifteen seconds. The readings are then cleared at once, so
+  no curve follows a frozen coolant temperature, and screen frames are neither taken nor allowed to wake the cooler's
+  loop until it answers a read.
+- **On the pipe.** One line for every Galahad II and HydroShift LCD in the catalog, on connecting, with the values
+  after a change, and every thirty seconds; at most one a second, so with the values at most two:
+
+  ```json
+  {"t":"health","devices":[{"id":"LianLi/1","state":"notAnswering","seconds":420,"reason":"write-timeout"}]}
+  ```
+
+  `state` is `ok`, `recovering`, `notAnswering` or `missing`; `seconds` is how long ago the cooler stopped answering
+  (0 when it answers); `reason`, left out when the state is `ok`, is `write-timeout`, `read-timeout`,
+  `transfer-failed`, `open-failed`, `not-found` or `no-reply`. A collector that does not know the line ignores it.
+- **In the log.** The first error, the first reopen, one line when the cooler is taken as not answering (with the
+  first error, the last good transfer, and the last screen frame's size and write time), a summary after ten minutes,
+  after an hour and then hourly, and one line when it is back. The lines that say it stopped and that it is back are
+  also kept in `plugin-faults.log` beside `plugin.log` (256 KB, and one previous file), which the ordinary log's
+  rotation does not reach.
 
 ## The GA II LCD's screen
 
@@ -132,7 +166,8 @@ are a JPEG's.
   write the transport makes first discards the input queued for the handle, so the next write drops an echo that has
   arrived, and the status poll reads past one that arrives later (it takes only a reply that echoes 0x81). Reading the
   echo would cost the loop a read timeout whenever the cooler sends none. A frame is never the write that reopens a
-  cooler that is off the bus: it waits (and expires) instead.
+  cooler that is off the bus: it waits (and expires) instead. While the cooler does not answer, frames are dropped as
+  they come.
 - **What it costs.** Once a minute while frames are sent, `plugin.log` has one line per cooler (`ScreenFrameTally`):
   `G0: screen frames in the last minute: 1740 sent, 12 dropped before sending (replaced by a newer one or expired),
   21.4 ms average and 48.0 ms longest to write one, 38211 bytes average`. A screen nobody draws on logs nothing.
