@@ -14,9 +14,10 @@ namespace FanControl.LianLi.SpaceDeck;
 /// before writing anything, checks that the pipe's server is the <c>SpaceDeckCollector</c> service's
 /// own process; then it sends <c>hello</c>, the catalog, and the values once a second, and the
 /// catalog again whenever the set of readings changes. While the collector is absent it tries again
-/// after a gap that doubles from one second to thirty. A write that blocks for more than five
-/// seconds drops the connection (the bound cancels it), and the next try reconnects. When the
-/// collector is not installed at all it logs one line and stops. Readings only: nothing it does
+/// after a gap that doubles from one second to thirty, whether its service is stopped or does not exist
+/// at all: an update of SpaceDeck removes the service for a moment, and someone may install SpaceDeck
+/// while FanControl runs. A write that blocks for more than five
+/// seconds drops the connection (the bound cancels it), and the next try reconnects. Readings only: nothing it does
 /// reaches a device, and nothing that fails here leaves the thread, so fan control is the same with
 /// or without it. Each run of failures is logged once, at its first failure, and each connection
 /// once, as it is made, so a collector that stays away costs one line, not one every thirty seconds.
@@ -50,9 +51,6 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     /// updating the sensors while it refreshes, and a frozen value must not look like a reading.
     /// </summary>
     public const int StaleAfterMilliseconds = 5000;
-
-    /// <summary>What <see cref="Step"/> returns once the publisher has nothing more to do.</summary>
-    public const int Stopped = -1;
 
     /// <summary>The name a write is bounded under, in the bound's own log line for a late failure.</summary>
     public const string WriteOperation = "SpaceDeck pipe write";
@@ -91,7 +89,6 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     private long _nextConnectAt;
     private int _retryGap = FirstRetryMilliseconds;
     private bool _failing;
-    private bool _off;
 
     /// <summary>Create a publisher of <paramref name="readings"/>; <see cref="Start"/> starts its thread.</summary>
     public SpaceDeckPublisher(
@@ -157,14 +154,9 @@ internal sealed class SpaceDeckPublisher : IDisposable {
 
     /// <summary>
     /// Do one unit of work - connect, or send what is due - and return how long to wait before the
-    /// next, or <see cref="Stopped"/> once there is nothing more to do (the collector is not
-    /// installed). Nothing escapes it: this runs on a thread the plugin starts itself.
+    /// next. Nothing escapes it: this runs on a thread the plugin starts itself.
     /// </summary>
     public int Step() {
-        if (_off) {
-            return Stopped;
-        }
-
         long now = _clock.NowMilliseconds;
         if (_connection is null && now < _nextConnectAt) {
             return Wait(_nextConnectAt - now);
@@ -173,7 +165,7 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         try {
             INamedPipeConnection? connection = _connection ?? Connect(now);
             if (connection is null) {
-                return _off ? Stopped : Wait(_nextConnectAt - now);
+                return Wait(_nextConnectAt - now);
             }
 
             return Publish(now, connection);
@@ -206,13 +198,12 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         }
     }
 
-    // The service first: its process is what the pipe's server must be, and a collector that is
-    // not installed switches the publisher off. Returns the connection, hello sent, or null.
+    // The service first: its process is what the pipe's server must be, so with no service there is
+    // nothing to connect to. Returns the connection, hello sent, or null.
     private INamedPipeConnection? Connect(long now) {
         int? collector = _services.QueryProcessId(ServiceName);
         if (collector is null) {
-            _off = true;
-            _log.Write("SpaceDeck: the SpaceDeck collector is not installed (there is no " + ServiceName + " service), so no readings are sent to it");
+            Failed("there is no " + ServiceName + " service, so it is not installed", now);
             return null;
         }
 
@@ -355,12 +346,7 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     private void Loop() {
         try {
             while (!_stop) {
-                int wait = Step();
-                if (wait == Stopped) {
-                    break;
-                }
-
-                _ = _signal.WaitOne(wait);
+                _ = _signal.WaitOne(Step());
             }
         } finally {
             Disconnect();

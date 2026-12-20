@@ -11,7 +11,7 @@ namespace FanControl.LianLi.Tests.SpaceDeck;
 /// <summary>
 /// The publisher on a fake clock, pipe and service control manager: connect, check the server,
 /// hello, catalog, values once a second, the catalog again when the set changes, the backoff while
-/// the collector is away, the write watchdog, the off switch, and the thread stopping.
+/// the collector is away or not installed, the write watchdog, and the thread stopping.
 /// </summary>
 public class SpaceDeckPublisherTests {
     private static readonly Guid Instance = new Guid("9f1c0000-0000-0000-0000-000000000001");
@@ -151,19 +151,25 @@ public class SpaceDeckPublisherTests {
         Assert.Equal("{\"t\":\"values\",\"values\":[null,null]}\n", Lines()[4]);
     }
 
+    // An update of SpaceDeck removes the service for a moment, and someone may install SpaceDeck while
+    // FanControl runs: either way the readings go out once the service is there.
     [Fact]
-    public void ACollectorThatIsNotInstalled_IsLoggedOnce_AndThePublisherStops() {
+    public void AServiceThatDoesNotExist_IsLoggedOnce_AndConnectedToOnceItDoes() {
         _services.ProcessId = null;
         using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
 
-        Assert.Equal(SpaceDeckPublisher.Stopped, publisher.Step());
-        Assert.Equal(SpaceDeckPublisher.Stopped, publisher.Step());
-
-        Assert.Single(_services.Queries);
+        Assert.Equal(new long[] { 0, 1000, 3000, 7000, 15000, 31000, 61000, 91000 }, AttemptTimes(publisher, 8));
         Assert.Empty(_pipe.Attempts);
         Assert.Equal(
-            "SpaceDeck: the SpaceDeck collector is not installed (there is no SpaceDeckCollector service), so no readings are sent to it",
+            "SpaceDeck: not connected to SpaceDeck's collector (there is no SpaceDeckCollector service, so it is not installed); trying again in the background, at most every 30 s",
             Assert.Single(_log.Messages));
+
+        _services.ProcessId = FakeServiceControlApi.CollectorProcessId;
+        publisher.Step();
+
+        Assert.Equal(Hello, Lines()[0]);
+        Assert.Equal(3, Lines().Length);
     }
 
     [Fact]
@@ -231,12 +237,13 @@ public class SpaceDeckPublisherTests {
         Assert.Equal(3, Lines(1).Length);
     }
 
-    // The service stopped (0) or restarted elsewhere (5151) between the first question and the
+    // The service stopped (0), restarted elsewhere (5151) or was removed (null) between the first question and the
     // connect: the server holds the id the service had, which is no longer the collector's.
     [Theory]
     [InlineData(0)]
     [InlineData(5151)]
-    public void AServerWhoseServiceNoLongerRunsInIt_IsLeftWithoutAWord(int collectorAfter) {
+    [InlineData(null)]
+    public void AServerWhoseServiceNoLongerRunsInIt_IsLeftWithoutAWord(int? collectorAfter) {
         _pipe.ConfigureConnection = _ => _services.ProcessId = collectorAfter;
         using SpaceDeckPublisher publisher = NewPublisher();
         publisher.Capture();
@@ -333,19 +340,6 @@ public class SpaceDeckPublisherTests {
         Assert.Throws<ArgumentException>(() => publisher.Offer(CatalogOf("LianLi/0/ch0/fan"), new float?[] { 1f, 2f }));
         Assert.Throws<ArgumentNullException>(() => publisher.Offer(null!, new float?[] { 1f }));
         Assert.Throws<ArgumentNullException>(() => publisher.Offer(CatalogOf("LianLi/0/ch0/fan"), null!));
-    }
-
-    [Fact]
-    public void TheThread_StopsByItself_WhenTheCollectorIsNotInstalled() {
-        _services.ProcessId = null;
-        using SpaceDeckPublisher publisher = NewPublisher();
-
-        publisher.Start();
-
-        Assert.True(SpinWait.SpinUntil(() => publisher.HasStopped, TimeSpan.FromSeconds(10)));
-        publisher.Capture(); // a wake for a thread that has gone is ignored
-        publisher.Dispose();
-        Assert.Single(_log.Messages);
     }
 
     [Fact]

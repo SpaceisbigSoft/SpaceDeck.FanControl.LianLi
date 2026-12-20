@@ -79,9 +79,10 @@ plugin never reaches a device for it. FanControl, through the plugin, does all f
   checks that the client is `FanControl.exe` or `FanControl.Service.exe` in a folder only administrators can write
   to, and disconnects anything that breaks its rules, which the plugin keeps to in one place each (`SpaceDeckText`
   for ids and names, `SpaceDeckDeviceGrouping` for the devices, `SpaceDeckPipeEncoder` for the lines).
-- **Off switch.** On a PC without SpaceDeck's collector (no `SpaceDeckCollector` service) the plugin logs one line
-  and does nothing more until the next refresh. Whatever fails here - the catalog, a capture, the pipe - is logged
-  and costs only the readings.
+- **Without SpaceDeck.** On a PC without SpaceDeck's collector (no `SpaceDeckCollector` service) the plugin logs one
+  line and goes on asking Windows for the service, at most every thirty seconds, so SpaceDeck can be installed, or
+  updated (which removes the service for a moment), while FanControl runs. Whatever fails here - the catalog, a
+  capture, the pipe - is logged and costs only the readings.
 
 In the code: the SpaceDeck-only Plugin-layer types are in `src/FanControl.LianLi/SpaceDeck/` (namespace
 `FanControl.LianLi.SpaceDeck`); the two native calls are the Transport adapters `WindowsNamedPipeApi` and
@@ -108,7 +109,7 @@ are a JPEG's.
   read-only client at the identification level, checks that the server is the `SpaceDeckCollector` service's process
   (asked before the connect and again after it, as the publisher does) before reading anything, and connects with the publisher's timing (250 ms, then a gap doubling from one second to
   thirty). Nothing is ever written to it. It starts only when the readings are sent and a Vision LCD is registered,
-  and it has the publisher's off switch: no `SpaceDeckCollector` service, one log line, nothing more.
+  and with no `SpaceDeckCollector` service it goes on asking for it, as the publisher does.
 - **What is checked.** Every message (`SpaceDeckScreenDecoder`): the `SDSF` magic, version 1, kind 1, an id of 1 to
   128 characters by the catalog's id rule, a payload of 1 byte to 256 KiB that starts `FF D8` and ends `FF D9`, and no
   more than 30 messages a second on average (a burst of 60). A message that breaks a rule drops the connection; a frame

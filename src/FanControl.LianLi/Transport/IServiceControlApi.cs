@@ -2,7 +2,7 @@ namespace FanControl.LianLi.Transport;
 
 /// <summary>
 /// The one question the plugin asks the Windows service control manager: which process a service
-/// runs in. An interface so the SpaceDeck publisher's off switch and server check are tested
+/// runs in. An interface so the SpaceDeck publisher's wait for the service and its server check are tested
 /// through a fake.
 /// </summary>
 internal interface IServiceControlApi {
