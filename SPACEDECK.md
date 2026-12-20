@@ -106,9 +106,11 @@ since it follows the motherboard's header. The plugin goes on trying the cooler,
 
 - **The tries.** A handle that faults is reopened at once, then after a gap that doubles from five seconds to thirty
   (`ReopenSchedule`, shared by the HID and the WinUSB transport). An open that succeeds no longer ends that: only a
-  transfer that succeeds ten seconds or more after the open, with no fault in between, does. A cooler that opens and
+  transfer that succeeds ten seconds or more after the open, with no fault in between, does. One that takes writes at
+  a try and fails after them is tried every five seconds, so it still gets its speeds. Between two tries the fans and
+  the pump hold their last speed, or follow the header or the hub's own control. A cooler that opens and
   fails again has its handles closed at once, so Windows can restart it while FanControl runs. Nothing is sent to it
-  but the duties and the status request it is sent anyway, the pump's command first. The plugin never resets or
+  but the duties and the status request it is sent anyway. The plugin never resets or
   restarts a cooler.
 - **The state.** `recovering` for the first moments, which is what a wake looks like. After fifteen seconds and three
   failed tries, `notAnswering`, or `missing` when Windows has no such device; `notAnswering` too when the transfers

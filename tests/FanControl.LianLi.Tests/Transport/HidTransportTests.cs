@@ -823,18 +823,18 @@ public class HidTransportTests {
     }
 
     [Fact]
-    public void ACoolerThatTakesWritesButAnswersNoRead_IsTriedLessAndLessOften() {
+    public void ACoolerThatTakesWritesButAnswersNoRead_IsGivenItsSpeedsEveryFiveSeconds() {
         using HidTransport transport = Open();
         var opens = new List<long>();
 
-        Offer(transport, 100000, t => {
+        Offer(transport, 30000, t => {
             _hid.Transfers.Clear();
             t.Write(new byte[] { 0x01 });
             _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true });
             t.Read(64);
         }, opens);
 
-        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 65100, 95100 }, opens);
+        Assert.Equal(new long[] { 100, 5100, 10100, 15100, 20100, 25100 }, opens);
         Assert.Equal(DeviceFaultReason.ReadTimeout, transport.Condition.Reason);
     }
 

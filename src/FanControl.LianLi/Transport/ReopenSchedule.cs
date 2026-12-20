@@ -10,7 +10,9 @@ namespace FanControl.LianLi.Transport;
 /// succeeds does not end them: a device whose USB side hangs still opens, and then never completes a
 /// transfer. So a reopened device is on trial, and only a transfer that succeeds
 /// <see cref="HealthyAfterMilliseconds"/> or more after the open, with no fault in between, ends the
-/// outage and starts the schedule afresh. An outage costs the log a few lines however long it lasts: the
+/// outage and starts the schedule afresh. A device that did some of its work before it failed is tried
+/// again after the first gap every time: one that takes its speeds but does not answer, or drops out
+/// every few seconds, goes on being driven, and only one that does nothing waits longer and longer. An outage costs the log a few lines however long it lasts: the
 /// first reopen, one line when the device is taken as not answering, a summary after ten minutes, after
 /// an hour and then hourly, and one when it answers again. Shared by <see cref="HidTransport"/> and
 /// <see cref="WinUsbTransport"/>. Worker-thread only, like the handles.
@@ -42,7 +44,8 @@ internal sealed class ReopenSchedule {
     private long? _outageSince;
     private long? _openedAt;       // when the reopen now on trial succeeded; null while none is
     private bool _answered;        // a read has succeeded during this trial
-    private long _lastOfferAt;
+    private bool _worked;          // any transfer has succeeded during this trial
+    private long _lastUsedAt;      // when a transfer was last offered on the faulted handle, or ended on a reopened one
     private int _faultedTransfers; // offered since the fault
     private int _tries;
     private int _failedTries;
@@ -79,12 +82,12 @@ internal sealed class ReopenSchedule {
     /// <summary>A transfer is offered on the faulted handle: whether to reopen the device for it now.</summary>
     public bool ShouldAttempt() {
         long now = _clock.NowMilliseconds;
-        if (now - _lastOfferAt >= PausedAfterMilliseconds) {
+        if (Paused(now)) {
             _backoff.Reset();
             BeginOutage(now);
         }
 
-        _lastOfferAt = now;
+        _lastUsedAt = now;
         _faultedTransfers++;
         LogSummary(now);
         if (!_backoff.ShouldAttempt()) {
@@ -98,7 +101,9 @@ internal sealed class ReopenSchedule {
     /// <summary>The device was opened again: it is on trial from now.</summary>
     public void Opened() {
         _openedAt = _clock.NowMilliseconds;
+        _lastUsedAt = _clock.NowMilliseconds;
         _answered = false;
+        _worked = false;
         if (!_reopenLogged) {
             _reopenLogged = true;
             _log.Write(string.Format(
@@ -109,7 +114,10 @@ internal sealed class ReopenSchedule {
     }
 
     /// <summary>The reopen just tried failed.</summary>
-    public void OpenFailed(DeviceFaultReason reason, string error) => Failed(reason, error, _clock.NowMilliseconds);
+    public void OpenFailed(DeviceFaultReason reason, string error) {
+        _worked = false;
+        Failed(reason, error, _clock.NowMilliseconds);
+    }
 
     /// <summary>
     /// A transfer lost the handle. True when that ended a trial: the device was reopened and failed
@@ -117,14 +125,21 @@ internal sealed class ReopenSchedule {
     /// </summary>
     public bool Faulted(DeviceFaultReason reason, string error) {
         long now = _clock.NowMilliseconds;
-        _lastOfferAt = now;
-        if (_outageSince != null) {
-            _openedAt = null;
-            _answered = false;
+        bool paused = Paused(now);
+        _lastUsedAt = now;
+        _openedAt = null;
+        _answered = false;
+        if (_outageSince != null && !paused) {
+            if (_worked) {
+                _backoff.Shorten();
+            }
+
             Failed(reason, error, now);
             return true;
         }
 
+        // The first fault of an outage - or of a new one, when the PC slept during the last one's trial.
+        _backoff.Reset();
         _firstError = error;
         _lastError = error;
         _reason = reason;
@@ -143,11 +158,15 @@ internal sealed class ReopenSchedule {
             return;
         }
 
+        _lastUsedAt = now;
         _answered |= answered;
+        _worked = true;
         if (now - opened >= HealthyAfterMilliseconds) {
             Recovered(now);
         }
     }
+
+    private bool Paused(long now) => now - _lastUsedAt >= PausedAfterMilliseconds;
 
     private void BeginOutage(long now) {
         _outageSince = now;
@@ -177,7 +196,7 @@ internal sealed class ReopenSchedule {
             _firstError,
             _lastError,
             _lastGood,
-            DoublingBackoff.DeviceMaximumGapMilliseconds / 1000));
+            (_worked ? DoublingBackoff.DeviceFirstGapMilliseconds : DoublingBackoff.DeviceMaximumGapMilliseconds) / 1000));
     }
 
     private void LogSummary(long now) {

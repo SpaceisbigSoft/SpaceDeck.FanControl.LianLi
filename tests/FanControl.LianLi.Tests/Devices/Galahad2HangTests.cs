@@ -71,7 +71,7 @@ public sealed class Galahad2HangTests : IDisposable {
     }
 
     [Fact]
-    public void AnHourOfHang_IsQuiet_ClearsTheReadings_AndEndsByItself_WithThePumpsCommandFirst() {
+    public void AnHourOfHang_IsQuiet_ClearsTheReadings_AndEndsByItself_WithBothDutiesSentAgain() {
         _controller.SetTarget(0, 40);
         Run(60);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
@@ -99,7 +99,8 @@ public sealed class Galahad2HangTests : IDisposable {
         Run(45);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
         Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
-        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), _hid.Written[writtenBefore].Take(64));
+        Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet[1] == 0x8B);
+        Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet.Take(64).SequenceEqual(Galahad2Protocol.EncodeFollowMotherboardPump()));
         Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
         Assert.Equal("G0: the cooler answers again", _log.Faults.First(line => line.Contains("answers again", StringComparison.Ordinal)));
     }

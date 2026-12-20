@@ -568,8 +568,8 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
 
         Assert.Equal(2, transport.Writes.Count);
-        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), transport.Writes[0]); // the pump's first
-        Assert.Equal(Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40), transport.Writes[1]);
+        Assert.Equal(Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40), transport.Writes[0]);
+        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), transport.Writes[1]);
         Assert.Single(logger.Messages, m => m.Contains("follow the motherboard"));
         Assert.Contains("Set G0:fan = 40%", logger.Messages);
     }
@@ -1405,17 +1405,5 @@ public class Galahad2ControllerTests {
         clock.Advance(TimeSpan.FromSeconds(-0.8));
         controller.PollRpm();
         Assert.Equal(0, controller.Condition.Seconds);
-    }
-
-    // The command that keeps the pump on the motherboard header never waits behind a fan write that fails.
-    [Fact]
-    public void AVisionLcd_WhoseFanWriteFails_StillSendsThePumpsCommand() {
-        var (controller, transport, _, _) = NewMotherboardPumpCooler();
-        controller.SetTarget(FanChannel, 40);
-        transport.FailWrite = report => report[1] == 0x8B;
-
-        Assert.Throws<System.IO.IOException>(controller.ApplyPending);
-
-        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), Assert.Single(transport.Writes));
     }
 }

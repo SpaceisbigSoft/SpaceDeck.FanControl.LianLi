@@ -796,17 +796,17 @@ public class WinUsbTransportTests {
     }
 
     [Fact]
-    public void ADongleThatTakesWritesButWhoseReadsFail_IsTriedLessAndLessOften() {
+    public void ADongleThatTakesWritesButWhoseReadsFail_IsGivenItsSpeedsEveryFiveSeconds() {
         using WinUsbTransport transport = Open();
 
-        List<long> opens = Offer(transport, 100000, t => {
+        List<long> opens = Offer(transport, 30000, t => {
             _api.Replies.Clear();
             t.Write(Packet(1));
             _api.Replies.Enqueue((null, 31));
             t.Read(64);
         });
 
-        Assert.Equal(new long[] { 100, 5100, 15100, 35100, 65100, 95100 }, opens);
+        Assert.Equal(new long[] { 100, 5100, 10100, 15100, 20100, 25100 }, opens);
     }
 
     [Fact]

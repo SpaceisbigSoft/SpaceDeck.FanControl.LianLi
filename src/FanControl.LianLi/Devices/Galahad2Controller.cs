@@ -301,10 +301,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     public void ApplyPending() {
         ReplaySetupIfReconnected();
 
-        for (int i = 0; i < Channels; i++) {
-            // The command that keeps the pump on the motherboard header goes first: a fan write that
-            // fails ends the tick, and must not cost the pump its command.
-            int ch = _pumpFollowsMotherboard ? Channels - 1 - i : i;
+        for (int ch = 0; ch < Channels; ch++) {
             int target;
             int lastWritten;
             DateTime lastWrite;

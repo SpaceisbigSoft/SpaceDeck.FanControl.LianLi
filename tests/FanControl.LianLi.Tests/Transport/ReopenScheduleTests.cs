@@ -36,7 +36,6 @@ public class ReopenScheduleTests {
 
     private void OpensThenFails() {
         _schedule.Opened();
-        _schedule.Succeeded(answered: false);
         Assert.True(_schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer"));
     }
 
@@ -56,6 +55,57 @@ public class ReopenScheduleTests {
 
         Assert.Equal(new long[] { 0, 5000, 15000, 35000, 65000, 95000 }, tries.Take(6));
         Assert.InRange(tries.Count, 20, 25);
+    }
+
+    // Its fans and pump hold their last speed between two tries, so one that takes a new speed at each
+    // is not left waiting for half a minute.
+    [Fact]
+    public void ADeviceThatTakesWritesButFailsAfterThem_IsTriedEveryFiveSeconds_UntilItTakesNoneEither() {
+        _schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer");
+
+        List<long> tries = Offer(31000, () => {
+            _schedule.Opened();
+            _schedule.Succeeded(answered: false);
+            Assert.True(_schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer"));
+        });
+
+        Assert.Equal(new long[] { 0, 5000, 10000, 15000, 20000, 25000, 30000 }, tries);
+        Assert.Equal(DeviceHealth.NotAnswering, _schedule.Condition.Health);
+        Assert.EndsWith("It is tried again every 5 s", Assert.Single(_log.Faults), StringComparison.Ordinal);
+        Assert.Equal(new long[] { 35000, 40000, 50000, 70000, 100000 }, Offer(101000, OpensThenFails));
+    }
+
+    [Fact]
+    public void ADeviceThatDropsOutAfterWorkingForAWhile_IsTriedAfterTheFirstGap() {
+        _schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer");
+        Offer(16000, OpensThenFails);
+        _clock.NowMilliseconds = 35000;
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _clock.NowMilliseconds = 43000;
+        _schedule.Succeeded(answered: true);
+        Assert.True(_schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer"));
+
+        Assert.Equal(new long[] { 48000 }, Offer(48100, OpensThenFails)); // not after the gap of thirty seconds
+    }
+
+    // A sleep during a trial: the fault after the wake is the first of a new outage, not one more failure
+    // of the old one.
+    [Fact]
+    public void ATrialThatASleepInterrupts_StartsANewOutageAtTheWake() {
+        _schedule.Faulted(DeviceFaultReason.WriteTimeout, "hung");
+        Offer(6000, OpensThenFails);
+        _clock.NowMilliseconds = 15000;
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+
+        _clock.NowMilliseconds = 8 * 3600 * 1000;
+        Assert.False(_schedule.Faulted(DeviceFaultReason.TransferFailed, "gone"));
+
+        Assert.Equal(DeviceHealth.Recovering, _schedule.Condition.Health);
+        Assert.Equal(0, _schedule.Condition.Seconds);
+        Assert.Empty(_log.Faults);
+        Assert.True(_schedule.ShouldAttempt());
     }
 
     [Fact]

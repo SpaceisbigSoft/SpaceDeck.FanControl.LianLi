@@ -64,6 +64,16 @@ internal sealed class DoublingBackoff {
         return true;
     }
 
+    /// <summary>
+    /// The next offer attempts once the first gap has passed from now, or when it would have anyway if
+    /// that is sooner, and the gap after it grows from the first one again.
+    /// </summary>
+    public void Shorten() {
+        long due = _clock.NowMilliseconds + _initialGapMilliseconds;
+        _gapMilliseconds = _initialGapMilliseconds;
+        _nextAttemptAt = _nextAttemptAt is long next && next < due ? next : due;
+    }
+
     /// <summary>Resolved: the next offer attempts immediately again.</summary>
     public void Reset() {
         _gapMilliseconds = _initialGapMilliseconds;
