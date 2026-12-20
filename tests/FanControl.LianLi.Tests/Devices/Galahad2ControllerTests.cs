@@ -793,6 +793,49 @@ public class Galahad2ControllerTests {
         Assert.DoesNotContain(logger.Messages, m => m.StartsWith("G0: showing", StringComparison.Ordinal));
     }
 
+    // A frame whose packets are each slow but none fails would hold the duties and the status poll
+    // for the whole frame: past the limit its rest is dropped and frames pause, logged once until
+    // one is sent, while the fan command and the poll go on.
+    [Fact]
+    public void AFrameThatRunsOverItsTimeLimit_IsCut_AndFramesPause() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.OnWrite = report => {
+            if (report[0] == 0x02) {
+                clock.Advance(TimeSpan.FromMilliseconds(600));
+            }
+        };
+
+        handoff.OfferFrame(Jpeg(5000)); // five packets
+        controller.ApplyPending();
+
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m == "G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the rest of it was dropped and no frames are sent for 30 s (logged once until one is sent)");
+
+        transport.Clear();
+        controller.SetTarget(FanChannel, 40);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Empty(BPackets(transport));
+        Assert.NotEmpty(transport.Writes);
+
+        // Slow again after the pause: cut again, and not logged again.
+        clock.Advance(Galahad2Controller.SlowFramePause);
+        handoff.OfferFrame(Jpeg(5000));
+        controller.ApplyPending();
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m.StartsWith("G0: a screen frame took longer", StringComparison.Ordinal));
+
+        // A clock that stepped back ends the pause, and a quick frame goes out whole.
+        transport.OnWrite = null;
+        transport.Clear();
+        clock.Advance(TimeSpan.FromSeconds(-5));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Single(BPackets(transport));
+        Assert.Single(logger.Messages, m => m == "G0: screen frames are sent again (10 bytes in 1 packets)");
+    }
+
     // Only a transfer that failed is dropped with its frame: anything else is a bug, and reaches the
     // controller loop's per-controller catch instead of reading as "could not be sent".
     [Fact]
