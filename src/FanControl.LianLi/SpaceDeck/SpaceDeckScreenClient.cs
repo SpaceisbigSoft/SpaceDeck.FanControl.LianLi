@@ -16,7 +16,7 @@ namespace FanControl.LianLi.SpaceDeck;
 /// timeout and, before reading anything, checks that the pipe's server is the
 /// <c>SpaceDeckCollector</c> service's own process, as <see cref="SpaceDeckPublisher"/> does for the
 /// readings; while the collector is absent it tries again after a gap that doubles from one second to
-/// thirty, and when it is not installed it logs one line and stops. Nothing is ever written to the
+/// thirty, whether its service is stopped or does not exist. Nothing is ever written to the
 /// pipe. Every message is checked (<see cref="SpaceDeckScreenDecoder"/>) and rationed - a burst of 60,
 /// then 30 a second on average - and one that breaks a rule drops the connection; one for a device
 /// without a screen is ignored. Each kind of failure is logged once for the life of the client, so a
@@ -41,7 +41,7 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
     /// </summary>
     public const int MessagesPerSecond = 30;
 
-    /// <summary>What <see cref="Step"/> returns once the client has nothing more to do.</summary>
+    /// <summary>What <see cref="Step"/> returns once the client is being disposed.</summary>
     public const int Stopped = -1;
 
     // How long Dispose waits for the thread: closing the connection ends a read that is waiting.
@@ -76,7 +76,6 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
     private readonly HashSet<string> _logged = new HashSet<string>(StringComparer.Ordinal);
     private long _nextConnectAt;
     private int _retryGap = SpaceDeckPublisher.FirstRetryMilliseconds;
-    private bool _off;
     private long _tokens;
     private long _tokensAt;
 
@@ -109,12 +108,11 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
 
     /// <summary>
     /// Do one unit of work - connect, or read one message and hand its frame over - and return how
-    /// long to wait before the next, or <see cref="Stopped"/> once there is nothing more to do (the
-    /// collector is not installed, or the client is being disposed). A read waits for as long as the
+    /// long to wait before the next, or <see cref="Stopped"/> once the client is being disposed. A read waits for as long as the
     /// collector sends nothing. Nothing escapes it: this runs on a thread the plugin starts itself.
     /// </summary>
     public int Step() {
-        if (_off || _stop) {
+        if (_stop) {
             return Stopped;
         }
 
@@ -127,7 +125,7 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
         try {
             connection ??= Connect(now);
             if (connection is null) {
-                return _off ? Stopped : Wait(_nextConnectAt - now);
+                return Wait(_nextConnectAt - now);
             }
 
             ReadMessage(connection);
@@ -166,13 +164,12 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
         }
     }
 
-    // The service first: its process is what the pipe's server must be, and a collector that is
-    // not installed switches the client off. Returns the connection, or null.
+    // The service first: its process is what the pipe's server must be, so with no service there is
+    // nothing to connect to. Returns the connection, or null.
     private INamedPipeReader? Connect(long now) {
         int? collector = _services.QueryProcessId(SpaceDeckPublisher.ServiceName);
         if (collector is null) {
-            _off = true;
-            _log.Write("SpaceDeck screen: the SpaceDeck collector is not installed (there is no " + SpaceDeckPublisher.ServiceName + " service), so nothing is shown on the coolers' screens");
+            Failed("there is no " + SpaceDeckPublisher.ServiceName + " service, so it is not installed", now);
             return null;
         }
 

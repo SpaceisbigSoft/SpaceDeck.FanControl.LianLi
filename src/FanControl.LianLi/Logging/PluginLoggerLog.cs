@@ -57,6 +57,9 @@ internal sealed class PluginLoggerLog : ILog {
         new Thread(HandOn) { IsBackground = true, Name = "LianLiHostLog" }.Start();
     }
 
+    /// <summary>The host's log has one file, so a fault's line goes where every other does.</summary>
+    public void WriteFault(string message) => Write(message);
+
     private void HandOn() {
         while (true) {
             string message;

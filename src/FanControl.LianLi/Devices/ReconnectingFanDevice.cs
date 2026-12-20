@@ -19,7 +19,7 @@ namespace FanControl.LianLi.Devices;
 /// so a device that takes seconds to answer delays nothing but itself - then forwards everything to
 /// it, matching channels by id so a fan that did not come back is left with no reading.
 /// </summary>
-internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IFanSpeedSource {
+internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IFanSpeedSource, IDeviceHealthSource {
     private readonly int _index;
     private readonly ChannelDescriptor[] _channels;
     private readonly TemperatureDescriptor[] _temperatures;
@@ -37,6 +37,10 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
     private Func<bool>? _reconnectReplay;
     private int _attempts;
     private string? _lastFailure;            // the last rebuild failure logged, so a repeat of it is not
+    private int _failedAttempts;
+    private bool _notFound;                  // the last rebuild failed because Windows has no such device
+    private readonly IDeviceCallClock _clock;
+    private readonly long _since;            // when the stand-in was made, which its controller has been away from
     private bool _building;
     private bool _disposed;
 
@@ -65,6 +69,8 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         Action<ThreadStart> runInBackground,
         IDeviceCallClock clock) {
         _index = index;
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        _since = clock.NowMilliseconds;
         _runInBackground = runInBackground ?? throw new ArgumentNullException(nameof(runInBackground));
         _backoff = new DoublingBackoff(DoublingBackoff.DeviceFirstGapMilliseconds, DoublingBackoff.DeviceMaximumGapMilliseconds, clock);
         if (channels is null) {
@@ -156,6 +162,23 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         }
     }
 
+    /// <summary>
+    /// The controller's own condition once it exists (<see cref="DeviceCondition.Ok"/> for one that does
+    /// not measure it); until then, that of a device the rebuilds have not reached.
+    /// </summary>
+    public DeviceCondition Condition {
+        get {
+            lock (_lock) {
+                if (_connection != null) {
+                    return (_connection.Inner as IDeviceHealthSource)?.Condition ?? DeviceCondition.Ok;
+                }
+
+                return DeviceCondition.Failing(
+                    _clock.NowMilliseconds - _since, _failedAttempts, _notFound ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed);
+            }
+        }
+    }
+
     /// <summary>The channels the controller had when it was remembered; all are registered again.</summary>
     public int ChannelCount => _channels.Length;
 
@@ -241,12 +264,15 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
     }
 
     /// <summary>Build the controller if it is due, then let it poll.</summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
         Connection? connection = Reconnect();
-        if (connection != null) {
-            connection.Inner.PollRpm();
-            Remap(connection);
+        if (connection is null) {
+            return PollOutcome.Skipped;
         }
+
+        PollOutcome outcome = connection.Inner.PollRpm();
+        Remap(connection);
+        return outcome;
     }
 
     /// <summary>Dispose the controller, and any that a rebuild still running produces later.</summary>
@@ -284,6 +310,11 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
         }
 #pragma warning disable CA1031 // resilience: a failed rebuild is logged and retried on the backoff; an exception escaping this thread would end FanControl's process
         catch (Exception ex) {
+            lock (_lock) {
+                _failedAttempts++;
+                _notFound = ex is DeviceNotFoundException;
+            }
+
             // Logged when it first fails and when the reason changes, not on every retry: the line
             // that says the controller was rebuilt gives the number of attempts it took.
             if (ex.Message != _lastFailure) {

@@ -238,7 +238,7 @@ internal sealed class TlFanController : IFanDevice {
     }
 
     /// <summary>Write a handshake and match the reply's RPM records back to the fan channels.</summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
         lock (_lock) {
             _polls++;
         }
@@ -247,7 +247,7 @@ internal sealed class TlFanController : IFanDevice {
         // reading (each lapses after thirty polls without a fresh one, PolledReading) nor restarts a
         // late fan's count (L-Connect's updateFanGroupStatus ignores an invalid handshake the same way).
         if (Handshake() is not byte[] reply) {
-            return;
+            return PollOutcome.Skipped;
         }
 
         IReadOnlyList<TlFanReading> readings = TlFanProtocol.DecodeHandshake(reply);
@@ -308,6 +308,8 @@ internal sealed class TlFanController : IFanDevice {
                 _log.Write(line);
             }
         }
+
+        return PollOutcome.Polled;
     }
 
     public void Dispose() {

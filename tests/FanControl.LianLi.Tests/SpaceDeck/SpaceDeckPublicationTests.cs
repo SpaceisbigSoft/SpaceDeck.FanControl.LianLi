@@ -36,7 +36,9 @@ public class SpaceDeckPublicationTests {
         using SpaceDeckPublisher? publisher = NewPublication().Start("Lian Li Uni", Guid.NewGuid(), container);
 
         Assert.NotNull(publisher);
-        Assert.True(SpinWait.SpinUntil(() => publisher.HasStopped, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => _services.Queries.Count == 1, TimeSpan.FromSeconds(10)));
+        publisher.Dispose();
+        Assert.True(publisher.HasStopped);
         Assert.Equal(new[] { SpaceDeckPublisher.ServiceName }, _services.Queries);
     }
 
@@ -46,10 +48,12 @@ public class SpaceDeckPublicationTests {
         var container = new FakeSensorsContainer();
         container.FanSensors.Add(new FakePluginSensor("LianLi/0/ch1/fan", "Lian Li GA II LCD Pump RPM", 2800f));
 
-        using SpaceDeckPublisher? publisher = NewPublication().Start("Lian Li Uni", Guid.NewGuid(), container, new[] { "LianLi/0" });
+        using SpaceDeckPublisher? publisher = NewPublication().Start("Lian Li Uni", Guid.NewGuid(), container, new[] { "LianLi/0" }, new Dictionary<string, IDeviceHealthSource>());
 
         Assert.NotNull(publisher);
-        Assert.True(SpinWait.SpinUntil(() => publisher.HasStopped, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => _services.Queries.Count == 1, TimeSpan.FromSeconds(10)));
+        publisher.Dispose();
+        Assert.True(publisher.HasStopped);
     }
 
     [Fact]
@@ -64,7 +68,9 @@ public class SpaceDeckPublicationTests {
         using SpaceDeckScreenClient? client = NewPublication().StartScreens(screens);
 
         Assert.NotNull(client);
-        Assert.True(SpinWait.SpinUntil(() => client.HasStopped, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => _services.Queries.Count == 1, TimeSpan.FromSeconds(10)));
+        client.Dispose();
+        Assert.True(client.HasStopped);
         Assert.Equal(new[] { SpaceDeckPublisher.ServiceName }, _services.Queries);
     }
 

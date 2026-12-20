@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
 using System.Threading;
+using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Transport;
 
@@ -14,9 +15,11 @@ namespace FanControl.LianLi.SpaceDeck;
 /// before writing anything, checks that the pipe's server is the <c>SpaceDeckCollector</c> service's
 /// own process; then it sends <c>hello</c>, the catalog, and the values once a second, and the
 /// catalog again whenever the set of readings changes. While the collector is absent it tries again
-/// after a gap that doubles from one second to thirty. A write that blocks for more than five
-/// seconds drops the connection (the bound cancels it), and the next try reconnects. When the
-/// collector is not installed at all it logs one line and stops. Readings only: nothing it does
+/// after a gap that doubles from one second to thirty, whether its service is stopped or does not exist
+/// at all: an update of SpaceDeck removes the service for a moment, and someone may install SpaceDeck
+/// while FanControl runs. Once there is a catalog, it also says which of the coolers answer, when that
+/// changes and every thirty seconds. A write that blocks for more than five
+/// seconds drops the connection (the bound cancels it), and the next try reconnects. Readings only: nothing it does
 /// reaches a device, and nothing that fails here leaves the thread, so fan control is the same with
 /// or without it. Each run of failures is logged once, at its first failure, and each connection
 /// once, as it is made, so a collector that stays away costs one line, not one every thirty seconds.
@@ -51,8 +54,12 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     /// </summary>
     public const int StaleAfterMilliseconds = 5000;
 
-    /// <summary>What <see cref="Step"/> returns once the publisher has nothing more to do.</summary>
-    public const int Stopped = -1;
+    /// <summary>
+    /// How often the devices' health is sent when nothing about it changes. A change goes out with the
+    /// next values, so health adds at most a line a second to theirs, well inside the five a second the
+    /// collector takes.
+    /// </summary>
+    public const int HealthIntervalMilliseconds = 30000;
 
     /// <summary>The name a write is bounded under, in the bound's own log line for a late failure.</summary>
     public const string WriteOperation = "SpaceDeck pipe write";
@@ -68,6 +75,7 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     private readonly IDeviceCallClock _clock;
     private readonly ILog _log;
     private readonly string _hello;
+    private readonly IReadOnlyDictionary<string, IDeviceHealthSource> _health;
     private readonly Thread _thread;
 
     // Set to end the wait between steps early: by Dispose to stop, by the first Offer to send at once.
@@ -90,10 +98,14 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     private long _nextValuesAt;
     private long _nextConnectAt;
     private int _retryGap = FirstRetryMilliseconds;
+    private long _nextHealthAt;
+    private List<KeyValuePair<string, DeviceCondition>>? _sentHealth;
     private bool _failing;
-    private bool _off;
 
-    /// <summary>Create a publisher of <paramref name="readings"/>; <see cref="Start"/> starts its thread.</summary>
+    /// <summary>
+    /// Create a publisher of <paramref name="readings"/> and of the <paramref name="health"/> of the
+    /// devices that measure it, by hardware id; <see cref="Start"/> starts its thread.
+    /// </summary>
     public SpaceDeckPublisher(
         SpaceDeckReadings readings,
         INamedPipeApi pipe,
@@ -103,8 +115,10 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         ILog log,
         string plugin,
         string version,
-        Guid instance) {
+        Guid instance,
+        IReadOnlyDictionary<string, IDeviceHealthSource> health) {
         _readings = readings ?? throw new ArgumentNullException(nameof(readings));
+        _health = health ?? throw new ArgumentNullException(nameof(health));
         _pipe = pipe ?? throw new ArgumentNullException(nameof(pipe));
         _services = services ?? throw new ArgumentNullException(nameof(services));
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
@@ -157,14 +171,9 @@ internal sealed class SpaceDeckPublisher : IDisposable {
 
     /// <summary>
     /// Do one unit of work - connect, or send what is due - and return how long to wait before the
-    /// next, or <see cref="Stopped"/> once there is nothing more to do (the collector is not
-    /// installed). Nothing escapes it: this runs on a thread the plugin starts itself.
+    /// next. Nothing escapes it: this runs on a thread the plugin starts itself.
     /// </summary>
     public int Step() {
-        if (_off) {
-            return Stopped;
-        }
-
         long now = _clock.NowMilliseconds;
         if (_connection is null && now < _nextConnectAt) {
             return Wait(_nextConnectAt - now);
@@ -173,7 +182,7 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         try {
             INamedPipeConnection? connection = _connection ?? Connect(now);
             if (connection is null) {
-                return _off ? Stopped : Wait(_nextConnectAt - now);
+                return Wait(_nextConnectAt - now);
             }
 
             return Publish(now, connection);
@@ -206,13 +215,12 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         }
     }
 
-    // The service first: its process is what the pipe's server must be, and a collector that is
-    // not installed switches the publisher off. Returns the connection, hello sent, or null.
+    // The service first: its process is what the pipe's server must be, so with no service there is
+    // nothing to connect to. Returns the connection, hello sent, or null.
     private INamedPipeConnection? Connect(long now) {
         int? collector = _services.QueryProcessId(ServiceName);
         if (collector is null) {
-            _off = true;
-            _log.Write("SpaceDeck: the SpaceDeck collector is not installed (there is no " + ServiceName + " service), so no readings are sent to it");
+            Failed("there is no " + ServiceName + " service, so it is not installed", now);
             return null;
         }
 
@@ -265,6 +273,7 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         _connection = connection;
         _sentCatalog = null;
         _nextValuesAt = now;
+        _sentHealth = null;
         _retryGap = FirstRetryMilliseconds;
         _failing = false;
         _log.Write(string.Format(
@@ -296,9 +305,45 @@ internal sealed class SpaceDeckPublisher : IDisposable {
                 : latest.Values;
             Write(connection, SpaceDeckPipeEncoder.Values(values));
             _nextValuesAt = now + ValuesIntervalMilliseconds;
+            PublishHealth(now, connection, latest.Catalog);
         }
 
         return Wait(_nextValuesAt - now);
+    }
+
+    // Beside the values, so at most once a second: on a connection's first, when a device's state or the
+    // reason for it has changed, and every half minute, which keeps the seconds current. Only devices
+    // the collector knows from the catalog are named.
+    private void PublishHealth(long now, INamedPipeConnection connection, SpaceDeckCatalog catalog) {
+        var health = new List<KeyValuePair<string, DeviceCondition>>();
+        foreach (SpaceDeckHardware hardware in catalog.Hardware) {
+            if (_health.TryGetValue(hardware.Id, out IDeviceHealthSource? source)) {
+                health.Add(new KeyValuePair<string, DeviceCondition>(hardware.Id, source.Condition));
+            }
+        }
+
+        if (health.Count == 0 || (now < _nextHealthAt && SaysTheSame(health, _sentHealth))) {
+            return;
+        }
+
+        Write(connection, SpaceDeckPipeEncoder.Health(health));
+        _sentHealth = health;
+        _nextHealthAt = now + HealthIntervalMilliseconds;
+    }
+
+    private static bool SaysTheSame(
+        List<KeyValuePair<string, DeviceCondition>> health, List<KeyValuePair<string, DeviceCondition>>? sent) {
+        if (sent is null || sent.Count != health.Count) {
+            return false;
+        }
+
+        for (int i = 0; i < health.Count; i++) {
+            if (health[i].Key != sent[i].Key || health[i].Value.Health != sent[i].Value.Health || health[i].Value.Reason != sent[i].Value.Reason) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // One line, bounded: a collector that stops reading fills the pipe and the write blocks, so after
@@ -355,12 +400,7 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     private void Loop() {
         try {
             while (!_stop) {
-                int wait = Step();
-                if (wait == Stopped) {
-                    break;
-                }
-
-                _ = _signal.WaitOne(wait);
+                _ = _signal.WaitOne(Step());
             }
         } finally {
             Disconnect();

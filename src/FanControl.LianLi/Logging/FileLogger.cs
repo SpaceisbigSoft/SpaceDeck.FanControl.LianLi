@@ -13,7 +13,9 @@ namespace FanControl.LianLi.Logging;
 /// is guarded so that logging can never throw into the caller. The file is kept to
 /// a bounded size: once it passes the limit it becomes <c>plugin.log.1</c>
 /// (replacing the one before) and a fresh file starts, so a machine that runs for
-/// months holds at most two files' worth.
+/// months holds at most two files' worth. The few lines that say a device stopped answering, or is back,
+/// also go to <c>plugin-faults.log</c> beside it, rotated the same way at a size of its own, so what
+/// started a fault can still be read however much has been logged since.
 /// </summary>
 internal sealed class FileLogger : ILog {
     // Several of these can write the same file at once: FanControl creates a new plugin object
@@ -25,11 +27,16 @@ internal sealed class FileLogger : ILog {
     // attach to an issue.
     private const long DefaultMaximumBytes = 4 * 1024 * 1024;
 
+    // A fault writes a few hundred bytes, so this is years of them.
+    private const long FaultMaximumBytes = 256 * 1024;
+
     private readonly string _filePath;
+    private readonly string _faultFilePath;
     private readonly long _maximumBytes;
 
     // Under Gate: whether the last rotation failed, so the failure is noted once, not on every line.
     private bool _rotationFailed;
+    private bool _faultRotationFailed;
 
     public FileLogger()
         : this(
@@ -71,6 +78,7 @@ internal sealed class FileLogger : ILog {
         }
 #pragma warning restore CA1031
         _filePath = Path.Combine(dir, "plugin.log");
+        _faultFilePath = Path.Combine(dir, "plugin-faults.log");
     }
 
     /// <summary>
@@ -95,7 +103,17 @@ internal sealed class FileLogger : ILog {
     /// <summary>Where the previous file goes when the current one is rotated.</summary>
     public string PreviousFilePath => _filePath + ".1";
 
-    public void Write(string message) {
+    /// <summary>The path the lines about devices that stopped answering are kept in as well.</summary>
+    public string FaultFilePath => _faultFilePath;
+
+    public void Write(string message) => Append(_filePath, _maximumBytes, ref _rotationFailed, message);
+
+    public void WriteFault(string message) {
+        Write(message);
+        Append(_faultFilePath, Math.Min(FaultMaximumBytes, _maximumBytes), ref _faultRotationFailed, message);
+    }
+
+    private static void Append(string path, long maximumBytes, ref bool rotationFailed, string message) {
         try {
             string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
                 + "  " + message + Environment.NewLine;
@@ -104,17 +122,17 @@ internal sealed class FileLogger : ILog {
                 // the line: it is written to the current file, which keeps growing until a later
                 // write's rotation succeeds, and the failure is noted in it once.
                 try {
-                    RotateIfFull();
-                    _rotationFailed = false;
+                    RotateIfFull(path, maximumBytes);
+                    rotationFailed = false;
                 } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
-                    if (!_rotationFailed) {
-                        _rotationFailed = true;
+                    if (!rotationFailed) {
+                        rotationFailed = true;
                         line = line + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
                             + "  log rotation failed, this file keeps growing until it succeeds: " + ex.Message + Environment.NewLine;
                     }
                 }
 
-                File.AppendAllText(_filePath, line);
+                File.AppendAllText(path, line);
             }
         }
 #pragma warning disable CA1031 // logging must never throw
@@ -125,16 +143,17 @@ internal sealed class FileLogger : ILog {
     }
 
     // Caller holds Gate. Throws when the old file cannot be moved aside; Write keeps the line.
-    private void RotateIfFull() {
-        var file = new FileInfo(_filePath);
-        if (!file.Exists || file.Length < _maximumBytes) {
+    private static void RotateIfFull(string path, long maximumBytes) {
+        var file = new FileInfo(path);
+        if (!file.Exists || file.Length < maximumBytes) {
             return;
         }
 
-        if (File.Exists(PreviousFilePath)) {
-            File.Delete(PreviousFilePath);
+        string previous = path + ".1";
+        if (File.Exists(previous)) {
+            File.Delete(previous);
         }
 
-        File.Move(_filePath, PreviousFilePath);
+        File.Move(path, previous);
     }
 }

@@ -236,8 +236,7 @@ public class KeepAliveWorkerTests {
         public void ApplyPending() {
         }
 
-        public void PollRpm() {
-        }
+        public PollOutcome PollRpm() => PollOutcome.Polled;
 
         public void ForgetReadings() {
         }

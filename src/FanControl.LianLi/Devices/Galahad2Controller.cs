@@ -25,9 +25,11 @@ namespace FanControl.LianLi.Devices;
 /// which SpaceDeck's screen frames reach it: the worker sends the newest waiting frame after the
 /// duties and before the status poll, at most thirty a second on average, and since a frame wakes the loop, a
 /// cooler with a handoff polls its status at most every half second however often it is woken. Once
-/// a minute while frames go out it logs what they cost (<see cref="ScreenFrameTally"/>).
+/// a minute while frames go out it logs what they cost (<see cref="ScreenFrameTally"/>). A cooler that
+/// has not answered for a while (<see cref="Condition"/>) has its readings forgotten at once and is sent
+/// no frames until it answers; only its duties and the status poll go on trying it.
 /// </summary>
-internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanSpeedSource {
+internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanSpeedSource, IDeviceHealthSource {
     private const int FanChannel = 0;
     private const int PumpChannel = 1;
     private const int Channels = 2;
@@ -76,6 +78,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // A cooler woken for each frame still polls its status no more than twice a second: L-Connect
     // asks once a second, and nothing shows that a cooler wants to be asked more often.
     private static readonly TimeSpan MinimumHandshakeGap = TimeSpan.FromMilliseconds(500);
+
+    // Polls come every second; with none for this long the PC slept, and the time before the sleep says
+    // nothing about the cooler after it.
+    private static readonly TimeSpan PollPause = TimeSpan.FromMinutes(1);
 #if ENABLE_LIGHTING
 
     // The ring's built-in effects need a moment between 0x83 writes, or the ring can keep showing an
@@ -122,6 +128,22 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // answered, so the line when one is says which. Worker only.
     private bool _handshakeMissing;
     private bool _handshakeAnswered;
+
+    // When the first of the handshakes not answered since the last answer went out; null while the last
+    // one was answered. Worker only.
+    private DateTime? _unansweredSinceUtc;
+
+    // Whether the cooler is taken as not answering, and its condition as of the last tick: worker only,
+    // except that any thread reads the condition.
+    private bool _silent;
+    private bool _silenceLogged;
+    private volatile DeviceCondition _condition = DeviceCondition.Ok;
+
+    // The last screen frame, written whole or not, for the line that says the cooler stopped answering:
+    // whether it stops behind a large frame or a slow write is what that line is there to show.
+    private int _lastFrameBytes;
+    private DateTime _lastFrameStartedUtc;
+    private DateTime _lastFrameEndedUtc;
 
     // When the last handshake went out; the screen's token bucket and when it was last refilled; and
     // whether the last frame failed and any has been shown, so the log says each once. Worker only.
@@ -218,6 +240,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             $"LianLi/{_index}/coolant/temp",
             $"{_name} Coolant");
     }
+
+    /// <inheritdoc />
+    public DeviceCondition Condition => _condition;
 
     /// <inheritdoc />
     public void ReplayOnReconnect(Func<bool> replay) => _reconnectReplay.Register(replay);
@@ -338,9 +363,17 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     /// the coolant temperature. A reply that answers without a coolant reading (too short, or its valid
     /// flag clear) leaves the coolant not measured rather than at its last value.
     /// </summary>
-    public void PollRpm() {
+    public PollOutcome PollRpm() {
+        try {
+            return Poll();
+        } finally {
+            UpdateCondition();
+        }
+    }
+
+    private PollOutcome Poll() {
         if (HandshakeIsRecent()) {
-            return;
+            return PollOutcome.Skipped;
         }
 
         lock (_lock) {
@@ -350,7 +383,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         // Without an answer the readings stay as they were, as L-Connect leaves them, until thirty
         // polls have passed without a fresh one (PolledReading).
         if (Handshake() is not byte[] reply) {
-            return;
+            return PollOutcome.Skipped;
         }
 
         Galahad2Reading reading = Galahad2Protocol.DecodeHandshake(reply);
@@ -369,10 +402,63 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 _log.Write(line);
             }
         }
+
+        return PollOutcome.Polled;
     }
 
     public void Dispose() {
         _transport.Dispose();
+    }
+
+    // The transport's word for it, unless its transfers all succeed and it is only the answers to the
+    // handshake that are missing. Once the cooler is taken as not answering, its readings go at once
+    // rather than after thirty polls, so no curve follows a frozen coolant, and no frame is taken for it
+    // until it answers.
+    private void UpdateCondition() {
+        DeviceCondition condition = _transport.Condition;
+        if (condition.Health == DeviceHealth.Ok && _unansweredSinceUtc is DateTime since) {
+            // A clock that stepped back says nothing yet; the next handshake starts the time again.
+            long unanswered = Math.Max(0, (long)(_clock.UtcNow - since).TotalMilliseconds);
+            condition = DeviceCondition.Failing(unanswered, DeviceCondition.NotAnsweringAfterFailedTries, DeviceFaultReason.NoReply);
+        }
+
+        if (condition.IsSilent && !_silent) {
+            ForgetReadings();
+        }
+
+        // Said to be back only once it is well again: a cooler that answers for a moment after each
+        // reopen would otherwise cost two lines every half minute.
+        if (condition.IsSilent && !_silenceLogged) {
+            _silenceLogged = true;
+            _log.WriteFault(string.Format(
+                CultureInfo.InvariantCulture,
+                "G{0}: the cooler is {1} ({2}), for {3} s now, so its readings are cleared and no screen frames are sent until it answers; last frame: {4}",
+                _index,
+                condition.Health == DeviceHealth.Missing ? "not connected" : "not answering",
+                condition.Reason,
+                condition.Seconds,
+                DescribeLastFrame()));
+        } else if (_silenceLogged && condition.Health == DeviceHealth.Ok) {
+            _silenceLogged = false;
+            _log.WriteFault(string.Format(CultureInfo.InvariantCulture, "G{0}: the cooler answers again", _index));
+        }
+
+        _silent = condition.IsSilent;
+        _handoff?.TakeFrames(!_silent);
+        _condition = condition;
+    }
+
+    private string DescribeLastFrame() {
+        if (_lastFrameBytes == 0) {
+            return "none";
+        }
+
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "{0} bytes, {1:0} ms to write, {2:0} s ago",
+            _lastFrameBytes,
+            (_lastFrameEndedUtc - _lastFrameStartedUtc).TotalMilliseconds,
+            (_clock.UtcNow - _lastFrameEndedUtc).TotalSeconds);
     }
 
     // Write a handshake and read to the reply that answers it, past whatever else arrives after the
@@ -380,7 +466,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // reports, so a stream of other reports cannot hold the tick. Null when none answers it.
     private byte[]? Handshake() {
         DateTime started = _clock.UtcNow;
+        if (_lastHandshakeUtc is DateTime last && ClockSpan.Since(started, last) > PollPause) {
+            _unansweredSinceUtc = null;
+        }
+
         _lastHandshakeUtc = started;
+        _unansweredSinceUtc ??= started;
         _transport.Write(Galahad2Protocol.EncodeHandshakeRequest());
         int reads = 0;
         byte lastCommand = 0;
@@ -388,6 +479,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             byte[] reply = _transport.Read(HandshakeReplyLength);
             reads++;
             if (Galahad2Protocol.IsHandshakeReply(reply)) {
+                _unansweredSinceUtc = null;
                 RecordHandshake(answered: true, reads, lastCommand);
                 return reply;
             }
@@ -424,7 +516,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         DateTime now = _clock.UtcNow;
-        if (!HasFrameToken(now)) {
+        if (_silent || !HasFrameToken(now)) {
             return;
         }
 
@@ -433,18 +525,23 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         _frameCredit -= FrameCost;
+        _lastFrameBytes = jpeg.Length;
+        _lastFrameStartedUtc = now;
+        _lastFrameEndedUtc = now;
         IReadOnlyList<byte[]> packets = Galahad2ScreenEncoder.EncodeJpeg(jpeg);
         try {
             foreach (byte[] packet in packets) {
                 _transport.Write(packet);
             }
 
-            _frameTally.Sent(jpeg.Length, now, _clock.UtcNow);
+            _lastFrameEndedUtc = _clock.UtcNow;
+            _frameTally.Sent(jpeg.Length, now, _lastFrameEndedUtc);
         } catch (IOException ex) {
             // A screen frame that cannot be written costs only that frame, never the duties or the
             // status poll. Only a transfer that failed is dropped here - the transports report every
             // one as an IOException, and fault their handle for the reopen themselves; anything else
             // is a bug, and reaches the controller loop's per-controller catch.
+            _lastFrameEndedUtc = _clock.UtcNow;
             if (!_framesFailing) {
                 _framesFailing = true;
                 _log.Write(string.Format(
@@ -519,7 +616,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             }
         }
 
-        if (_transport.IsFaulted || _handoff.PeekLook() is not Galahad2RingLook look) {
+        if (_silent || _transport.IsFaulted || _handoff.PeekLook() is not Galahad2RingLook look) {
             return;
         }
 

@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading;
+using FanControl.LianLi.Devices;
 using FanControl.LianLi.SpaceDeck;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.SpaceDeck;
@@ -11,7 +14,7 @@ namespace FanControl.LianLi.Tests.SpaceDeck;
 /// <summary>
 /// The publisher on a fake clock, pipe and service control manager: connect, check the server,
 /// hello, catalog, values once a second, the catalog again when the set changes, the backoff while
-/// the collector is away, the write watchdog, the off switch, and the thread stopping.
+/// the collector is away or not installed, the health line, the write watchdog, and the thread stopping.
 /// </summary>
 public class SpaceDeckPublisherTests {
     private static readonly Guid Instance = new Guid("9f1c0000-0000-0000-0000-000000000001");
@@ -21,6 +24,7 @@ public class SpaceDeckPublisherTests {
     private readonly FakeServiceControlApi _services = new FakeServiceControlApi();
     private readonly FakeDeviceCallRunner _runner = new FakeDeviceCallRunner();
     private readonly FakeLogger _log = new FakeLogger();
+    private readonly Dictionary<string, IDeviceHealthSource> _health = new Dictionary<string, IDeviceHealthSource>();
     private readonly FakePluginSensor _coolant = new FakePluginSensor("LianLi/0/coolant/temp", "Lian Li GA II LCD Coolant", 31.5f);
     private readonly FakePluginSensor _pump = new FakePluginSensor("LianLi/0/ch1/fan", "Lian Li GA II LCD Pump RPM", 2800f);
 
@@ -34,7 +38,7 @@ public class SpaceDeckPublisherTests {
     }
 
     private SpaceDeckPublisher NewPublisher(SpaceDeckReadings? readings = null)
-        => new SpaceDeckPublisher(readings ?? Readings(), _pipe, _services, _runner, _clock, _log, "Lian Li Uni (Lighting)", "2.0.7", Instance);
+        => new SpaceDeckPublisher(readings ?? Readings(), _pipe, _services, _runner, _clock, _log, "Lian Li Uni (Lighting)", "2.0.7", Instance, _health);
 
     private static SpaceDeckCatalog CatalogOf(params string[] fanIds)
         => new SpaceDeckCatalog(
@@ -151,19 +155,25 @@ public class SpaceDeckPublisherTests {
         Assert.Equal("{\"t\":\"values\",\"values\":[null,null]}\n", Lines()[4]);
     }
 
+    // An update of SpaceDeck removes the service for a moment, and someone may install SpaceDeck while
+    // FanControl runs: either way the readings go out once the service is there.
     [Fact]
-    public void ACollectorThatIsNotInstalled_IsLoggedOnce_AndThePublisherStops() {
+    public void AServiceThatDoesNotExist_IsLoggedOnce_AndConnectedToOnceItDoes() {
         _services.ProcessId = null;
         using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
 
-        Assert.Equal(SpaceDeckPublisher.Stopped, publisher.Step());
-        Assert.Equal(SpaceDeckPublisher.Stopped, publisher.Step());
-
-        Assert.Single(_services.Queries);
+        Assert.Equal(new long[] { 0, 1000, 3000, 7000, 15000, 31000, 61000, 91000 }, AttemptTimes(publisher, 8));
         Assert.Empty(_pipe.Attempts);
         Assert.Equal(
-            "SpaceDeck: the SpaceDeck collector is not installed (there is no SpaceDeckCollector service), so no readings are sent to it",
+            "SpaceDeck: not connected to SpaceDeck's collector (there is no SpaceDeckCollector service, so it is not installed); trying again in the background, at most every 30 s",
             Assert.Single(_log.Messages));
+
+        _services.ProcessId = FakeServiceControlApi.CollectorProcessId;
+        publisher.Step();
+
+        Assert.Equal(Hello, Lines()[0]);
+        Assert.Equal(3, Lines().Length);
     }
 
     [Fact]
@@ -231,12 +241,13 @@ public class SpaceDeckPublisherTests {
         Assert.Equal(3, Lines(1).Length);
     }
 
-    // The service stopped (0) or restarted elsewhere (5151) between the first question and the
+    // The service stopped (0), restarted elsewhere (5151) or was removed (null) between the first question and the
     // connect: the server holds the id the service had, which is no longer the collector's.
     [Theory]
     [InlineData(0)]
     [InlineData(5151)]
-    public void AServerWhoseServiceNoLongerRunsInIt_IsLeftWithoutAWord(int collectorAfter) {
+    [InlineData(null)]
+    public void AServerWhoseServiceNoLongerRunsInIt_IsLeftWithoutAWord(int? collectorAfter) {
         _pipe.ConfigureConnection = _ => _services.ProcessId = collectorAfter;
         using SpaceDeckPublisher publisher = NewPublisher();
         publisher.Capture();
@@ -335,17 +346,107 @@ public class SpaceDeckPublisherTests {
         Assert.Throws<ArgumentNullException>(() => publisher.Offer(CatalogOf("LianLi/0/ch0/fan"), null!));
     }
 
+    private sealed class Cooler : IDeviceHealthSource {
+        public DeviceCondition Condition { get; set; } = DeviceCondition.Ok;
+    }
+
+    private string[] HealthLines(int connection = 0) => Lines(connection).Where(line => line.Contains("\"health\"", StringComparison.Ordinal)).ToArray();
+
     [Fact]
-    public void TheThread_StopsByItself_WhenTheCollectorIsNotInstalled() {
-        _services.ProcessId = null;
+    public void Health_GoesOutWithTheFirstValues_OnAChange_AndEveryHalfMinute() {
+        var cooler = new Cooler();
+        _health["LianLi/0"] = cooler;
+        _health["LianLi/7"] = new Cooler(); // not in the catalog, so the collector would not know it
         using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
+        publisher.Step();
 
-        publisher.Start();
+        const string Ok = "{\"t\":\"health\",\"devices\":[{\"id\":\"LianLi/0\",\"state\":\"ok\",\"seconds\":0}]}\n";
+        Assert.Equal(new[] { Ok }, HealthLines());
+        Assert.Equal(Ok, Lines()[3]); // after hello, the catalog and the values
 
-        Assert.True(SpinWait.SpinUntil(() => publisher.HasStopped, TimeSpan.FromSeconds(10)));
-        publisher.Capture(); // a wake for a thread that has gone is ignored
-        publisher.Dispose();
-        Assert.Single(_log.Messages);
+        for (int second = 1; second < 30; second++) {
+            _clock.NowMilliseconds = second * 1000;
+            publisher.Step();
+        }
+
+        Assert.Single(HealthLines());
+        _clock.NowMilliseconds = 30000;
+        publisher.Step();
+        Assert.Equal(new[] { Ok, Ok }, HealthLines());
+
+        // A change goes out with the next values; only the seconds moving on is not one.
+        cooler.Condition = new DeviceCondition(DeviceHealth.NotAnswering, 16, DeviceFaultReason.WriteTimeout);
+        _clock.NowMilliseconds = 31000;
+        publisher.Step();
+        cooler.Condition = new DeviceCondition(DeviceHealth.NotAnswering, 17, DeviceFaultReason.WriteTimeout);
+        _clock.NowMilliseconds = 32000;
+        publisher.Step();
+        Assert.Equal(3, HealthLines().Length);
+        Assert.Equal(
+            "{\"t\":\"health\",\"devices\":[{\"id\":\"LianLi/0\",\"state\":\"notAnswering\",\"seconds\":16,\"reason\":\"write-timeout\"}]}\n",
+            HealthLines()[2]);
+
+        cooler.Condition = new DeviceCondition(DeviceHealth.NotAnswering, 18, DeviceFaultReason.ReadTimeout);
+        _clock.NowMilliseconds = 33000;
+        publisher.Step();
+        Assert.Equal(4, HealthLines().Length);
+    }
+
+    // The collector drops a client that sends more than five lines a second.
+    [Fact]
+    public void AHealthThatChangesAllTheTime_AddsAtMostOneLineASecond() {
+        var cooler = new Cooler();
+        _health["LianLi/0"] = cooler;
+        using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
+
+        for (int tick = 0; tick < 100; tick++) {
+            cooler.Condition = new DeviceCondition(tick % 2 == 0 ? DeviceHealth.Ok : DeviceHealth.Recovering, 0, DeviceFaultReason.None);
+            _clock.NowMilliseconds = tick * 100;
+            publisher.Step();
+        }
+
+        Assert.InRange(Lines().Length, 10, 22); // ten seconds of a values and a health line each, hello and the catalog
+    }
+
+    [Fact]
+    public void Health_IsSentAgainOnANewConnection_AndWhenTheDevicesInTheCatalogChange() {
+        _health["LianLi/0"] = new Cooler();
+        _health["LianLi/1"] = new Cooler();
+        _pipe.ConfigureConnection = connection => connection.FailWriteNumber = 4;
+        using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
+        publisher.Step();
+        _clock.NowMilliseconds = 1000;
+        publisher.Step(); // the collector drops it
+        _pipe.ConfigureConnection = null;
+        _clock.NowMilliseconds = 2000;
+        publisher.Step();
+        Assert.Single(HealthLines(1));
+
+        var both = new SpaceDeckCatalog(
+            new[] {
+                new SpaceDeckHardware("LianLi/0", "Cooler", SpaceDeckHardware.CoolerKind),
+                new SpaceDeckHardware("LianLi/1", "Cooler", SpaceDeckHardware.CoolerKind),
+            },
+            new[] { new SpaceDeckSensor("LianLi/0/ch0/fan", "LianLi/0", "Fan", SpaceDeckSensor.FanKind) });
+        publisher.Offer(both, new float?[] { 900f });
+        _clock.NowMilliseconds = 3000;
+        publisher.Step();
+        Assert.Equal(2, HealthLines(1).Length);
+
+        // As many devices, but another one.
+        var other = new SpaceDeckCatalog(
+            new[] {
+                new SpaceDeckHardware("LianLi/1", "Cooler", SpaceDeckHardware.CoolerKind),
+                new SpaceDeckHardware("LianLi/0", "Cooler", SpaceDeckHardware.CoolerKind),
+            },
+            new[] { new SpaceDeckSensor("LianLi/0/ch0/fan", "LianLi/0", "Fan", SpaceDeckSensor.FanKind) });
+        publisher.Offer(other, new float?[] { 900f });
+        _clock.NowMilliseconds = 4000;
+        publisher.Step();
+        Assert.Equal(3, HealthLines(1).Length);
     }
 
     [Fact]
@@ -398,11 +499,12 @@ public class SpaceDeckPublisherTests {
     [Fact]
     public void NullArguments_AreRejected() {
         SpaceDeckReadings readings = Readings();
-        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(null!, _pipe, _services, _runner, _clock, _log, "p", "v", Instance));
-        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, null!, _services, _runner, _clock, _log, "p", "v", Instance));
-        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, null!, _runner, _clock, _log, "p", "v", Instance));
-        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, null!, _clock, _log, "p", "v", Instance));
-        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, _runner, null!, _log, "p", "v", Instance));
-        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, _runner, _clock, null!, "p", "v", Instance));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(null!, _pipe, _services, _runner, _clock, _log, "p", "v", Instance, _health));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, null!, _services, _runner, _clock, _log, "p", "v", Instance, _health));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, null!, _runner, _clock, _log, "p", "v", Instance, _health));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, null!, _clock, _log, "p", "v", Instance, _health));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, _runner, null!, _log, "p", "v", Instance, _health));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, _runner, _clock, null!, "p", "v", Instance, _health));
+        Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublisher(readings, _pipe, _services, _runner, _clock, _log, "p", "v", Instance, null!));
     }
 }

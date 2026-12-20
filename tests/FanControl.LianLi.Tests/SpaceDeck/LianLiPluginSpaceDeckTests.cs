@@ -22,11 +22,13 @@ public class LianLiPluginSpaceDeckTests {
 
     private static LocatedDevice Sli(int index) => new LocatedDevice(0x0CF2, 0xA102, "fake/" + index, null);
 
+    private readonly FakeClock _hostClock = new FakeClock();
+
     private LianLiPlugin NewPlugin(FakeEnumerator enumerator)
         => new LianLiPlugin(
             enumerator,
             new DeviceCatalog(),
-            new FakeClock(),
+            _hostClock,
             new FakeDelay(),
             _log,
             LConnectDirectory.Absent,
@@ -92,12 +94,33 @@ public class LianLiPluginSpaceDeckTests {
             connection.Lines[1],
             StringComparison.Ordinal);
         Assert.Contains("{\"id\":\"LianLi/1\",\"name\":\"Lian Li Galahad #2\",\"kind\":\"cooler\"}", connection.Lines[1], StringComparison.Ordinal);
+        Assert.True(SpinWait.SpinUntil(() => connection.Lines.Count >= 4, TimeSpan.FromSeconds(10)));
+        Assert.StartsWith("{\"t\":\"health\",\"devices\":[{\"id\":\"LianLi/0\",\"state\":\"", connection.Lines[3], StringComparison.Ordinal);
+        Assert.Contains("},{\"id\":\"LianLi/1\",\"state\":\"", connection.Lines[3], StringComparison.Ordinal);
         Assert.Equal(new[] { "SpaceDeck.Screen" }, _pipe.ReadAttempts);
         Assert.DoesNotContain(enumerator.TransportFor("fake/1-trinity").SnapshotTransfers(), t => t.Value[0] == 0x02);
 
         plugin.Close();
 
         Assert.True(Assert.Single(_pipe.Readers).Disposed);
+    }
+
+    [Fact]
+    public void AGapBetweenTwoUpdates_IsLogged_ButNotOneARefreshMakes() {
+        using LianLiPlugin plugin = NewPlugin(new FakeEnumerator(Sli(0)));
+        plugin.Initialize();
+        plugin.Load(new FakeSensorsContainer());
+        plugin.Update();
+        _hostClock.Advance(TimeSpan.FromSeconds(7));
+        plugin.Update();
+        plugin.Initialize();
+        _hostClock.Advance(TimeSpan.FromSeconds(8));
+        plugin.Update();
+
+        Assert.Equal(
+            "FanControl did not update the plugin for 7000 ms",
+            Assert.Single(_log.Messages, m => m.StartsWith("FanControl did not update", StringComparison.Ordinal)));
+        plugin.Close();
     }
 
     [Fact]

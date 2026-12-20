@@ -32,6 +32,7 @@ internal sealed class CoolerHandoff {
     private byte[]? _frame;
     private DateTime _frameOfferedUtc;
     private int _droppedFrames;
+    private bool _refusesFrames;
     private Action? _wake;
 #if ENABLE_LIGHTING
     private Galahad2RingLook? _look;      // waiting to be sent
@@ -55,6 +56,21 @@ internal sealed class CoolerHandoff {
         }
     }
 
+    /// <summary>
+    /// Whether frames are taken at all; the worker says no while its cooler does not answer. One offered
+    /// then is dropped and wakes nobody, so a collector that goes on sending costs a cooler that has
+    /// hung nothing, and one already waiting is dropped too.
+    /// </summary>
+    public void TakeFrames(bool taken) {
+        lock (_gate) {
+            _refusesFrames = !taken;
+            if (!taken && _frame != null) {
+                _frame = null;
+                _droppedFrames++;
+            }
+        }
+    }
+
     /// <summary>Hand over <paramref name="jpeg"/> as the newest frame, replacing any still waiting.</summary>
     public void OfferFrame(byte[] jpeg) {
         if (jpeg is null) {
@@ -63,6 +79,11 @@ internal sealed class CoolerHandoff {
 
         Action? wake;
         lock (_gate) {
+            if (_refusesFrames) {
+                _droppedFrames++;
+                return;
+            }
+
             if (_frame != null) {
                 _droppedFrames++;
             }

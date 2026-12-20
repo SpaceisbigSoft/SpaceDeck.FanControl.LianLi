@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Worker;
@@ -88,6 +89,39 @@ public sealed class ControllerLoopTests {
         }
 
         Assert.Equal(2, device.ForgetCount);
+    }
+
+    // Between two tries at a device that does not answer, frames wake the loop for ticks that have
+    // nothing to send and no poll due: those succeed, and say nothing about the device.
+    [Fact]
+    public void Tick_ASkippedPoll_IsNeitherARecoveryNorAFailure() {
+        var device = new FakeFanDevice("c0");
+        var logger = new FakeLogger();
+        using var loop = new ControllerLoop(0, device, logger, 1000);
+        for (int second = 1; second < ControllerLoop.ForgetReadingsAfterFailedPolls; second++) {
+            device.ApplyFault = new InvalidOperationException("write refused");
+            device.PollFault = new InvalidOperationException("reopen pending");
+            loop.Tick();
+            device.ApplyFault = null;
+            device.PollFault = null;
+            device.PollResult = FanControl.LianLi.Devices.PollOutcome.Skipped;
+            for (int frame = 0; frame < 24; frame++) {
+                loop.Tick();
+            }
+        }
+
+        Assert.Equal(new[] { "apply err C0: write refused", "poll err C0: reopen pending" }, logger.Messages);
+        Assert.Equal(0, device.ForgetCount); // the skipped polls did not count towards it
+        device.PollFault = new InvalidOperationException("reopen pending");
+        loop.Tick();
+        Assert.Equal(1, device.ForgetCount); // nor start the count again
+
+        device.PollFault = null;
+        device.PollResult = FanControl.LianLi.Devices.PollOutcome.Polled;
+        loop.Tick();
+        Assert.Equal(
+            new[] { "apply C0 recovered after 29 failed tick(s)", "poll C0 recovered after 30 failed tick(s)" },
+            logger.Messages.Skip(2));
     }
 
     [Fact]
@@ -190,8 +224,7 @@ public sealed class ControllerLoopTests {
             _release.Wait();
         }
 
-        public void PollRpm() {
-        }
+        public FanControl.LianLi.Devices.PollOutcome PollRpm() => FanControl.LianLi.Devices.PollOutcome.Polled;
 
         public void ForgetReadings() {
         }

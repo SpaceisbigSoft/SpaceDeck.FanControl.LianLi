@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -244,6 +245,99 @@ public sealed class WirelessDonglePairTests {
         Assert.True(IsReset(Assert.Single(receiver.Writes)));
         Assert.Empty(transmitter.Writes);
         Assert.Contains(logger.Messages, m => m == "W3: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver");
+    }
+
+    // A transfer the transport refuses between two reopens tried nothing on the dongle: it is neither
+    // a failure nor a success.
+    [Fact]
+    public void RefusedWrites_NeitherCountNorStartTheCountAgain() {
+        var transmitter = new FakeWirelessDongle { FailWrite = _ => true };
+        var receiver = new FakeWirelessDongle();
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, new FakeLogger());
+
+        for (int i = 0; i < 4; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+            transmitter.ReopenPending = true;
+            for (int refused = 0; refused < 10; refused++) {
+                Assert.Throws<DeviceReopenPendingException>(() => pair.WriteTransmitter(Packet));
+            }
+
+            transmitter.ReopenPending = false;
+        }
+
+        Assert.Empty(receiver.Writes);
+        Assert.Equal(0, transmitter.RetrySoonCount);
+        Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+
+        Assert.True(IsReset(Assert.Single(receiver.Writes)));
+        Assert.Equal(1, transmitter.RetrySoonCount);
+        Assert.Equal(0, receiver.RetrySoonCount);
+    }
+
+    [Fact]
+    public void RefusedReads_NeitherCountNorStartTheCountAgain() {
+        var transmitter = new FakeWirelessDongle();
+        var receiver = new FakeWirelessDongle();
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, new FakeLogger());
+
+        for (int i = 0; i < 4; i++) {
+            pair.ReadReceiver(3);
+            receiver.ReopenPending = true;
+            for (int refused = 0; refused < 10; refused++) {
+                Assert.Throws<DeviceReopenPendingException>(() => pair.ReadReceiver(3));
+            }
+
+            receiver.ReopenPending = false;
+        }
+
+        Assert.Empty(transmitter.Writes);
+        pair.ReadReceiver(3);
+
+        Assert.True(IsReset(Assert.Single(transmitter.Writes)));
+        Assert.Equal(1, receiver.RetrySoonCount);
+    }
+
+    // Both dongles off the bus: the partner's transport refuses the reset, so it is still due and
+    // goes out at the next failure, not five failures later.
+    [Fact]
+    public void AResetThePartnerRefuses_IsSentAtTheNextFailure() {
+        var logger = new FakeLogger();
+        var transmitter = new FakeWirelessDongle { FailWrite = _ => true };
+        var receiver = new FakeWirelessDongle { ReopenPending = true };
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, logger);
+
+        for (int i = 0; i < 5; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+        }
+
+        Assert.Equal("W0: transmitter failed 5 writes in a row; resetting it through the receiver failed too: simulated refused write", Assert.Single(logger.Messages));
+        Assert.Equal(0, transmitter.RetrySoonCount);
+        receiver.ReopenPending = false;
+        Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+
+        Assert.True(IsReset(Assert.Single(receiver.Writes)));
+        for (int i = 0; i < 4; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+        }
+
+        Assert.Single(receiver.Writes);
+    }
+
+    [Fact]
+    public void AResetThePartnerRefuses_AfterEmptyReads_IsSentAtTheNextEmptyRead() {
+        var transmitter = new FakeWirelessDongle { ReopenPending = true };
+        var receiver = new FakeWirelessDongle();
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, new FakeLogger());
+
+        for (int i = 0; i < 5; i++) {
+            pair.ReadReceiver(3);
+        }
+
+        transmitter.ReopenPending = false;
+        Assert.Empty(transmitter.Writes);
+        pair.ReadReceiver(3);
+
+        Assert.True(IsReset(Assert.Single(transmitter.Writes)));
     }
 
     [Fact]

@@ -102,11 +102,16 @@ internal sealed class FakeFanDevice : IFanDevice, ITemperatureSource {
 
     public void ForgetReadings() => ForgetCount++;
 
-    public void PollRpm() {
+    /// <summary>What <see cref="PollRpm"/> returns when it does not throw.</summary>
+    public PollOutcome PollResult { get; set; } = PollOutcome.Polled;
+
+    public PollOutcome PollRpm() {
         PollCount++;
         if (PollFault != null) {
             throw PollFault;
         }
+
+        return PollResult;
     }
 
     public void ReplayOnReconnect(Func<bool> replay) => Replay = replay;

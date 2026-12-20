@@ -338,7 +338,7 @@ public class HydroShiftCurveControllerTests {
         transport.ReadReplies.Enqueue(StatusReply(31, followsMotherboard: true));
         transport.ReadReplies.Enqueue(SpeedReply(1850));
 
-        Assert.Throws<IOException>(controller.PollRpm);
+        Assert.Throws<IOException>(() => controller.PollRpm());
         Assert.Equal(31f, controller.GetTemperature(0));
         Assert.Equal(1800f, controller.GetRpm(PumpChannel));
         Assert.DoesNotContain(logger.Messages, m => m.Contains("re-asserted"));

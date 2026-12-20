@@ -84,6 +84,9 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private readonly Guid _instance = Guid.NewGuid();
     private SpaceDeckPublisher? _publisher;
 
+    // SpaceDeck's build: how long FanControl goes between two updates of this plugin object.
+    private readonly UpdateGapDecision _updateGaps = new UpdateGapDecision();
+
     // SpaceDeck's build: the client Load started for the coolers' screens, if any; swapped like the publisher.
     private SpaceDeckScreenClient? _screenClient;
 
@@ -211,6 +214,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     public void Initialize() {
         lock (_sync) {
             StopPublishing();
+            _updateGaps.Restart();
             _idle = !Activate();
             if (_idle) {
                 Reset();
@@ -407,6 +411,20 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 yield return new KeyValuePair<int, IFanDevice>(remembered.Index, entry.Value);
             }
         }
+    }
+
+    // What says whether each Galahad II or HydroShift LCD answers, by its hardware id for SpaceDeck. A
+    // cooler is registered as its controller or as a stand-in for it, and both say.
+    private Dictionary<string, IDeviceHealthSource> CoolerHealth() {
+        var health = new Dictionary<string, IDeviceHealthSource>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, IFanDevice> entry in _controllers) {
+            RememberedController remembered = _runtime.Recall(entry.Key)!; // registered, so remembered
+            if (remembered.Plan.Kind == DeviceKind.Galahad2) {
+                health[CoolerId(remembered.Index)] = (IDeviceHealthSource)entry.Value;
+            }
+        }
+
+        return health;
     }
 
     // The id a cooler's sensors share, LianLi/{index}: its hardware id for SpaceDeck and its ring's
@@ -1414,7 +1432,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
                 }
 
                 // A screen is only shown for a cooler whose readings, and so whose catalog entry, are sent.
-                started = publication.Start(Name, _instance, container, handoffs.Keys);
+                started = publication.Start(Name, _instance, container, handoffs.Keys, CoolerHealth());
                 if (started != null) {
                     screens = publication.StartScreens(handoffs);
                 }
@@ -1510,6 +1528,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     public void Update() {
         if (_idle) {
             return;
+        }
+
+        if (_updateGaps.Updated(_clock.UtcNow) is string gap) {
+            _log.Write(gap);
         }
 
         CaptureReadings();

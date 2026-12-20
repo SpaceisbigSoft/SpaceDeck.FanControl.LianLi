@@ -102,4 +102,23 @@ public class DoublingBackoffTests {
     [Fact]
     public void RejectsNoClock()
         => Assert.Throws<ArgumentNullException>(() => new DoublingBackoff(10, 640, null!));
+
+    [Fact]
+    public void Shorten_WaitsTheFirstGapAtMost_AndGrowsFromItAgain() {
+        var clock = new FakeDeviceCallClock();
+        var backoff = new DoublingBackoff(5000, 30000, clock);
+        backoff.Shorten(); // nothing tried yet: the first gap from now
+        Assert.False(backoff.ShouldAttempt());
+        clock.NowMilliseconds = 5000;
+        Assert.True(backoff.ShouldAttempt());
+        clock.NowMilliseconds = 9000;
+        backoff.Shorten(); // due sooner anyway
+        clock.NowMilliseconds = 10000;
+        Assert.True(backoff.ShouldAttempt());
+        clock.NowMilliseconds = 15000;
+        Assert.True(backoff.ShouldAttempt());
+        backoff.Shorten();
+        clock.NowMilliseconds = 20000;
+        Assert.True(backoff.ShouldAttempt());
+    }
 }

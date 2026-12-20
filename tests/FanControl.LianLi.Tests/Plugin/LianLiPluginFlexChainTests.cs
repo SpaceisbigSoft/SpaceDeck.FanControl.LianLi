@@ -687,7 +687,7 @@ public sealed class LianLiPluginFlexChainTests {
 
         public void ApplyPending() => _inner.ApplyPending();
 
-        public void PollRpm() => _inner.PollRpm();
+        public PollOutcome PollRpm() => _inner.PollRpm();
 
         public void ForgetReadings() => _inner.ForgetReadings();
 

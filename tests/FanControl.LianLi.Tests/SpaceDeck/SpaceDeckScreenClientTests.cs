@@ -14,8 +14,8 @@ namespace FanControl.LianLi.Tests.SpaceDeck;
 /// <summary>
 /// The screen client on a fake clock, pipe and service control manager: connect, check the server,
 /// read each message in its three parts, hand the frame to its cooler, refuse whatever breaks a rule
-/// (each kind logged once), ration the messages, back off while the collector is away, the off
-/// switch, and the thread stopping.
+/// (each kind logged once), ration the messages, back off while the collector is away or not
+/// installed, and the thread stopping.
 /// </summary>
 public class SpaceDeckScreenClientTests {
     private readonly FakeDeviceCallClock _clock = new FakeDeviceCallClock();
@@ -187,18 +187,20 @@ public class SpaceDeckScreenClientTests {
     }
 
     [Fact]
-    public void ACollectorThatIsNotInstalled_IsLoggedOnce_AndTheClientStops() {
+    public void AServiceThatDoesNotExist_IsLoggedOnce_AndConnectedToOnceItDoes() {
         _services.ProcessId = null;
+        Script(ScreenMessage.Build("LianLi/0", ScreenMessage.Jpeg(10)));
         using SpaceDeckScreenClient client = NewClient();
-
-        Assert.Equal(SpaceDeckScreenClient.Stopped, client.Step());
-        Assert.Equal(SpaceDeckScreenClient.Stopped, client.Step());
-
-        Assert.Single(_services.Queries);
+        Assert.Equal(1000, client.Step());
+        _clock.NowMilliseconds = 1000;
+        Assert.Equal(2000, client.Step());
         Assert.Empty(_pipe.ReadAttempts);
-        Assert.Equal(
-            "SpaceDeck screen: the SpaceDeck collector is not installed (there is no SpaceDeckCollector service), so nothing is shown on the coolers' screens",
-            Assert.Single(_log.Messages));
+        Assert.Equal(NotReading("there is no SpaceDeckCollector service, so it is not installed"), Assert.Single(_log.Messages));
+
+        _services.ProcessId = FakeServiceControlApi.CollectorProcessId;
+        _clock.NowMilliseconds = 3000;
+        Assert.Equal(0, client.Step());
+        Assert.NotNull(_cooler.TakeFrame());
     }
 
     [Fact]
@@ -232,12 +234,13 @@ public class SpaceDeckScreenClientTests {
             Assert.Single(_log.Messages));
     }
 
-    // The service stopped (0) or restarted elsewhere (5151) between the first question and the
+    // The service stopped (0), restarted elsewhere (5151) or was removed (null) between the first question and the
     // connect: the server holds the id the service had, which is no longer the collector's.
     [Theory]
     [InlineData(0)]
     [InlineData(5151)]
-    public void APipeWhoseServiceNoLongerRunsInItsServer_IsLeftUnread(int collectorAfter) {
+    [InlineData(null)]
+    public void APipeWhoseServiceNoLongerRunsInItsServer_IsLeftUnread(int? collectorAfter) {
         _pipe.ConfigureReader = _ => _services.ProcessId = collectorAfter;
         using SpaceDeckScreenClient client = NewClient();
 
@@ -319,16 +322,6 @@ public class SpaceDeckScreenClientTests {
         Assert.True(client.HasStopped);
         Assert.True(Assert.Single(_pipe.Readers).Disposed);
         client.Dispose();
-    }
-
-    [Fact]
-    public void TheThread_StopsByItself_WhenTheCollectorIsNotInstalled() {
-        _services.ProcessId = null;
-        using SpaceDeckScreenClient client = NewClient();
-
-        client.Start();
-
-        Assert.True(SpinWait.SpinUntil(() => client.HasStopped, TimeSpan.FromSeconds(10)));
     }
 
     [Fact]

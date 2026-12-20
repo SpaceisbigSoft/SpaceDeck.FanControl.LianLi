@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using FanControl.LianLi.Transport;
 
 namespace FanControl.LianLi.SpaceDeck;
 
@@ -18,6 +19,12 @@ internal static class SpaceDeckPipeEncoder {
 
     /// <summary>The longest line the collector takes, in bytes, without its newline.</summary>
     public const int MaximumLineBytes = 64 * 1024;
+
+    // DeviceHealth's and DeviceFaultReason's words on the pipe, in the order the enums declare them.
+    private static readonly string[] States = { "ok", "recovering", "notAnswering", "missing" };
+    private static readonly string[] Reasons = {
+        "none", "write-timeout", "read-timeout", "transfer-failed", "open-failed", "not-found", "no-reply",
+    };
 
     /// <summary>The <c>hello</c> line, the first after connecting.</summary>
     public static string Hello(string plugin, string version, string instance) {
@@ -108,6 +115,41 @@ internal static class SpaceDeckPipeEncoder {
             } else {
                 builder.Append("null");
             }
+        }
+
+        return builder.Append("]}\n").ToString();
+    }
+
+    /// <summary>
+    /// The <c>health</c> line: whether each device answers, by its hardware id. The state and the reason
+    /// are words of a fixed list, never an error's own text, and the time is how many seconds ago the
+    /// device stopped answering, since the two ends' clocks need not agree. A device that answers has no
+    /// reason.
+    /// </summary>
+    public static string Health(IReadOnlyList<KeyValuePair<string, DeviceCondition>> devices) {
+        if (devices is null) {
+            throw new ArgumentNullException(nameof(devices));
+        }
+
+        var builder = new StringBuilder("{\"t\":\"health\",\"devices\":[");
+        for (int i = 0; i < devices.Count; i++) {
+            if (i > 0) {
+                builder.Append(',');
+            }
+
+            DeviceCondition condition = devices[i].Value;
+            builder.Append("{\"id\":");
+            AppendString(builder, devices[i].Key);
+            builder.Append(",\"state\":");
+            AppendString(builder, States[(int)condition.Health]);
+            builder.Append(",\"seconds\":");
+            builder.Append(condition.Seconds.ToString(CultureInfo.InvariantCulture));
+            if (condition.Reason != DeviceFaultReason.None) {
+                builder.Append(",\"reason\":");
+                AppendString(builder, Reasons[(int)condition.Reason]);
+            }
+
+            builder.Append('}');
         }
 
         return builder.Append("]}\n").ToString();

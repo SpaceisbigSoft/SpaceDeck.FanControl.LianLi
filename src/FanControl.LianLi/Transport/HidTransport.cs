@@ -16,7 +16,7 @@ namespace FanControl.LianLi.Transport;
 /// telemetry are control transfers - SET_REPORT(Feature) (<c>HidD_SetFeature</c>) and GET_REPORT(Input)
 /// (<c>HidD_GetInputReport</c>) - on a synchronous handle opened beside it. A handle the device has gone
 /// away underneath (USB re-enumeration across sleep/wake or hibernate) is marked faulted and reopened on
-/// the same device path from the worker path, on a <see cref="DoublingBackoff"/> schedule, so the
+/// the same device path from the worker path, on the <see cref="ReopenSchedule"/>, so the
 /// controller recovers without the host restarting the plugin. Every call that reaches the device -
 /// stream transfer, control transfer, reopen, close - runs under a bounded wait on a thread the plugin
 /// owns, so a device that has stopped answering Windows can fault the handle but never block the thread
@@ -108,7 +108,7 @@ internal sealed class HidTransport : IDeviceTransport {
 
     // The reopen schedule: an immediate first attempt, then a gap doubling from five seconds to half
     // a minute, so a hub plugged back in is driven again within about thirty seconds.
-    private readonly DoublingBackoff _reopenBackoff;
+    private readonly ReopenSchedule _reopens;
 
     // Each operation's name on this device, built once (see Describe).
     private readonly Dictionary<string, string> _described = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -116,11 +116,17 @@ internal sealed class HidTransport : IDeviceTransport {
     // The last input report read's name and the id it is for, under _described (see InputReportOperation).
     private string? _inputReportOperation;
     private byte _inputReportId;
-    private int _faultedTransfers;
+
+    // Whether the stream transfer just run failed by running out its time rather than with an error.
+    // Set on the thread of the bounded call and read once that call has returned.
+    private volatile bool _streamTimedOut;
 
     // Whether the last write's flush failed, so a run of them is logged once, not per write.
     // Worker-thread only, like the handles.
     private bool _flushFailing;
+
+    // Whether the last close failed or timed out, so a run of them is logged once as well.
+    private bool _closeFailing;
 
     // Moved on by every fault - when the handle is lost, not when it is reopened - so the controller
     // above sees it before its next transfer reopens the device inside its own call, and replays
@@ -150,7 +156,7 @@ internal sealed class HidTransport : IDeviceTransport {
         _delay = delay;
         _setFeature = hid.SetFeature;
         _getInputReport = hid.GetInputReport;
-        _reopenBackoff = new DoublingBackoff(DoublingBackoff.DeviceFirstGapMilliseconds, DoublingBackoff.DeviceMaximumGapMilliseconds, calls.Clock);
+        _reopens = new ReopenSchedule(device.DevicePath, calls.Clock, log);
 
         int featureReportLength = device.Capabilities.FeatureReportLength;
         _featureReportLength = featureReportLength > 0 ? featureReportLength : DefaultFeatureReportLength;
@@ -207,6 +213,10 @@ internal sealed class HidTransport : IDeviceTransport {
 
     public bool IsFaulted => _faulted;
 
+    public DeviceCondition Condition => _reopens.Condition;
+
+    public void RetrySoon() => _reopens.RetrySoon();
+
     public void Write(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));
@@ -239,7 +249,7 @@ internal sealed class HidTransport : IDeviceTransport {
         Func<IHidTransfer> begin = () => _hid.BeginWrite(stream, padded);
         bool flushed = false;
         int flushError = 0;
-        RunStreamCall("WriteFile", stream, token => {
+        RunStreamCall("WriteFile", DeviceFaultReason.WriteTimeout, stream, token => {
             // A write starts a new request/reply exchange, so first drop the input reports the HID class
             // driver has queued for this handle. The 0x0416 devices answer commands whose answers the
             // plugin never reads, and Windows gives every open handle its own copy of every report, so
@@ -254,6 +264,7 @@ internal sealed class HidTransport : IDeviceTransport {
 
         // Reached only when the call returned: one given up on may still be writing the two locals on
         // its own thread, and a write that threw is the failure worth reporting.
+        _reopens.Succeeded(answered: false);
         RecordFlush(flushed, flushError);
     }
 
@@ -290,7 +301,8 @@ internal sealed class HidTransport : IDeviceTransport {
         // the RPM primer, and the lighting effect commands are all feature reports; byte 0 is the
         // report id (0xE0). Pad a short command prefix up to the device's feature report length, which
         // HidD_SetFeature requires (it rejects a buffer shorter than the report).
-        RunControlTransfer("HidD_SetFeature", _setFeature, PadToFeatureLength(report));
+        RunControlTransfer("HidD_SetFeature", DeviceFaultReason.WriteTimeout, _setFeature, PadToFeatureLength(report));
+        _reopens.Succeeded(answered: false);
 
         // Match L-Connect's 20ms post-write settle so the next transfer is not dropped.
         _delay.Wait(WriteDelayMilliseconds);
@@ -309,7 +321,8 @@ internal sealed class HidTransport : IDeviceTransport {
         // answers this pull on demand even though it never streams input reports.
         byte[] buffer = new byte[length];
         buffer[0] = reportId;
-        RunControlTransfer(operation, _getInputReport, buffer);
+        RunControlTransfer(operation, DeviceFaultReason.ReadTimeout, _getInputReport, buffer);
+        _reopens.Succeeded(answered: true);
         return buffer;
     }
 
@@ -333,12 +346,13 @@ internal sealed class HidTransport : IDeviceTransport {
         byte[] received = new byte[Math.Max(length, inputReportLength)];
         int read = 0;
         Func<IHidTransfer> begin = () => _hid.BeginRead(stream, received);
-        RunStreamCall("ReadFile", stream, token => read = RunStreamTransfer("ReadFile", begin, token));
+        RunStreamCall("ReadFile", DeviceFaultReason.ReadTimeout, stream, token => read = RunStreamTransfer("ReadFile", begin, token));
 
         if (read <= 0) {
             throw new DeviceReplyMissingException("HID interrupt-IN read returned no data.");
         }
 
+        _reopens.Succeeded(answered: true);
         byte[] buffer = new byte[length];
         Array.Copy(received, buffer, Math.Min(read, length));
         return buffer;
@@ -359,21 +373,22 @@ internal sealed class HidTransport : IDeviceTransport {
     // Run one stream transfer under the stream-call bound. A transfer that failed, ran out its own wait
     // or outlived the bound means the handle no longer reaches the device, so any of the three latches
     // the fault. On the bound running out, everything pending on the stream handle is cancelled.
-    private void RunStreamCall(string operation, SafeHandle stream, Action<CancellationToken> call) {
+    private void RunStreamCall(string operation, DeviceFaultReason timeout, SafeHandle stream, Action<CancellationToken> call) {
         bool completed;
+        _streamTimedOut = false;
         string cancelOutcome = string.Empty;
         try {
             completed = _calls.TryRun(
                 _device.DevicePath, Describe(operation), call, StreamCallTimeoutMilliseconds, () => cancelOutcome = CancelPendingTransfer(stream));
         } catch (IOException ex) {
-            Fault();
-            throw new IOException(string.Format(
-                CultureInfo.InvariantCulture, "{0} failed, handle faulted: {1}", operation, ex.Message), ex);
+            throw Fault(
+                _streamTimedOut ? timeout : DeviceFaultReason.TransferFailed,
+                string.Format(CultureInfo.InvariantCulture, "{0} failed, handle faulted: {1}", operation, ex.Message),
+                ex);
         }
 
         if (!completed) {
-            Fault();
-            throw new IOException(string.Format(
+            throw Fault(timeout, string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} did not return within {1} ms; {2}; device unresponsive, handle faulted.",
                 operation,
@@ -396,6 +411,7 @@ internal sealed class HidTransport : IDeviceTransport {
         bool timedOut = false;
         if (!transfer.Wait(StreamTransferTimeoutMilliseconds)) {
             timedOut = true;
+            _streamTimedOut = true;
             string cancel = transfer.Cancel(out int cancelError)
                 ? "was cancelled"
                 : string.Format(CultureInfo.InvariantCulture, "its cancel failed (error {0})", cancelError);
@@ -426,7 +442,7 @@ internal sealed class HidTransport : IDeviceTransport {
     // is released (not pinned, which would block the next open after wake). A timeout, or
     // a device-gone Win32 error, latches the fault so later transfers fail fast until the backoff
     // reopens the device; the worker isolates the throw either way.
-    private void RunControlTransfer(string operation, ControlTransfer transfer, byte[] buffer) {
+    private void RunControlTransfer(string operation, DeviceFaultReason timeout, ControlTransfer transfer, byte[] buffer) {
         SafeHandle control = _handles.ControlHandle;
         bool succeeded = false;
         int lastError = 0;
@@ -443,8 +459,7 @@ internal sealed class HidTransport : IDeviceTransport {
             () => cancelOutcome = CancelPendingTransfer(control));
 
         if (!completed) {
-            Fault();
-            throw new IOException(string.Format(
+            throw Fault(timeout, string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} timed out after {1} ms; {2}; device unresponsive (re-enumerating?), handle faulted.",
                 operation,
@@ -457,8 +472,7 @@ internal sealed class HidTransport : IDeviceTransport {
         }
 
         if (lastError == ErrorInvalidHandle || lastError == ErrorDeviceNotConnected) {
-            Fault();
-            throw new IOException(string.Format(
+            throw Fault(DeviceFaultReason.TransferFailed, string.Format(
                 CultureInfo.InvariantCulture, "{0} failed (error {1}); device gone, handle faulted.", operation, lastError));
         }
 
@@ -480,10 +494,18 @@ internal sealed class HidTransport : IDeviceTransport {
     }
 
     // The handle no longer reaches the device: latch the fault and move the generation on, so the
-    // controller sets the device up again once it is reopened.
-    private void Fault() {
+    // controller sets the device up again once it is reopened. A device that was reopened and has failed
+    // again is closed at once instead of when it is next tried: Windows cannot restart a device a
+    // program holds open, and a restart is what brings back one whose USB side has hung. Returns the
+    // failure for the caller to throw.
+    private IOException Fault(DeviceFaultReason reason, string failure, Exception? cause = null) {
         _faulted = true;
         _generation++;
+        if (_reopens.Faulted(reason, failure)) {
+            Close(_handles);
+        }
+
+        return new IOException(failure, cause);
     }
 
     // Gate every transfer: a healthy handle passes straight through; a faulted one is either reopened
@@ -494,8 +516,7 @@ internal sealed class HidTransport : IDeviceTransport {
             return;
         }
 
-        _faultedTransfers++;
-        if (!_reopenBackoff.ShouldAttempt()) {
+        if (!_reopens.ShouldAttempt()) {
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "{0} skipped: HID handle faulted, reopen pending.", operation));
         }
@@ -529,6 +550,8 @@ internal sealed class HidTransport : IDeviceTransport {
                 ReopenTimeoutMilliseconds,
                 () => { });
         } catch (IOException ex) {
+            _reopens.OpenFailed(
+                ex is DeviceNotFoundException ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed, ex.Message);
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} skipped: reopen of {1} failed: {2}",
@@ -539,6 +562,9 @@ internal sealed class HidTransport : IDeviceTransport {
 
         OpenedHandles? handles = handoff.Take();
         if (handles is null) {
+            _reopens.OpenFailed(
+                DeviceFaultReason.OpenFailed,
+                string.Format(CultureInfo.InvariantCulture, "reopen timed out after {0} ms", ReopenTimeoutMilliseconds));
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} skipped: reopen of {1} timed out after {2} ms; device not answering Windows, handle still faulted.",
@@ -549,13 +575,7 @@ internal sealed class HidTransport : IDeviceTransport {
 
         _handles = handles;
         _faulted = false;
-        _reopenBackoff.Reset();
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "  reopened {0} after {1} faulted transfer(s)",
-            _device.DevicePath,
-            _faultedTransfers));
-        _faultedTransfers = 0;
+        _reopens.Opened();
     }
 
     // Open a fresh stream and control handle on the device, leaving nothing open if any step fails or
@@ -563,7 +583,7 @@ internal sealed class HidTransport : IDeviceTransport {
     private static OpenedHandles OpenHandles(HidInterface device, IHidApi hid, CancellationToken token) {
         token.ThrowIfCancellationRequested();
         SafeHandle stream = hid.OpenStreamHandle(device.DevicePath, out int error)
-            ?? throw new IOException(string.Format(
+            ?? throw DeviceNotFoundException.ForOpen(error, string.Format(
                 CultureInfo.InvariantCulture, "Failed to open HID stream at {0} (error {1}).", device.DevicePath, error));
         try {
             token.ThrowIfCancellationRequested();
@@ -577,7 +597,7 @@ internal sealed class HidTransport : IDeviceTransport {
 
             token.ThrowIfCancellationRequested();
             SafeHandle control = hid.OpenControlHandle(device.DevicePath, out error)
-                ?? throw new IOException(string.Format(
+                ?? throw DeviceNotFoundException.ForOpen(error, string.Format(
                     CultureInfo.InvariantCulture, "Failed to open HID input handle at {0} (error {1}).", device.DevicePath, error));
             return new OpenedHandles(stream, control);
         } catch {
@@ -626,15 +646,20 @@ internal sealed class HidTransport : IDeviceTransport {
             return;
         }
 
-        OpenedHandles handles = _handles;
+        Close(_handles);
+    }
+
+    // The bounded close Dispose and a failed trial share; see Dispose. A device that stays wedged is
+    // closed after every failed trial, so a close that keeps failing is logged once until one works.
+    private void Close(OpenedHandles handles) {
         bool closed;
         try {
             closed = _calls.TryRunCleanup(
                 _device.DevicePath, Describe("close"), _ => handles.Dispose(), CloseTimeoutMilliseconds, () => { });
         }
-#pragma warning disable CA1031 // host boundary: Dispose runs on plugin-owned threads, where an exception ends the FanControl service; the failure is logged
+#pragma warning disable CA1031 // host boundary: a close runs on plugin-owned threads, where an exception ends the FanControl service; the failure is logged
         catch (Exception ex) {
-            _log.Write(string.Format(
+            LogCloseFailure(string.Format(
                 CultureInfo.InvariantCulture,
                 "  close of {0} failed: {1}: {2}; handles left for Windows to reclaim",
                 _device.DevicePath,
@@ -645,11 +670,21 @@ internal sealed class HidTransport : IDeviceTransport {
 #pragma warning restore CA1031
 
         if (!closed) {
-            _log.Write(string.Format(
+            LogCloseFailure(string.Format(
                 CultureInfo.InvariantCulture,
                 "  close of {0} timed out after {1} ms; handles left for Windows to reclaim",
                 _device.DevicePath,
                 CloseTimeoutMilliseconds));
+            return;
+        }
+
+        _closeFailing = false;
+    }
+
+    private void LogCloseFailure(string line) {
+        if (!_closeFailing) {
+            _closeFailing = true;
+            _log.Write(line);
         }
     }
 

@@ -4,6 +4,7 @@ using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -1222,10 +1223,11 @@ public class Galahad2ControllerTests {
     }
 
     // A cooler that keeps sending reports but never answers the handshake does not fail a poll, so
-    // the failed-poll count never forgets its readings; they lapse after thirty polls without one,
+    // the failed-poll count never forgets its readings; they lapse after thirty polls without one
+    // (or sooner, once the cooler has been silent for fifteen seconds),
     // so a curve on the coolant never follows a frozen value, and come back with the next answer.
     [Fact]
-    public void ReadingsNotRefreshedForThirtySeconds_ReadNothing_UntilTheCoolerAnswersAgain() {
+    public void ReadingsNotRefreshedForThirtyPolls_ReadNothing_UntilTheCoolerAnswersAgain() {
         var transport = new FakeDeviceTransport();
         var clock = new FakeClock();
         var controller = new Galahad2Controller(0, transport, VisionProductId, clock, new FakeLogger());
@@ -1233,13 +1235,13 @@ public class Galahad2ControllerTests {
         controller.PollRpm();
         transport.ReplyFor = _ => CommandPacket.Build(0x8B, 0x00, 0x32);
 
-        for (int second = 0; second < 30; second++) {
-            clock.Advance(TimeSpan.FromSeconds(1));
+        for (int poll = 0; poll < 30; poll++) {
+            clock.Advance(TimeSpan.FromMilliseconds(400));
             controller.PollRpm();
         }
 
         Assert.Equal(30.5f, controller.GetTemperature(0)); // thirty polls old: still shown
-        clock.Advance(TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromMilliseconds(400));
         controller.PollRpm();
         Assert.Null(controller.GetRpm(FanChannel));
         Assert.Null(controller.GetRpm(PumpChannel));
@@ -1266,5 +1268,142 @@ public class Galahad2ControllerTests {
 
         Assert.Equal(1200f, controller.GetRpm(FanChannel));
         Assert.Equal(30.5f, controller.GetTemperature(0));
+    }
+
+    // ---------- a cooler that does not answer ----------
+
+    private static readonly DeviceCondition Hung = new DeviceCondition(DeviceHealth.NotAnswering, 16, DeviceFaultReason.WriteTimeout);
+
+    [Fact]
+    public void WhenTheTransportSaysTheCoolerDoesNotAnswer_ItsReadingsGoAtOnce_AndComeBackWithIt() {
+        var (controller, transport, clock, _, logger) = NewScreen();
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+        controller.PollRpm();
+        Assert.Same(DeviceCondition.Ok, controller.Condition);
+        Assert.Equal(30.5f, controller.GetTemperature(0));
+
+        transport.FailWrites = true;
+        transport.Condition = new DeviceCondition(DeviceHealth.Recovering, 14, DeviceFaultReason.WriteTimeout);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Throws<System.IO.IOException>(() => controller.PollRpm());
+        Assert.Equal(30.5f, controller.GetTemperature(0)); // a wake takes this long
+
+        transport.Condition = Hung;
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Throws<System.IO.IOException>(() => controller.PollRpm());
+        Assert.Null(controller.GetTemperature(0));
+        Assert.Null(controller.GetRpm(FanChannel));
+        Assert.Null(controller.GetRpm(PumpChannel));
+        Assert.Same(Hung, controller.Condition);
+
+        transport.FailWrites = false;
+        transport.Condition = DeviceCondition.Ok;
+        clock.Advance(TimeSpan.FromSeconds(1));
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1300, 2900, 1, 31, 0));
+        Assert.Equal(PollOutcome.Polled, controller.PollRpm());
+        Assert.Equal(31f, controller.GetTemperature(0));
+        Assert.Same(DeviceCondition.Ok, controller.Condition);
+        Assert.Equal(
+            new[] {
+                "G0: the cooler is not answering (WriteTimeout), for 16 s now, so its readings are cleared and no screen frames are sent until it answers; last frame: none",
+                "G0: the cooler answers again",
+            },
+            logger.Faults);
+    }
+
+    [Fact]
+    public void ACoolerThatAnswersForAMomentNowAndThen_IsLoggedOnce_UntilItIsWell() {
+        var (controller, transport, clock, _, logger) = NewScreen();
+        transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2800, 1, 30, 5);
+        for (int i = 0; i < 10; i++) {
+            transport.Condition = i % 2 == 0 ? Hung : new DeviceCondition(DeviceHealth.Recovering, 20, DeviceFaultReason.WriteTimeout);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            controller.PollRpm();
+            Assert.Equal(i % 2 == 0, controller.GetTemperature(0) is null);
+        }
+
+        Assert.Single(logger.Faults);
+        transport.Condition = DeviceCondition.Ok;
+        controller.PollRpm();
+        Assert.Equal(2, logger.Faults.Count);
+    }
+
+    [Fact]
+    public void AFrameForACoolerThatDoesNotAnswer_IsDropped_AndWakesNothing() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2800, 1, 30, 5);
+        int wakes = 0;
+        handoff.WakeWith(() => wakes++);
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x02 ? 4 : 0));
+        handoff.OfferFrame(Jpeg(1500));
+        controller.ApplyPending();
+        controller.PollRpm();
+        transport.Clear();
+        Assert.Equal(1, wakes);
+
+        transport.Condition = new DeviceCondition(DeviceHealth.Missing, 20, DeviceFaultReason.NotFound);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        controller.PollRpm();
+        for (int i = 0; i < 24; i++) {
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+            controller.PollRpm();
+        }
+
+        Assert.Empty(BPackets(transport));
+        Assert.Equal(1, wakes);
+        Assert.Equal(24, handoff.TakeDroppedFrames());
+        Assert.Equal(
+            "G0: the cooler is not connected (NotFound), for 20 s now, so its readings are cleared and no screen frames are sent until it answers; last frame: 1500 bytes, 8 ms to write, 3 s ago",
+            Assert.Single(logger.Faults));
+
+        transport.Condition = DeviceCondition.Ok;
+        controller.PollRpm();
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Single(BPackets(transport));
+        Assert.Equal(2, wakes);
+    }
+
+    // Its transfers all succeed, so the transport has no fault to tell of: it is only the answers to
+    // the handshake that are missing.
+    [Fact]
+    public void ACoolerThatTakesTheHandshakeButNeverAnswersIt_IsNotAnsweringAfterFifteenSeconds() {
+        var (controller, transport, clock, _, _) = NewScreen();
+        transport.ReadReplies.Enqueue(CoolerHandshakeReply(1200, 2800, 1, 30, 5));
+        controller.PollRpm();
+        transport.ReplyFor = _ => CommandPacket.Build(0x8B, 0x00, 0x32);
+
+        for (int second = 0; second < 15; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal(PollOutcome.Skipped, controller.PollRpm());
+            Assert.Equal(DeviceHealth.Recovering, controller.Condition.Health);
+        }
+
+        Assert.Equal(30.5f, controller.GetTemperature(0));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.PollRpm();
+        Assert.Equal(DeviceHealth.NotAnswering, controller.Condition.Health);
+        Assert.Equal(DeviceFaultReason.NoReply, controller.Condition.Reason);
+        Assert.Equal(15, controller.Condition.Seconds);
+        Assert.Null(controller.GetTemperature(0));
+    }
+
+    [Fact]
+    public void AnUnansweredHandshakeBeforeASleepOrAClockCorrection_DoesNotCountAgainstTheCoolerAfterIt() {
+        var (controller, transport, clock, _, _) = NewScreen();
+        transport.ReplyFor = _ => CommandPacket.Build(0x8B, 0x00, 0x32);
+        controller.PollRpm();
+
+        clock.Advance(TimeSpan.FromHours(8));
+        controller.PollRpm();
+        Assert.Equal(DeviceHealth.Recovering, controller.Condition.Health);
+        Assert.Equal(0, controller.Condition.Seconds);
+
+        clock.Advance(TimeSpan.FromMilliseconds(400)); // the next poll is not due yet
+        controller.PollRpm();
+        clock.Advance(TimeSpan.FromSeconds(-0.8));
+        controller.PollRpm();
+        Assert.Equal(0, controller.Condition.Seconds);
     }
 }

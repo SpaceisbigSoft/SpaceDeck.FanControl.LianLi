@@ -86,12 +86,17 @@ internal sealed class ControllerLoop : IDisposable {
     /// <summary>Whether this loop drives <paramref name="controller"/>, the very object it was given.</summary>
     public bool Drives(IFanDevice controller) => ReferenceEquals(_controller, controller);
 
-    /// <summary>Apply pending targets, then poll RPM, isolating a fault in either and logging it.</summary>
+    /// <summary>
+    /// Apply pending targets, then poll RPM, isolating a fault in either and logging it. Only a poll that
+    /// read the device ends a run of failures, of either kind: between two tries at a device that does
+    /// not answer, a tick with nothing to send or no poll due succeeds without reaching it.
+    /// </summary>
     public void Tick() {
         lock (_tickGate) {
+            bool applied = false;
             try {
                 _controller.ApplyPending();
-                _applyFaults.Recovered();
+                applied = true;
             }
 #pragma warning disable CA1031 // resilience: a failed transfer on one device must not stall the others
             catch (Exception ex) {
@@ -100,8 +105,13 @@ internal sealed class ControllerLoop : IDisposable {
 #pragma warning restore CA1031
 
             try {
-                _controller.PollRpm();
-                _pollFaults.Recovered();
+                if (_controller.PollRpm() == PollOutcome.Polled) {
+                    if (applied) {
+                        _applyFaults.Recovered();
+                    }
+
+                    _pollFaults.Recovered();
+                }
             }
 #pragma warning disable CA1031 // resilience: see above
             catch (Exception ex) {
