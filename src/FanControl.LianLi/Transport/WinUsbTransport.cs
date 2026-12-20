@@ -299,14 +299,16 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         }
 
         _reopens.Succeeded(answered: true);
-        RecordDrain(total - length);
+        RecordDrain(total - (packets * WirelessProtocol.PacketLength), packets);
         return buffer;
     }
 
-    // A reply longer than the length asked for is either a request the caller sized short or packets
+    // A reply longer than the packets asked for is either a request the caller sized short or packets
     // left over from an earlier exchange; the surplus is discarded either way, and said once per run
-    // so the log shows it without repeating it on every tick.
-    private void RecordDrain(int surplus) {
+    // so the log shows it without repeating it on every tick. The rest of the last packet asked for is
+    // not surplus: the dongles send whole 64-byte packets, so a 434-byte list page always arrives as
+    // 448 bytes.
+    private void RecordDrain(int surplus, int packets) {
         if (surplus <= 0) {
             _draining = false;
             return;
@@ -319,9 +321,10 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         _draining = true;
         _log.Write(string.Format(
             CultureInfo.InvariantCulture,
-            "  WinUsb_ReadPipe on {0}: {1} byte(s) arrived beyond the length asked for and were discarded (logged once until a read ends where it was asked to)",
+            "  WinUsb_ReadPipe on {0}: {1} byte(s) arrived beyond the {2} packet(s) asked for and were discarded, likely the rest of an earlier reply (logged once until a read ends within the packets it asked for)",
             _devicePath,
-            surplus));
+            surplus,
+            packets));
     }
 
     // Read up to limit packets until the device has nothing more, keeping what fits in buffer and

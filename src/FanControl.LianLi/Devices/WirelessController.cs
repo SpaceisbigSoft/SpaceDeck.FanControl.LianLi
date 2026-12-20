@@ -923,8 +923,10 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 #pragma warning restore CA1031
 
+        // A reply that came but does not echo the request: most likely the late rest of an earlier
+        // reply, which the read drains, so the next second's read is a clean one again.
         if (list is null) {
-            _faults.Failed("list", "the receiver did not answer the list request");
+            _faults.Failed("list", "the receiver's reply to the list request was not a list; it is read again next second");
             return null;
         }
 

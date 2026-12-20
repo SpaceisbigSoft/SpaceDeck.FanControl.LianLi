@@ -468,7 +468,7 @@ public class WinUsbTransportTests {
         Assert.Empty(_api.Replies);
         Assert.Equal(4, _api.Calls.Count(call => call.StartsWith("ReadPipe", StringComparison.Ordinal)));
         Assert.Equal(
-            "  WinUsb_ReadPipe on " + Path + ": 92 byte(s) arrived beyond the length asked for and were discarded (logged once until a read ends where it was asked to)",
+            "  WinUsb_ReadPipe on " + Path + ": 64 byte(s) arrived beyond the 2 packet(s) asked for and were discarded, likely the rest of an earlier reply (logged once until a read ends within the packets it asked for)",
             Assert.Single(_log.Messages));
 
         // Another long reply straight after is the same run; a reply that fits ends it.
@@ -484,6 +484,23 @@ public class WinUsbTransportTests {
         Assert.Equal(2, _log.Messages.Count);
     }
 
+    // A list page is 434 bytes, and the dongle sends it as seven whole packets: the 14 bytes of the
+    // last packet past the page are part of what was asked for, not a leftover to report.
+    [Fact]
+    public void Read_TheRestOfTheLastPacketAskedFor_IsNotSurplus() {
+        using WinUsbTransport transport = Open();
+        for (int i = 0; i < 7; i++) {
+            _api.Replies.Enqueue((Packet((byte)(0x10 + i)), 0));
+        }
+
+        byte[] reply = transport.Read(434);
+
+        Assert.Equal(434, reply.Length);
+        Assert.Equal(0x16, reply[384]);
+        Assert.Empty(_api.Replies);
+        Assert.Empty(_log.Messages);
+    }
+
     [Fact]
     public void Read_ADongleThatNeverStopsSending_IsReadNoFurtherThanTheDrainAllowance() {
         using WinUsbTransport transport = Open();
@@ -496,7 +513,7 @@ public class WinUsbTransportTests {
         Assert.Equal(Packet(0x00), reply);
         Assert.Equal(9, _api.Calls.Count(call => call.StartsWith("ReadPipe", StringComparison.Ordinal)));
         Assert.Equal(11, _api.Replies.Count);
-        Assert.Contains("512 byte(s) arrived beyond the length asked for", Assert.Single(_log.Messages));
+        Assert.Contains("512 byte(s) arrived beyond the 1 packet(s) asked for", Assert.Single(_log.Messages));
     }
 
     [Fact]

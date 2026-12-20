@@ -2486,7 +2486,7 @@ public sealed class WirelessControllerTests : IDisposable {
         _rig.Receiver.ReadFailure = null;
         _rig.ReceiverAnswers = false;
         Tick();
-        Assert.Contains("W4 list failed: the receiver did not answer the list request", _log.Messages);
+        Assert.Contains("W4 list failed: the receiver's reply to the list request was not a list; it is read again next second", _log.Messages);
 
         _rig.ReceiverAnswers = true;
         Tick();
