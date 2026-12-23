@@ -84,6 +84,7 @@ internal sealed class WirelessDonglePair : IDisposable {
         try {
             dongle.Transport.Write(packet);
             dongle.WriteFailures = 0;
+            dongle.RefusedResetLogged = false;
         } catch (DeviceReopenPendingException) {
             throw;
         } catch {
@@ -118,6 +119,7 @@ internal sealed class WirelessDonglePair : IDisposable {
             CountEmptyRead(dongle, partner);
         } else {
             _emptyReads = 0;
+            dongle.RefusedResetLogged = false;
         }
 
         return reply;
@@ -137,9 +139,12 @@ internal sealed class WirelessDonglePair : IDisposable {
     // partner, as L-Connect's reset is an RfSend. Its own failure is logged, not thrown: the
     // caller is already failing with the write that triggered it, or reading nothing, and that is
     // the error to report. False when the partner's transport refused it, so it was never tried.
+    // A refused reset is still due and is asked for again at every failure until the partner is
+    // reopened, so it is logged once, until a reset is tried or the dongle answers again.
     private bool Reset(Dongle failing, Dongle through, string why) {
         try {
             Write(through, failing, WirelessProtocol.EncodeDongleReset());
+            failing.RefusedResetLogged = false;
             failing.Transport.RetrySoon();
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -149,9 +154,24 @@ internal sealed class WirelessDonglePair : IDisposable {
                 why,
                 through.Name));
             return true;
+        } catch (DeviceReopenPendingException ex) {
+            if (!failing.RefusedResetLogged) {
+                failing.RefusedResetLogged = true;
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "W{0}: {1} {2}; the reset through the {3} waits until the {3} is reopened (logged once until a reset is tried or the {1} answers): {4}",
+                    _index,
+                    failing.Name,
+                    why,
+                    through.Name,
+                    ex.Message));
+            }
+
+            return false;
         }
 #pragma warning disable CA1031 // resilience: the reset is tried once and logged; the failure that triggered it is what the caller reports
         catch (Exception ex) {
+            failing.RefusedResetLogged = false;
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 "W{0}: {1} {2}; resetting it through the {3} failed too: {4}",
@@ -160,7 +180,7 @@ internal sealed class WirelessDonglePair : IDisposable {
                 why,
                 through.Name,
                 ex.Message));
-            return !(ex is DeviceReopenPendingException);
+            return true;
         }
 #pragma warning restore CA1031
     }
@@ -177,5 +197,9 @@ internal sealed class WirelessDonglePair : IDisposable {
         public string Name { get; }
 
         public int WriteFailures { get; set; }
+
+        // Whether a reset of this dongle that its partner refused has been logged since a reset
+        // was last tried or this dongle last answered.
+        public bool RefusedResetLogged { get; set; }
     }
 }

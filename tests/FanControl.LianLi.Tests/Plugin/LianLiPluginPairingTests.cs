@@ -247,6 +247,22 @@ public sealed class LianLiPluginPairingTests {
         Assert.Equal(new Dictionary<string, string?> { [Wireless + "/ctl"] = null }, Pairings(plugin, container));
         Assert.Empty(container.FanSensors);
         Assert.Contains("  " + Wireless + "/ctl has no fan speed registered, so FanControl is given no pairing for it", logger.Messages);
+        Assert.Contains("registered 1 control(s): " + Wireless + "/ctl", logger.Messages);
+        Assert.Contains("registered 0 reading(s): none", logger.Messages);
+        plugin.Close();
+    }
+
+    // The log names every id FanControl was given, so a lost binding can be traced to its id.
+    [Fact]
+    public void Load_LogsTheIdsItRegistered() {
+        var logger = new FakeLogger();
+        using LianLiPlugin plugin = NewPlugin(Radio(Device(66, new byte[] { 1, 1, 1, 0 }, new[] { 710, 720, 730, 0 }, 3)), logger: logger);
+        _ = Load(plugin);
+
+        Assert.Contains("registered 2 control(s): " + Wireless + "/ctl, " + Wireless + "/rear/ctl", logger.Messages);
+        Assert.Contains(
+            "registered 3 reading(s): " + Wireless + "/f0/fan, " + Wireless + "/f1/fan, " + Wireless + "/f2/fan",
+            logger.Messages);
         plugin.Close();
     }
 

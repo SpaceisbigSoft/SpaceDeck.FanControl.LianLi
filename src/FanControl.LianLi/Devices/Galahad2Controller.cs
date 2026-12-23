@@ -70,6 +70,21 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     /// </summary>
     public const int FrameBurst = 3;
 
+    /// <summary>
+    /// The longest one screen frame may take to write. A frame is normally a few milliseconds of
+    /// packets, but each packet may take up to the transport's timeout without failing, and the fan
+    /// and pump commands and the status poll wait behind the whole frame: past this, the rest of the
+    /// frame is dropped, as if a write had failed, and the next complete frame puts the screen right.
+    /// </summary>
+    public static readonly TimeSpan FrameTimeLimit = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// How long no frames are sent after one that ran over <see cref="FrameTimeLimit"/>, so a struggling
+    /// cooler keeps answering its status poll. Kept under the cooler's own failsafe (it shows its own
+    /// screen about 20 s after the last frame), so a pause does not flick the screen to the cooler's.
+    /// </summary>
+    public static readonly TimeSpan SlowFramePause = TimeSpan.FromSeconds(15);
+
     // The bucket counts in ticks' worth of refill: a frame costs a second's ticks and every tick of the
     // clock adds MostFramesPerSecond, so a thirtieth of a second is not rounded to whole ticks.
     private const long FrameCost = TimeSpan.TicksPerSecond;
@@ -152,6 +167,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private DateTime? _frameCreditUtc;
     private bool _framesFailing;
     private bool _framesShown;
+    private DateTime? _framesPausedUtc;            // when frames were paused after a slow one
     private readonly ScreenFrameTally _frameTally = new ScreenFrameTally();
 #if ENABLE_LIGHTING
     private DateTime? _lastEffectUtc;
@@ -516,7 +532,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         DateTime now = _clock.UtcNow;
-        if (_silent || !HasFrameToken(now)) {
+        if (_silent || FramesPaused(now) || !HasFrameToken(now)) {
             return;
         }
 
@@ -531,11 +547,24 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         IReadOnlyList<byte[]> packets = Galahad2ScreenEncoder.EncodeJpeg(jpeg);
         try {
             foreach (byte[] packet in packets) {
+                // Measured from the frame's start; a clock that stepped back mid-frame reads as no time.
+                if (_clock.UtcNow - now > FrameTimeLimit) {
+                    PauseSlowFrames(now, cut: true);
+                    return;
+                }
+
                 _transport.Write(packet);
             }
 
             _lastFrameEndedUtc = _clock.UtcNow;
             _frameTally.Sent(jpeg.Length, now, _lastFrameEndedUtc);
+
+            // The check above runs only before a packet, so a frame that ran over on its last packet
+            // (or its only one) is whole, but the cooler struggled all the same.
+            if (_lastFrameEndedUtc - now > FrameTimeLimit) {
+                PauseSlowFrames(now, cut: false);
+                return;
+            }
         } catch (IOException ex) {
             // A screen frame that cannot be written costs only that frame, never the duties or the
             // status poll. Only a transfer that failed is dropped here - the transports report every
@@ -563,6 +592,34 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 packets.Count));
             _framesFailing = false;
             _framesShown = true;
+        }
+    }
+
+    // A clock that stepped back since the pause began ends it (ClockSpan.Since), rather than holding
+    // frames back for as long as it went.
+    private bool FramesPaused(DateTime now) {
+        if (_framesPausedUtc is DateTime paused && ClockSpan.Since(now, paused) < SlowFramePause) {
+            return true;
+        }
+
+        _framesPausedUtc = null;
+        return false;
+    }
+
+    private void PauseSlowFrames(DateTime started, bool cut) {
+        _lastFrameEndedUtc = _clock.UtcNow;
+        _framesPausedUtc = _lastFrameEndedUtc;
+        if (!_framesFailing) {
+            _framesFailing = true;
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                cut
+                    ? "G{0}: a screen frame took longer than {1:0} ms to write ({2:0} ms so far), so the rest of it was dropped and no frames are sent for {3:0} s (logged once until one is sent)"
+                    : "G{0}: a screen frame took longer than {1:0} ms to write ({2:0} ms), so no frames are sent for {3:0} s (logged once until one is sent)",
+                _index,
+                FrameTimeLimit.TotalMilliseconds,
+                (_lastFrameEndedUtc - started).TotalMilliseconds,
+                SlowFramePause.TotalSeconds));
         }
     }
 

@@ -758,8 +758,11 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Empty(container.TempSensors);
         mixed.Close();
 
-        using LianLiPlugin nothing = NewPlugin(new FakeEnumerator(), new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()));
+        var log = new FakeLogger();
+        using LianLiPlugin nothing = NewPlugin(new FakeEnumerator(), new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), log);
         Assert.Empty(Load(nothing).TempSensors);
+        Assert.Contains("registered no Lian Li controls or readings (no fan device found or opened)", log.Messages);
+        Assert.DoesNotContain(log.Messages, m => m.StartsWith("registered 0", StringComparison.Ordinal));
         nothing.Close();
     }
 
@@ -843,6 +846,8 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.True(runtime.TryTakeRefresh(plugin, out string reason));
         Assert.Equal("a controller came back with sensors the scan did not have", reason);
         Assert.Contains("nothing to register yet but a refresh is already wanted; a placeholder sensor is registered so FanControl hears it", logger.Messages);
+        Assert.Contains("registered no Lian Li controls or readings yet (only the placeholder sensor)", logger.Messages);
+        Assert.DoesNotContain(logger.Messages, m => m.StartsWith("registered 0", StringComparison.Ordinal));
         plugin.Close();
     }
 

@@ -310,7 +310,7 @@ public sealed class WirelessDonglePairTests {
             Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
         }
 
-        Assert.Equal("W0: transmitter failed 5 writes in a row; resetting it through the receiver failed too: simulated refused write", Assert.Single(logger.Messages));
+        Assert.Equal("W0: transmitter failed 5 writes in a row; the reset through the receiver waits until the receiver is reopened (logged once until a reset is tried or the transmitter answers): simulated refused write", Assert.Single(logger.Messages));
         Assert.Equal(0, transmitter.RetrySoonCount);
         receiver.ReopenPending = false;
         Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
@@ -321,6 +321,65 @@ public sealed class WirelessDonglePairTests {
         }
 
         Assert.Single(receiver.Writes);
+    }
+
+    // A refused reset is asked for again at every failure while the partner waits for its reopen;
+    // it is logged once, and again only after a reset was tried or the dongle answered.
+    [Fact]
+    public void AResetThePartnerRefuses_IsLoggedOnce_UntilAResetIsTriedOrTheDongleAnswers() {
+        var logger = new FakeLogger();
+        bool failing = true;
+        var transmitter = new FakeWirelessDongle { FailWrite = _ => failing };
+        var receiver = new FakeWirelessDongle { ReopenPending = true };
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, logger);
+
+        for (int i = 0; i < 20; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+        }
+
+        Assert.Single(logger.Messages);
+        failing = false;
+        pair.WriteTransmitter(Packet);
+        failing = true;
+        for (int i = 0; i < 5; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+        }
+
+        Assert.Equal(2, logger.Messages.Count(m => m.Contains("waits until the receiver is reopened", StringComparison.Ordinal)));
+        receiver.ReopenPending = false;
+        receiver.FailWrite = _ => true;
+        Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+        Assert.Contains(logger.Messages, m => m.EndsWith("resetting it through the receiver failed too: simulated write failure", StringComparison.Ordinal));
+        receiver.ReopenPending = true;
+        for (int i = 0; i < 5; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+        }
+
+        Assert.Equal(3, logger.Messages.Count(m => m.Contains("waits until the receiver is reopened", StringComparison.Ordinal)));
+    }
+
+    // Reads: the same once-only line, which an answered read lets be logged again.
+    [Fact]
+    public void AResetThePartnerRefuses_AfterEmptyReads_IsLoggedOnce_UntilARead_IsAnswered() {
+        var logger = new FakeLogger();
+        byte answer = 0;
+        var transmitter = new FakeWirelessDongle { ReopenPending = true };
+        var receiver = new FakeWirelessDongle { Responder = _ => new[] { answer } };
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, logger);
+
+        for (int i = 0; i < 12; i++) {
+            pair.ReadReceiver(3);
+        }
+
+        Assert.Single(logger.Messages);
+        answer = 1;
+        pair.ReadReceiver(3);
+        answer = 0;
+        for (int i = 0; i < 5; i++) {
+            pair.ReadReceiver(3);
+        }
+
+        Assert.Equal(2, logger.Messages.Count(m => m.Contains("waits until the transmitter is reopened", StringComparison.Ordinal)));
     }
 
     [Fact]

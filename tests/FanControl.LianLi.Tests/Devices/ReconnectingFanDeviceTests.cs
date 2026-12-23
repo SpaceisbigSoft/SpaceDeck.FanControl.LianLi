@@ -151,6 +151,35 @@ public class ReconnectingFanDeviceTests {
         Assert.Same(DeviceCondition.Ok, device.Condition);
     }
 
+    // An unplugged controller says so once in the fault log, which outlasts the ordinary one, when it
+    // first counts as missing (or not answering), and once when it is back.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASilentStandIn_IsLoggedAsAFaultOnce_AndAgainWhenBack(bool unplugged) {
+        var clock = new FakeDeviceCallClock();
+        var logger = new FakeLogger();
+        FakeFanDevice? built = null;
+        var device = NewDevice(
+            () => built ?? throw (unplugged ? new DeviceNotFoundException("gone") : new IOException("refused")), logger, clock: clock);
+
+        for (; clock.NowMilliseconds <= 120000; clock.NowMilliseconds += 1000) {
+            device.PollRpm();
+        }
+
+        Assert.Equal(
+            unplugged
+                ? "C0: the controller is not connected (NotFound), for 15 s now, after 3 attempt(s); nothing reaches it and it has no readings until it is back"
+                : "C0: the controller is not answering (OpenFailed), for 15 s now, after 3 attempt(s); nothing reaches it and it has no readings until it is back",
+            Assert.Single(logger.Faults));
+
+        built = new FakeFanDevice("ctl/0", "ctl/1");
+        clock.NowMilliseconds += 30000;
+        device.PollRpm();
+        Assert.True(device.IsConnected);
+        Assert.Equal("C0: the controller is back", logger.Faults[1]);
+    }
+
     [Fact]
     public void Condition_OnceConnected_IsTheControllersOwn() {
         var transport = new FakeDeviceTransport { Condition = new DeviceCondition(DeviceHealth.Missing, 20, DeviceFaultReason.NotFound) };

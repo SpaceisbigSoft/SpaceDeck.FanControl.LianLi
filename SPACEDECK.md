@@ -168,7 +168,8 @@ are a JPEG's.
   at up to thirty a second that come a timer tick early or late are all sent, and one without a token waits for a
   later tick, replaced by any newer one. A strict thirtieth of a second between frames held back each frame that came
   a little early until the next replaced it. A frame is sent between two ticks' duties, so it delays a fan or pump
-  write by at most one frame's transfer. Since a frame wakes the loop, the cooler's status is asked for at most every
+  write by at most one frame's transfer. A frame still being written after 1 s has the rest of its packets dropped, and
+  the cut comes only between packets, so the worst delay is about 1 s plus one bounded HID write. Since a frame wakes the loop, the cooler's status is asked for at most every
   half second however often it is woken. The cooler answers the last packet with an echo, which nothing reads: every
   write the transport makes first discards the input queued for the handle, so the next write drops an echo that has
   arrived, and the status poll reads past one that arrives later (it takes only a reply that echoes 0x81). Reading the
@@ -181,7 +182,10 @@ are a JPEG's.
 - **Failsafe.** The cooler shows its own screen again about 20 seconds after the last frame, so when SpaceDeck stops
   drawing - or FanControl, the plugin or the collector stops - the screen goes back by itself; nothing is undone. A
   frame write that fails costs only that frame (the next complete one puts the screen right) and is logged once until
-  one is sent again; it never touches the duties or the status poll. Commands that could change the cooler for good
+  one is sent again; it never touches the duties or the status poll. A frame that took more than 1 s (cut, or whole
+  but slow on its last packet) stops frames for 15 s, under the cooler's 20 seconds so the screen does not flick back to
+  its own, logged once until one is sent: `G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the
+  rest of it was dropped and no frames are sent for 15 s (logged once until one is sent)`. Commands that could change the cooler for good
   (0x0F upload, 0x8E reset, 0x0D streaming, 0x0C test mode) are never sent.
 
 In the code: the reading thread is another thread the plugin starts itself, and the frame write is guarded in

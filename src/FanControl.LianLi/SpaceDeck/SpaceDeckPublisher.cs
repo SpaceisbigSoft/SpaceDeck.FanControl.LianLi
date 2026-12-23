@@ -23,6 +23,8 @@ namespace FanControl.LianLi.SpaceDeck;
 /// reaches a device, and nothing that fails here leaves the thread, so fan control is the same with
 /// or without it. Each run of failures is logged once, at its first failure, and each connection
 /// once, as it is made, so a collector that stays away costs one line, not one every thirty seconds.
+/// A run of failures ends only once a connection has lasted ten seconds, so a collector that takes
+/// each connection and then turns the plugin away costs one line too, and tries that grow apart.
 /// <see cref="Step"/> does one unit of work on the injected clock and says how long to wait for the
 /// next; the thread only loops on it, so a test drives it without the thread.
 /// </summary>
@@ -60,6 +62,13 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     /// collector takes.
     /// </summary>
     public const int HealthIntervalMilliseconds = 30000;
+
+    /// <summary>
+    /// How long a connection must last before it counts as accepted: a collector that turns the plugin
+    /// away (FanControl in a folder anyone can change) takes the connection, checks it, and closes it,
+    /// so only one that lasts restarts the retry gap and lets the next failure be logged again.
+    /// </summary>
+    public const int AcceptedAfterMilliseconds = 10000;
 
     /// <summary>The name a write is bounded under, in the bound's own log line for a late failure.</summary>
     public const string WriteOperation = "SpaceDeck pipe write";
@@ -101,6 +110,8 @@ internal sealed class SpaceDeckPublisher : IDisposable {
     private long _nextHealthAt;
     private List<KeyValuePair<string, DeviceCondition>>? _sentHealth;
     private bool _failing;
+    private long _connectedAt;
+    private int _server;
 
     /// <summary>
     /// Create a publisher of <paramref name="readings"/> and of the <paramref name="health"/> of the
@@ -274,21 +285,41 @@ internal sealed class SpaceDeckPublisher : IDisposable {
         _sentCatalog = null;
         _nextValuesAt = now;
         _sentHealth = null;
-        _retryGap = FirstRetryMilliseconds;
-        _failing = false;
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "SpaceDeck: connected to SpaceDeck's collector (process {0}); sending {1} reading(s) of {2} device(s) once a second",
-            server,
-            _readings.Catalog.Sensors.Count,
-            _readings.Catalog.Hardware.Count));
+        _connectedAt = now;
+        _server = server;
+
+        // During a run of failures a connection is said to be made only once it has lasted (Accepted).
+        if (!_failing) {
+            LogConnected();
+        }
+
         Write(connection, _hello);
         return connection;
     }
 
+    // A connection that has lasted ends the run of failures: the gap starts again from the first,
+    // and the next failure is logged.
+    private void Accepted(long now) {
+        if (!_failing || now - _connectedAt < AcceptedAfterMilliseconds) {
+            return;
+        }
+
+        _failing = false;
+        _retryGap = FirstRetryMilliseconds;
+        LogConnected();
+    }
+
+    private void LogConnected() => _log.Write(string.Format(
+        CultureInfo.InvariantCulture,
+        "SpaceDeck: connected to SpaceDeck's collector (process {0}); sending {1} reading(s) of {2} device(s) once a second",
+        _server,
+        _readings.Catalog.Sensors.Count,
+        _readings.Catalog.Hardware.Count));
+
     // The catalog goes before any values for it, and again whenever the set of readings changes;
     // the values go once a second.
     private int Publish(long now, INamedPipeConnection connection) {
+        Accepted(now);
         Snapshot? latest = _latest;
         if (latest is null) {
             return ValuesIntervalMilliseconds;

@@ -96,7 +96,9 @@ This doesn't apply to the Standard build copied by hand into `Plugins\FanControl
 
 ## My fan curves came unbound after updating
 
-Each build shows up in FanControl under its own name (Lian Li Uni, Lian Li Uni (ARGB), Lian Li Uni (Lighting)), and FanControl folds that name into each control's identity. Switching between builds therefore re-keys the controls, and you need to point your curves at the new ones once. Updating within the same build keeps your bindings. One exception: on a system with two or more identical controllers, an old build ordered them in whatever order Windows listed them, and the plugin now keeps each controller's index with its physical port, so the first load of a current version can re-key those controls once. Re-point the affected curves and they stay put.
+Each build shows up in FanControl under its own name (Lian Li Uni, Lian Li Uni (ARGB), Lian Li Uni (Lighting)), and FanControl folds that name into each control's identity. Switching between builds therefore re-keys the controls, and you need to point your curves at the new ones once. Updating within the same build keeps the ids. One exception: on a system with two or more identical controllers, an old build ordered them in whatever order Windows listed them, and the plugin now keeps each controller's index with its physical port, so the first load of a current version can re-key those controls once. Re-point the affected curves and they stay put.
+
+Even with the same ids, FanControl may still drop a binding: one owner's update left the wireless control switched off in the active profile, with its curve gone. After installing a new build, check that each Lian Li control, the wireless ones especially, is still switched on and has its curve.
 
 ## A fan shows `-` instead of its RPM
 

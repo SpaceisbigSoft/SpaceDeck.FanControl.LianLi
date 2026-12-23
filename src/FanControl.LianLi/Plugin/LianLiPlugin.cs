@@ -1405,17 +1405,48 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         // FanControl listens for a plugin's refresh only once it has registered a sensor, so with
         // nothing registered the placeholder is what lets it hear one: for a device still to come,
         // and for a correction already asked for above, which would otherwise never arrive.
-        if (registered.Count == 0 && (_mayStillRegister || correctionPending)) {
+        bool placeholder = registered.Count == 0 && (_mayStillRegister || correctionPending);
+        if (placeholder) {
             container.TempSensors.Add(new WaitingSensor());
             _log.Write(correctionPending
                 ? "nothing to register yet but a refresh is already wanted; a placeholder sensor is registered so FanControl hears it"
                 : "nothing to register yet but a device is still to come; a placeholder sensor is registered so FanControl hears the refresh that follows it");
         }
 
+        LogRegistered(controls, registered, placeholder);
         StartPublishing(container);
 #if ENABLE_LIGHTING
         StartOpenRgb();
 #endif
+    }
+
+    // What FanControl was given, so a log shows which ids a curve can be bound to: an id that
+    // changed, or went missing, is why a binding was lost.
+    private void LogRegistered(List<KeyValuePair<IFanDevice, int>> controls, Dictionary<string, string> registered, bool placeholder) {
+        if (registered.Count == 0) {
+            _log.Write(placeholder
+                ? "registered no Lian Li controls or readings yet (only the placeholder sensor)"
+                : "registered no Lian Li controls or readings (no fan device found or opened)");
+            return;
+        }
+
+        var controlIds = new HashSet<string>(controls.Select(control => control.Key.Describe(control.Value).ControlId), StringComparer.Ordinal);
+        string[] readings = registered.Keys.Where(id => !controlIds.Contains(id)).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "registered {0} control(s): {1}",
+            controlIds.Count,
+            IdList(controlIds.OrderBy(id => id, StringComparer.Ordinal))));
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "registered {0} reading(s): {1}",
+            readings.Length,
+            IdList(readings)));
+    }
+
+    private static string IdList(IEnumerable<string> ids) {
+        string list = string.Join(", ", ids);
+        return list.Length == 0 ? "none" : list;
     }
 
     // SpaceDeck's build: send what was just registered to the SpaceDeck collector, from a thread of

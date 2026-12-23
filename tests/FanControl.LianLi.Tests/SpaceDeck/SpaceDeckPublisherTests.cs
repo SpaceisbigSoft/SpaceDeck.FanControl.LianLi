@@ -211,6 +211,11 @@ public class SpaceDeckPublisherTests {
         _clock.NowMilliseconds = 100000;
         publisher.Step();
 
+        // The connection is said to be made once it has lasted.
+        Assert.Single(_log.Messages);
+        _clock.NowMilliseconds = 100000 + SpaceDeckPublisher.AcceptedAfterMilliseconds;
+        publisher.Step();
+
         Assert.Equal(4, _pipe.Attempts.Count);
         Assert.Equal(
             new[] {
@@ -328,6 +333,9 @@ public class SpaceDeckPublisherTests {
         publisher.Step();
 
         Assert.Equal(new[] { Hello, Lines(0)[1], "{\"t\":\"values\",\"values\":[31.5,2800]}\n" }, Lines(1));
+        _clock.NowMilliseconds = 12000;
+        publisher.Capture();
+        publisher.Step();
         Assert.Equal(
             new[] {
                 "SpaceDeck: connected to SpaceDeck's collector (process 4242); sending 2 reading(s) of 1 device(s) once a second",
@@ -335,6 +343,42 @@ public class SpaceDeckPublisherTests {
                 "SpaceDeck: connected to SpaceDeck's collector (process 4242); sending 2 reading(s) of 1 device(s) once a second",
             },
             _log.Messages);
+    }
+
+    // A collector that takes each connection and then closes it (it turns this FanControl away)
+    // costs one line, and tries that grow apart as for one that is not there: only a connection
+    // that lasts ends the run of failures.
+    [Fact]
+    public void ACollectorThatClosesEachConnection_IsTriedLessOften_AndLoggedOnce_UntilOneLasts() {
+        _pipe.ConfigureConnection = connection => connection.FailWriteNumber = 2;
+        using SpaceDeckPublisher publisher = NewPublisher();
+        publisher.Capture();
+
+        Assert.Equal(new long[] { 0, 1000, 3000, 7000, 15000, 31000, 61000 }, AttemptTimes(publisher, 7));
+        Assert.Equal(
+            new[] {
+                "SpaceDeck: connected to SpaceDeck's collector (process 4242); sending 2 reading(s) of 1 device(s) once a second",
+                "SpaceDeck: not connected to SpaceDeck's collector (Pipe is broken.); trying again in the background, at most every 30 s",
+            },
+            _log.Messages);
+
+        _pipe.ConfigureConnection = null;
+        _clock.NowMilliseconds += 30000;
+        publisher.Capture();
+        publisher.Step();
+        Assert.Equal(2, _log.Messages.Count);
+        _clock.NowMilliseconds += SpaceDeckPublisher.AcceptedAfterMilliseconds;
+        publisher.Capture();
+        publisher.Step();
+        Assert.Equal("SpaceDeck: connected to SpaceDeck's collector (process 4242); sending 2 reading(s) of 1 device(s) once a second", _log.Messages[2]);
+
+        // Accepted: the next failure is logged, and tried again after the first gap.
+        FakeNamedPipeConnection lasting = _pipe.Connections[_pipe.Connections.Count - 1];
+        lasting.FailWriteNumber = lasting.Lines.Count;
+        _clock.NowMilliseconds += 1000;
+        publisher.Capture();
+        Assert.Equal(SpaceDeckPublisher.FirstRetryMilliseconds, publisher.Step());
+        Assert.Equal(4, _log.Messages.Count);
     }
 
     [Fact]
