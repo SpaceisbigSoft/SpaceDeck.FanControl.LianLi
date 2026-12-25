@@ -80,8 +80,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
     /// <summary>
     /// How long no frames are sent after one that ran over <see cref="FrameTimeLimit"/>, so a struggling
-    /// cooler keeps answering its status poll. Kept under the cooler's own failsafe (it shows its own
-    /// screen about 20 s after the last frame), so a pause does not flick the screen to the cooler's.
+    /// cooler keeps answering its status poll. The cooler shows the last whole frame meanwhile.
     /// </summary>
     public static readonly TimeSpan SlowFramePause = TimeSpan.FromSeconds(15);
 

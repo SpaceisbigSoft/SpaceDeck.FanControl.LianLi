@@ -181,9 +181,10 @@ are a JPEG's.
   from when the request is written for that before it sends anything else, reading past other reports. The next frame
   thus waits for the answer; that a cooler which answers has finished with the frame before it is an inference, not
   documented. Measured on the dev PC (2026-12-24): 28.6 frames a second, every one answered, 27 ms on average and 49 ms
-  at most. Until 2.0.180 frames went out blind: on the dev PC the cooler's USB side hung four times within 18 hours of
-  moving pictures at 24 to 30 a second (2026-12-24), and not once in the 4 days before at one picture every two seconds.
-  That sending blind was the cause is a guess that fits, not proven. A missing answer is not an error, since the status
+  at most. **It paces the frames; it does not prevent the USB hang.** With frames sent blind (until 2.0.180) the cooler's
+  USB side hung four times within 18 hours of moving pictures at 24 to 30 a second (2026-12-24); with this wait
+  (2.0.183) it hung again the same evening, after about 192,800 answered frames. An earlier hang (2026-12-18) had the
+  same time-out and the same cure. The cause is not known. A missing answer is not an error, since the status
   poll says whether the cooler answers; but once it has answered behind a frame, one it leaves unanswered stops frames
   for a second, and so does a status request that takes longer than 100 ms to write, even when its answer comes. A
   cooler that never answers is sent them all, each after its wait. The readings in these answers are not used: the poll
@@ -192,12 +193,12 @@ are a JPEG's.
   `G0: screen frames in the last minute: 1740 sent, 12 dropped before sending (replaced by a newer one or expired),
   21.4 ms average and 48.0 ms longest to write one, 38211 bytes average, 1740 answered after 9.8 ms on average and 31.0
   ms at most`. A screen nobody draws on logs nothing.
-- **Failsafe.** The cooler shows its own screen again about 20 seconds after the last frame, so when SpaceDeck stops
-  drawing - or FanControl, the plugin or the collector stops - the screen goes back by itself; nothing is undone. A
+- **When the pictures stop.** The cooler keeps showing the last picture it was sent (measured on `0x7395`, firmware
+  1.6: five minutes and more), so when SpaceDeck stops drawing - or FanControl, the plugin or the collector stops -
+  old readings may stay on the screen until something else draws there or the cooler loses power. A
   frame write that fails costs only that frame (the next complete one puts the screen right) and is logged once until
   one is sent again; it never touches the duties or the status poll. A frame that took more than 1 s (cut, or whole
-  but slow on its last packet) stops frames for 15 s, under the cooler's 20 seconds so the screen does not flick back to
-  its own, logged once until one is sent: `G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the
+  but slow on its last packet) stops frames for 15 s, while the last picture stays, logged once until one is sent: `G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the
   rest of it was dropped and no frames are sent for 15 s (logged once until one is sent)`. Commands that could change the cooler for good
   (0x0F upload, 0x8E reset, 0x0D streaming, 0x0C test mode) are never sent.
 

@@ -7,9 +7,9 @@ namespace FanControl.LianLi.Protocol;
 /// Pure encoder for the Galahad II Vision LCD's screen commands, which go out as "B packets": whole
 /// 1024-byte output reports with report id 0x02, an 11-byte header and up to 1013 bytes of payload
 /// each, a longer payload split across as many packets as it takes. 0x0E SendJpeg shows one JPEG on
-/// the screen; its payload is the JPEG itself, with no header or flag of its own. The screen keeps a
-/// frame for about 20 seconds and then goes back to its own display, so nothing here is persistent.
-/// No I/O and no state.
+/// the screen; its payload is the JPEG itself, with no header or flag of its own. The screen keeps
+/// the last frame it was sent (measured on 0x7395, firmware 1.6: five minutes and more); it does not go
+/// back to its own display by itself, and what a power cut leaves was not measured. No I/O and no state.
 /// </summary>
 internal static class Galahad2ScreenEncoder {
     /// <summary>The length of every B packet: the Vision's whole output report.</summary>

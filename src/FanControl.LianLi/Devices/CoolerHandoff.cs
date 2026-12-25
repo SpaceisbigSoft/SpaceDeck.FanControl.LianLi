@@ -9,7 +9,7 @@ namespace FanControl.LianLi.Devices;
 /// What other threads hand one Galahad II Vision LCD's worker: the newest frame for its screen. It is
 /// a slot, not a queue: a newer frame replaces the one waiting, so the worker only ever sends the
 /// newest, and a frame that has waited longer than <see cref="FrameLifetime"/> is dropped unsent,
-/// since a picture shown late is worse than the cooler's own screen; each frame dropped either way is
+/// since a picture shown late is worse than none; each frame dropped either way is
 /// counted, for the worker's throughput line (<see cref="TakeDroppedFrames"/>). Offering wakes the cooler's loop
 /// (through the action the plugin gives it), so a frame does not wait for the next one-second tick.
 /// The Lighting build hands the screen ring's newest look over the same way, from the OpenRGB server,
@@ -20,8 +20,8 @@ namespace FanControl.LianLi.Devices;
 /// </summary>
 internal sealed class CoolerHandoff {
     /// <summary>
-    /// How long a frame may wait unsent: the collector forwards nothing older, and the cooler shows
-    /// its own screen again about 20 seconds after the last frame anyway.
+    /// How long a frame may wait unsent: the collector forwards nothing older. The cooler goes on showing
+    /// the last frame it was sent.
     /// </summary>
     public static readonly TimeSpan FrameLifetime = TimeSpan.FromSeconds(5);
 
