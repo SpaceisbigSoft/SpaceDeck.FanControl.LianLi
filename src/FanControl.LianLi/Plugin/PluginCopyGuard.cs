@@ -590,7 +590,8 @@ internal sealed class PluginCopyGuard {
     // file itself: each could be a link to somewhere else, or a folder a user may change.
     private string? PathRefusal(string plugins, string path) {
         try {
-            string current = plugins.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            // Both in full, so the one is the start of the other, and a drive's root keeps its separator.
+            string current = Path.GetFullPath(plugins);
             string[] parts = Path.GetFullPath(path).Substring(current.Length)
                 .Split(new[] { Path.DirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
             for (int i = 0; i < parts.Length - 1; i++) {
@@ -693,6 +694,6 @@ internal sealed class PluginCopyGuard {
 
     private static bool IsInside(string directory, string path)
         => Path.GetFullPath(path).StartsWith(
-            directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar,
+            Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar,
             StringComparison.OrdinalIgnoreCase);
 }

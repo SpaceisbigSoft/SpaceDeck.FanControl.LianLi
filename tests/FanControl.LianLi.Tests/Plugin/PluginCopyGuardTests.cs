@@ -875,6 +875,8 @@ public class PluginCopyGuardTests {
     [InlineData(false)]
     public void APluginsFolderThatIsALink_OrSomeoneElses_HasNothingChanged(bool link) {
         Other(OldPath, Older, hasGuard: true, Earlier);
+        string removed = Path.Combine(Plugins, "FanControl.Old.dll.removed");
+        _files.Add(removed, Earlier);
         if (link) {
             _files.Links.Add(Plugins);
         } else {
@@ -884,6 +886,30 @@ public class PluginCopyGuardTests {
         Assert.True(Activate());
 
         Assert.Empty(_files.Moves);
+        Assert.Empty(_files.Deletes);
+        Assert.Contains(removed, _files.Files);
         Assert.Contains(_log.Messages, m => m.StartsWith("warning: FanControl's Plugins folder", StringComparison.Ordinal));
+    }
+
+    // The folders on the way are found from the full paths, however this copy's own path is written.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APathWrittenInARoundaboutWay_IsCheckedFolderByFolderAllTheSame(bool foreign) {
+        string roundabout = Path.Combine(Root, "Somewhere", "..", "Plugins", "LianLi-Argb", "FanControl.LianLi-Argb.dll");
+        _files.Add(roundabout, Earlier);
+        string folder = Path.Combine(Plugins, "Old");
+        string other = Path.Combine(folder, "FanControl.LianLi.dll");
+        _files.Add(other, Earlier);
+        if (foreign) {
+            _files.Owners[folder] = "S-1-5-21-1-2-3-1001";
+        }
+
+        var scanner = new FakePluginCopyScanner(new PluginCopy(roundabout, Current, hasGuard: true));
+        scanner.Copies.Add(new PluginCopy(other, Older, hasGuard: true));
+        Assert.True(new PluginCopyGuard(scanner, _files, _claim).TryActivate(_owner, _log));
+
+        Assert.Equal(foreign ? Array.Empty<string>() : new[] { other + " -> " + Removed(other) }, _files.Moves);
+        Assert.Equal(foreign, _log.Messages.Any(m => m.Contains("its folder " + folder + " is owned by", StringComparison.Ordinal)));
     }
 }
