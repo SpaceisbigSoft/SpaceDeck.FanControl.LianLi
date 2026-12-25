@@ -21,8 +21,10 @@ internal static class PluginFolderAccessDecision {
         "S-1-5-18",
         "S-1-5-32-544",
         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-        "S-1-3-0",
+        CreatorOwner,
     };
+
+    private const string CreatorOwner = "S-1-3-0";
 
     // The rights over a folder that let their holder put a file or folder in it (FILE_ADD_FILE 0x2,
     // FILE_ADD_SUBDIRECTORY 0x4), remove one (FILE_DELETE_CHILD 0x40), remove or rename the folder
@@ -50,4 +52,10 @@ internal static class PluginFolderAccessDecision {
 
         return null;
     }
+
+    /// <summary>
+    /// Whether <paramref name="owner"/> is SYSTEM, Administrators or TrustedInstaller. An owner may change
+    /// the access list whatever it says, so a folder anyone else owns is as good as one they can change.
+    /// </summary>
+    public static bool IsTrustedOwner(string owner) => owner != CreatorOwner && TrustedTrustees.Contains(owner);
 }

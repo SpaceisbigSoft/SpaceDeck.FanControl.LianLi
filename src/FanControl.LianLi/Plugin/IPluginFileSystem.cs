@@ -31,6 +31,12 @@ internal interface IPluginFileSystem {
     /// <summary>The simple name of the assembly in the file at <paramref name="path"/>, read without loading it.</summary>
     string AssemblyNameOf(string path);
 
+    /// <summary>Whether the file or directory at <paramref name="path"/> is itself a link or junction.</summary>
+    bool IsLink(string path);
+
+    /// <summary>The security identifier of the owner of the file or directory at <paramref name="path"/>.</summary>
+    string OwnerOf(string path);
+
     /// <summary>
     /// The access-allowed entries of the access list of the directory at <paramref name="directory"/>:
     /// each trustee's security identifier and the access mask it grants (see

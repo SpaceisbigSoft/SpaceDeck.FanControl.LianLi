@@ -90,6 +90,16 @@ internal sealed class FakePluginFileSystem : IPluginFileSystem {
         return AllowedAccess;
     }
 
+    /// <summary>The paths that are links.</summary>
+    public HashSet<string> Links { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The owners of the paths that are not SYSTEM's.</summary>
+    public Dictionary<string, string> Owners { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    public bool IsLink(string path) => Links.Contains(path);
+
+    public string OwnerOf(string path) => Owners.TryGetValue(path, out string? owner) ? owner : "S-1-5-18";
+
     public string AssemblyNameOf(string path) {
         if (ReadFailure != null) {
             throw ReadFailure;

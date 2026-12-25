@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using FanControl.LianLi.Plugin;
 using FanControl.LianLi.Tests.Fakes;
 using Xunit;
@@ -831,5 +832,54 @@ public class PluginCopyGuardTests {
         }
 
         Assert.Equal(PluginCopyGuard.MaximumLookFailuresLogged, _log.Messages.Count - lines);
+    }
+
+    // FanControl's service runs the guard as SYSTEM, so a link or a folder someone else owns on the way to
+    // a file could have it rename or delete a file elsewhere.
+    [Theory]
+    [InlineData("folder link", "is a link to another folder")]
+    [InlineData("folder owner", "is owned by S-1-5-21-1-2-3-1001, not by administrators")]
+    [InlineData("file link", "it is a link to another file")]
+    public void ALinkOrAForeignFolderOnTheWayToTheFile_LeavesItInPlace(string what, string reason) {
+        string folder = Path.Combine(Plugins, "LianLi");
+        string other = Path.Combine(folder, "FanControl.LianLi.dll");
+        string removed = Path.Combine(folder, "FanControl.Old.dll.removed");
+        Other(other, Older, hasGuard: true, Earlier);
+        _files.Add(removed, Earlier);
+        switch (what) {
+            case "folder link":
+                _files.Links.Add(folder);
+                break;
+            case "folder owner":
+                _files.Owners[folder] = "S-1-5-21-1-2-3-1001";
+                break;
+            default:
+                _files.Links.Add(other);
+                _files.Links.Add(removed);
+                break;
+        }
+
+        Assert.True(Activate());
+
+        Assert.Empty(_files.Moves);
+        Assert.Empty(_files.Deletes);
+        Assert.Equal(2, _log.Messages.Count(m => m.Contains(reason, StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void APluginsFolderThatIsALink_OrSomeoneElses_HasNothingChanged(bool link) {
+        Other(OldPath, Older, hasGuard: true, Earlier);
+        if (link) {
+            _files.Links.Add(Plugins);
+        } else {
+            _files.Owners[Plugins] = "S-1-5-21-1-2-3-1001";
+        }
+
+        Assert.True(Activate());
+
+        Assert.Empty(_files.Moves);
+        Assert.Contains(_log.Messages, m => m.StartsWith("warning: FanControl's Plugins folder", StringComparison.Ordinal));
     }
 }

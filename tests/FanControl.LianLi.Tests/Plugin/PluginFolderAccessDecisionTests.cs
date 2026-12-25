@@ -76,4 +76,13 @@ public class PluginFolderAccessDecisionTests {
     [Fact]
     public void ChangeableBy_RejectsANullList()
         => Assert.Throws<ArgumentNullException>(() => PluginFolderAccessDecision.ChangeableBy(null!));
+
+    [Theory]
+    [InlineData("S-1-5-18", true)]
+    [InlineData("S-1-5-32-544", true)]
+    [InlineData("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", true)]
+    [InlineData("S-1-3-0", false)] // CREATOR OWNER owns nothing itself
+    [InlineData("S-1-5-21-1-2-3-1001", false)]
+    public void OnlyTheSystemsOwners_AreTrusted(string owner, bool trusted)
+        => Assert.Equal(trusted, PluginFolderAccessDecision.IsTrustedOwner(owner));
 }

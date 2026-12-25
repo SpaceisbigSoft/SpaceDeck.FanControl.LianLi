@@ -37,6 +37,12 @@ internal sealed class PluginFileSystem : IPluginFileSystem {
     public string AssemblyNameOf(string path) => AssemblyName.GetAssemblyName(path).Name!;
 
     /// <inheritdoc />
+    public bool IsLink(string path) => WindowsFileOwnerApi.Instance.IsReparsePoint(path);
+
+    /// <inheritdoc />
+    public string OwnerOf(string path) => WindowsFileOwnerApi.Instance.OwnerOf(path);
+
+    /// <inheritdoc />
     public IReadOnlyList<KeyValuePair<string, int>> AllowedAccessOf(string directory)
         => WindowsFileOwnerApi.Instance.AllowedAccessOf(directory);
 }

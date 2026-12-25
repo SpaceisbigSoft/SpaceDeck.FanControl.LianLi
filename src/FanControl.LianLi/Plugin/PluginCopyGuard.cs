@@ -543,7 +543,7 @@ internal sealed class PluginCopyGuard {
             return "its file is not named like a FanControl plugin";
         }
 
-        return FolderRefusal(plugins, log);
+        return FolderRefusal(plugins, log) ?? PathRefusal(plugins, other.Location);
     }
 
     // Whether this copy may rename and delete files in FanControl's Plugins folder: null when only the
@@ -556,9 +556,9 @@ internal sealed class PluginCopyGuard {
 
         _folderChecked = true;
         try {
-            string? trustee = PluginFolderAccessDecision.ChangeableBy(_files.AllowedAccessOf(plugins));
-            if (trustee != null) {
-                _folderRefusal = "FanControl's Plugins folder " + plugins + " can be changed by " + trustee + ", not only by administrators";
+            string? why = Untrusted(plugins);
+            if (why != null) {
+                _folderRefusal = "FanControl's Plugins folder " + plugins + " " + why;
             }
         } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
             _folderRefusal = "the access list of FanControl's Plugins folder " + plugins + " could not be read: " + ex.Message;
@@ -570,6 +570,40 @@ internal sealed class PluginCopyGuard {
         }
 
         return _folderRefusal;
+    }
+
+    // Why nothing in directory is to be renamed or deleted, or null. Throws when Windows will not say.
+    private string? Untrusted(string directory) {
+        if (_files.IsLink(directory)) {
+            return "is a link to another folder";
+        }
+
+        if (PluginFolderAccessDecision.ChangeableBy(_files.AllowedAccessOf(directory)) is string trustee) {
+            return "can be changed by " + trustee + ", not only by administrators";
+        }
+
+        string owner = _files.OwnerOf(directory);
+        return PluginFolderAccessDecision.IsTrustedOwner(owner) ? null : "is owned by " + owner + ", not by administrators";
+    }
+
+    // The same for every folder between the Plugins folder, which passed, and the file at path, and the
+    // file itself: each could be a link to somewhere else, or a folder a user may change.
+    private string? PathRefusal(string plugins, string path) {
+        try {
+            string current = plugins.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string[] parts = Path.GetFullPath(path).Substring(current.Length)
+                .Split(new[] { Path.DirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length - 1; i++) {
+                current = Path.Combine(current, parts[i]);
+                if (Untrusted(current) is string why) {
+                    return "its folder " + current + " " + why;
+                }
+            }
+
+            return _files.IsLink(path) ? "it is a link to another file" : null;
+        } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+            return "Windows would not say who can change its folder: " + ex.Message;
+        }
     }
 
     // Delete the files earlier starts renamed, once per process. One that is still mapped by this
@@ -595,6 +629,11 @@ internal sealed class PluginCopyGuard {
         foreach (string path in found) {
             string original = path.Substring(0, path.Length - RemovedSuffix.Length);
             if (IsLoaded(original, own, others)) {
+                continue;
+            }
+
+            if (PathRefusal(plugins, path) is string refusal) {
+                log.Write("left " + path + " in place: " + refusal);
                 continue;
             }
 
