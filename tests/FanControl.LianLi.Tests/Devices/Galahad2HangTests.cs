@@ -30,6 +30,8 @@ public sealed class Galahad2HangTests : IDisposable {
     private bool _hung;              // no transfer completes
     private bool _readsHung;         // writes go through, and no read completes
     private bool _hangsAfterFrame;   // the next frame's last packet is the last transfer to complete
+    private int _failsAtPacket;      // the picture packet, counted from the next frame, that fails with error 31; 0 for none
+    private byte[] _frame = { 0xFF, 0xD8, 0xFF, 0xD9 };
 
     public Galahad2HangTests() {
         _handoff = new CoolerHandoff(_clock);
@@ -41,7 +43,9 @@ public sealed class Galahad2HangTests : IDisposable {
         _hid.OnCall = call => {
             if (call.StartsWith("WriteFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
-                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung });
+                bool fails = _failsAtPacket > 0 && call.EndsWith(" 1024", StringComparison.Ordinal) && --_failsAtPacket == 0;
+                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung, Error = fails ? 31 : 0 });
+                _hung |= fails;
                 if (_hangsAfterFrame && call.EndsWith(" 1024", StringComparison.Ordinal)) {
                     _hung = true; // the test's frame is one packet, the only report this long
                 }
@@ -68,7 +72,7 @@ public sealed class Galahad2HangTests : IDisposable {
             _clock.Advance(TimeSpan.FromMilliseconds(40));
             _callClock.NowMilliseconds += 40;
             woken = false;
-            _handoff.OfferFrame(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
+            _handoff.OfferFrame(_frame);
             if (woken || frame % 25 == 0) {
                 _loop.Tick();
             }
@@ -157,6 +161,37 @@ public sealed class Galahad2HangTests : IDisposable {
         writtenBefore = _hid.Written.Count;
         Run(45);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
+    }
+
+    // The order the log showed on 2026-12-24: a packet in the middle of a picture fails with error 31
+    // (ERROR_GEN_FAILURE), and from then on no transfer completes and no reopen helps, until the device is
+    // restarted. The rest of the picture is not sent into it.
+    [Fact]
+    public void AHangInMidFrame_WithError31ThenTimeouts_StopsTheFrame_ClearsTheReadings_AndEndsWhenTheDeviceIsRestarted() {
+        _controller.SetTarget(0, 40);
+        _frame = new byte[(Galahad2ScreenEncoder.MaximumChunkLength * 4) + 10]; // five packets
+        _frame[0] = 0xFF;
+        _frame[1] = 0xD8;
+        _frame[^2] = 0xFF;
+        _frame[^1] = 0xD9;
+        Run(20);
+
+        int writtenBefore = _hid.Written.Count;
+        _failsAtPacket = 3;
+        Run(20);
+        Assert.Equal(3, _hid.Written.Skip(writtenBefore).Count(packet => packet[0] == 0x02));
+        Assert.Single(_log.Messages, line => line.Contains("a screen frame could not be sent", StringComparison.Ordinal) && line.Contains("error 31", StringComparison.Ordinal));
+        Assert.Null(_controller.GetTemperature(0));
+        Assert.Equal(DeviceHealth.NotAnswering, _controller.Condition.Health);
+        Assert.Contains(_log.Faults, line => line.Contains("first error: ", StringComparison.Ordinal) && line.Contains("error 31", StringComparison.Ordinal));
+        Assert.All(_hid.HandlesOf("stream").SkipLast(1), stream => Assert.Equal(1, stream.Releases)); // nothing left open that would keep Windows from restarting it
+
+        _hung = false;
+        writtenBefore = _hid.Written.Count;
+        Run(45);
+        Assert.Equal(30.5f, _controller.GetTemperature(0));
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet.Take(64).SequenceEqual(Galahad2Protocol.EncodeFollowMotherboardPump()));
         Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
     }
 

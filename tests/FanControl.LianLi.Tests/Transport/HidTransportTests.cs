@@ -905,6 +905,21 @@ public class HidTransportTests {
         Assert.Equal(1, Control().Releases);
     }
 
+    // A picture is dozens of packets the device does not answer: the queue of answers is emptied before a
+    // request, not before each of them.
+    [Theory]
+    [InlineData(0x01, 1)]
+    [InlineData(0x02, 0)]
+    [InlineData(0x03, 0)]
+    public void Write_EmptiesTheInputQueue_ForAReportThatMayBeAnsweredOnly(byte reportId, int flushes) {
+        using HidTransport transport = Open();
+        int before = _hid.Calls.Count(call => call.StartsWith("HidD_FlushQueue", StringComparison.Ordinal));
+
+        transport.Write(new byte[] { reportId, 0x0E });
+
+        Assert.Equal(before + flushes, _hid.Calls.Count(call => call.StartsWith("HidD_FlushQueue", StringComparison.Ordinal)));
+    }
+
     // ---------- a device that opens and does not work ----------
 
     private void Offer(HidTransport transport, long until, Action<HidTransport> transfer, List<long> opens) {
