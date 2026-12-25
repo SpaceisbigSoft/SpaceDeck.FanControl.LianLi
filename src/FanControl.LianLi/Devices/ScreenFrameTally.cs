@@ -29,6 +29,9 @@ internal sealed class ScreenFrameTally {
     private TimeSpan _answering;
     private TimeSpan _longestAnswer;
 
+    // When the last line was written; null before the first.
+    private DateTime? _lineUtc;
+
     /// <summary>
     /// A frame of <paramref name="bytes"/> went out, its packets written from
     /// <paramref name="startedUtc"/> to <paramref name="finishedUtc"/>.
@@ -66,13 +69,20 @@ internal sealed class ScreenFrameTally {
 
     /// <summary>
     /// The line for cooler <paramref name="index"/>, with the <paramref name="dropped"/> frames the
-    /// handoff dropped meanwhile, and a fresh start for the next. Call only when <see cref="IsDue"/>.
+    /// handoff dropped since the last line, and a fresh start for the next. A line that comes later than a
+    /// minute after the last says how long that was, since the drops are of all that time. Call only when
+    /// <see cref="IsDue"/>.
     /// </summary>
-    public string Close(int index, int dropped) {
+    public string Close(int index, int dropped, DateTime nowUtc) {
+        TimeSpan sinceLine = _lineUtc is DateTime last ? Took(last, nowUtc) : TimeSpan.Zero;
+        string over = sinceLine >= Interval + Interval
+            ? string.Format(CultureInfo.InvariantCulture, " in the {0:0} minutes since the last such line", sinceLine.TotalMinutes)
+            : string.Empty;
+        _lineUtc = nowUtc;
         // IsDue holds, so at least one frame was sent and the averages divide by a count above zero.
         string line = string.Format(
             CultureInfo.InvariantCulture,
-            "G{0}: screen frames in the last minute: {1} sent, {2} dropped before sending (replaced by a newer one or expired), {3:0.0} ms average and {4:0.0} ms longest to write one, {5} bytes average, {6} answered after {7:0.0} ms on average and {8:0.0} ms at most",
+            "G{0}: screen frames in the last minute: {1} sent, {2} dropped before sending{9} (replaced by a newer one or expired), {3:0.0} ms average and {4:0.0} ms longest to write one, {5} bytes average, {6} answered after {7:0.0} ms on average and {8:0.0} ms at most",
             index,
             _frames,
             dropped,
@@ -81,7 +91,8 @@ internal sealed class ScreenFrameTally {
             _bytes / _frames,
             _answers,
             _answers == 0 ? 0 : _answering.TotalMilliseconds / _answers,
-            _longestAnswer.TotalMilliseconds);
+            _longestAnswer.TotalMilliseconds,
+            over);
         _sinceUtc = null;
         _frames = 0;
         _bytes = 0;

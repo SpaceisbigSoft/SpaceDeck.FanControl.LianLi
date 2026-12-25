@@ -332,4 +332,18 @@ public class ReopenScheduleTests {
         Assert.EndsWith("; 2 such outage(s) since the last one logged", _log.Faults[6]);
         Assert.Contains(_log.Messages, m => m.EndsWith("; 2 reopen(s) since the last one logged", StringComparison.Ordinal));
     }
+
+    // Taking writes says little about a device that has hung: it has recovered once it has answered too.
+    [Fact]
+    public void WritesAlone_DoNotEndAnOutage() {
+        _schedule.Faulted(DeviceFaultReason.ReadTimeout, "no answer");
+        Assert.True(_schedule.ShouldAttempt());
+        _schedule.Opened();
+        _clock.NowMilliseconds += ReopenSchedule.HealthyAfterMilliseconds * 3;
+        _schedule.Succeeded(answered: false);
+        Assert.NotEqual(DeviceHealth.Ok, _schedule.Condition.Health);
+
+        _schedule.Succeeded(answered: true);
+        Assert.Same(DeviceCondition.Ok, _schedule.Condition);
+    }
 }

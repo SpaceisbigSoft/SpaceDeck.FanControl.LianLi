@@ -482,7 +482,13 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     private void WakeCoolersOnHandoff() {
         foreach (KeyValuePair<int, IFanDevice> cooler in ScreenCoolers()) {
             IFanDevice controller = cooler.Value;
-            _runtime.Coolers.For(cooler.Key).WakeWith(() => _runtime.Wake(controller));
+            CoolerHandoff handoff = _runtime.Coolers.For(cooler.Key);
+            handoff.WakeWith(() => _runtime.Wake(controller));
+
+            // A stand-in sends no pictures; the cooler it is waiting for takes them once it has answered.
+            if (controller is ReconnectingFanDevice standIn && !standIn.IsConnected) {
+                handoff.TakeFrames(false);
+            }
         }
     }
 

@@ -29,7 +29,7 @@ public sealed class ScreenFrameTallyTests {
 
         Assert.Equal(
             "G2: screen frames in the last minute: 3 sent, 7 dropped before sending (replaced by a newer one or expired), 25.0 ms average and 40.0 ms longest to write one, 20000 bytes average, 0 answered after 0.0 ms on average and 0.0 ms at most",
-            tally.Close(2, 7));
+            tally.Close(2, 7, default));
     }
 
     [Fact]
@@ -42,17 +42,17 @@ public sealed class ScreenFrameTallyTests {
         tally.Answered(Then, Then.AddMilliseconds(30));
         tally.Answered(Then, Then.AddMilliseconds(10));
 
-        Assert.EndsWith(", 2 answered after 20.0 ms on average and 30.0 ms at most", tally.Close(0, 0), StringComparison.Ordinal);
+        Assert.EndsWith(", 2 answered after 20.0 ms on average and 30.0 ms at most", tally.Close(0, 0, default), StringComparison.Ordinal);
 
         tally.Sent(100, Then, Then);
-        Assert.EndsWith(", 0 answered after 0.0 ms on average and 0.0 ms at most", tally.Close(0, 0), StringComparison.Ordinal);
+        Assert.EndsWith(", 0 answered after 0.0 ms on average and 0.0 ms at most", tally.Close(0, 0, default), StringComparison.Ordinal);
     }
 
     [Fact]
     public void Closing_StartsAFreshMinute_FromTheNextFrame() {
         var tally = new ScreenFrameTally();
         tally.Sent(5000, Then, Then.AddMilliseconds(50));
-        _ = tally.Close(0, 0);
+        _ = tally.Close(0, 0, default);
         Assert.False(tally.IsDue(Then.AddHours(1)));
 
         tally.Sent(100, Then.AddMinutes(5), Then.AddMinutes(5).AddMilliseconds(2));
@@ -61,7 +61,7 @@ public sealed class ScreenFrameTallyTests {
         Assert.True(tally.IsDue(Then.AddMinutes(6)));
         Assert.Equal(
             "G0: screen frames in the last minute: 1 sent, 0 dropped before sending (replaced by a newer one or expired), 2.0 ms average and 2.0 ms longest to write one, 100 bytes average, 0 answered after 0.0 ms on average and 0.0 ms at most",
-            tally.Close(0, 0));
+            tally.Close(0, 0, default));
     }
 
     [Fact]
@@ -72,6 +72,20 @@ public sealed class ScreenFrameTallyTests {
         Assert.True(tally.IsDue(Then.AddSeconds(-1)));
         Assert.Equal(
             "G0: screen frames in the last minute: 1 sent, 0 dropped before sending (replaced by a newer one or expired), 0.0 ms average and 0.0 ms longest to write one, 100 bytes average, 0 answered after 0.0 ms on average and 0.0 ms at most",
-            tally.Close(0, 0));
+            tally.Close(0, 0, default));
+    }
+
+    // Frames dropped while a cooler did not answer for hours are counted by its next line, which says so.
+    [Fact]
+    public void ALineLongAfterTheLast_SaysHowLongItsDropsAreOf() {
+        var tally = new ScreenFrameTally();
+        var start = new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc);
+        tally.Sent(1000, start, start);
+        Assert.Contains(" 3 dropped before sending (replaced", tally.Close(0, 3, start.AddMinutes(1)), StringComparison.Ordinal);
+
+        DateTime later = start.AddMinutes(121);
+        tally.Sent(1000, later, later);
+        Assert.Contains(
+            " 900 dropped before sending in the 121 minutes since the last such line (replaced", tally.Close(0, 900, later.AddMinutes(1)), StringComparison.Ordinal);
     }
 }

@@ -790,7 +790,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
-        _log.Write(_frameTally.Close(_index, _handoff.TakeDroppedFrames()));
+        _log.Write(_frameTally.Close(_index, _handoff.TakeDroppedFrames(), _clock.UtcNow));
     }
 
 #if ENABLE_LIGHTING

@@ -8,9 +8,9 @@ namespace FanControl.LianLi.Transport;
 /// When a transport whose handle has faulted tries the device again, what its health is meanwhile, and
 /// what the log says about it. The tries follow a <see cref="DoublingBackoff"/>, and an open that
 /// succeeds does not end them: a device whose USB side hangs still opens, and then never completes a
-/// transfer. So a reopened device is on trial, and only a transfer that succeeds
-/// <see cref="HealthyAfterMilliseconds"/> or more after the open, with no fault in between, ends the
-/// outage and starts the schedule afresh. A device that did some of its work before it failed is tried
+/// transfer. So a reopened device is on trial, and only once it has answered a read does a transfer that succeeds
+/// <see cref="HealthyAfterMilliseconds"/> or more after the open, with no fault in between, end the
+/// outage and start the schedule afresh: one that takes writes and never replies has not recovered. A device that did some of its work before it failed is tried
 /// again after the first gap every time: one that takes its speeds but does not answer, or drops out
 /// every few seconds, goes on being driven, and only one that does nothing waits longer and longer.
 /// An outage costs the log a few lines however long it lasts: the first reopen, one line when the device
@@ -221,7 +221,7 @@ internal sealed class ReopenSchedule {
         _lastUsedAt = now;
         _answered |= answered;
         _worked = true;
-        if (now - opened >= HealthyAfterMilliseconds) {
+        if (_answered && now - opened >= HealthyAfterMilliseconds) {
             Recovered(now);
         }
     }
