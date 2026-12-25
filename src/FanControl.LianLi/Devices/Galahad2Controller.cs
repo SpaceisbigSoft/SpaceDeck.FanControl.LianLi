@@ -230,6 +230,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private bool _framesShown;
     private DateTime? _framesPausedUtc;            // when frames were paused after a slow or unanswered one
     private TimeSpan _framesPause;                 // and for how long
+    private bool _flatFrameTaken;                  // a flat picture was let through this pause after a slow frame
     private bool _frameAnswered;                   // the cooler has answered a frame, ever
     private bool _frameAnswerMissing;              // the log's last word is that a frame went unanswered
     private DateTime? _frameAnswerLateLoggedUtc;   // when it last said that, or that a request was slow to write
@@ -645,13 +646,22 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         DateTime now = _clock.UtcNow;
-        if (_silent || _frameFaultPending || FramesHeld(now) || FramesPaused(now) || !HasFrameToken(now)) {
+        if (_silent || _frameFaultPending || FramesHeld(now) || !HasFrameToken(now)) {
             return;
         }
 
-        if (_handoff.TakeFrame() is not byte[] jpeg) {
+        // The black picture SpaceDeck ends with comes once when its service stops, so a pause after a slow
+        // frame would lose it and leave old readings on the screen: one flat picture gets through each pause.
+        bool paused = FramesPaused(now);
+        if (paused && (_flatFrameTaken || _framesPause != SlowFramePause)) {
             return;
         }
+
+        if ((paused ? _handoff.TakeFlatFrame() : _handoff.TakeFrame()) is not byte[] jpeg) {
+            return;
+        }
+
+        _flatFrameTaken = paused;
 
         if (_framesHeldUtc != null) {
             // Tried again after a hold: how this one ends is news, though frames have failed since before it.
@@ -741,7 +751,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesShown = true;
         }
 
-        ForgetFrameFaults();
+        // One let through a pause is no healthy spell.
+        if (!paused) {
+            ForgetFrameFaults();
+        }
     }
 
     // The handle was lost on a frame, or on the status request right behind one.
@@ -846,8 +859,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
         now = _clock.UtcNow;
         if (_frameAnswered) {
-            _framesPausedUtc = now;
-            _framesPause = UnansweredFramePause;
+            PauseUnansweredFrames(now);
         }
 
         if (!_frameAnswerMissing && FrameAnswerLogIsDue(now)) {
@@ -878,8 +890,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
-        _framesPausedUtc = now;
-        _framesPause = UnansweredFramePause;
+        PauseUnansweredFrames(now);
         if (FrameAnswerLogIsDue(now)) {
             _frameAnswerLateLoggedUtc = now;
             _log.Write(string.Format(
@@ -904,6 +915,14 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
         _framesPausedUtc = null;
         return false;
+    }
+
+    // Never shortens a pause after a slow frame, in which the frame behind this may have been let through.
+    private void PauseUnansweredFrames(DateTime now) {
+        if (!FramesPaused(now)) {
+            _framesPausedUtc = now;
+            _framesPause = UnansweredFramePause;
+        }
     }
 
     private void PauseSlowFrames(DateTime started, bool cut) {

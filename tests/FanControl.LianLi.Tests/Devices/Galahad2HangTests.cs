@@ -31,6 +31,11 @@ public sealed class Galahad2HangTests : IDisposable {
     private bool _readsHung;         // writes go through, and no read completes
     private bool _hangsAfterFrame;   // the next frame's last packet is the last transfer to complete
     private int _failsAtPacket;      // the picture packet, counted from the next frame, that fails with error 31; 0 for none
+    private bool _answersControl;    // while hung, a status request by the control endpoint is answered
+    private int _readError;          // every read fails with this
+    private byte _replyCommand = 0x81; // what every reply echoes
+    private bool _quietCures;        // the hang is over once nothing was sent for a moment
+    private long _lastCallAt;
     private byte[] _frame = { 0xFF, 0xD8, 0xFF, 0xD9 };
     private Func<byte[], FakeHidTransfer>? _answerWrite; // how a write ends when the cooler has not hung; null for well
 
@@ -42,6 +47,8 @@ public sealed class Galahad2HangTests : IDisposable {
         _controller = new Galahad2Controller(0, transport, VisionProductId, _clock, _log, _handoff);
         _loop = new ControllerLoop(0, _controller, _log, 1000, _clock);
         _hid.OnCall = call => {
+            _hung &= !(_quietCures && _callClock.NowMilliseconds - _lastCallAt >= HangRecovery.QuietMilliseconds);
+            _lastCallAt = _callClock.NowMilliseconds;
             if (call.StartsWith("WriteFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
                 bool picture = _hid.Written[^1][1] == 0x0E;
@@ -52,8 +59,8 @@ public sealed class Galahad2HangTests : IDisposable {
                 _hung |= fails || (_hangsAfterFrame && picture); // the test's frame is one packet
             } else if (call.StartsWith("ReadFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
-                byte[] reply = CommandPacket.Build(0x81, 0x04, 0xB0, 0x0A, 0xF0, 1, 30, 5);
-                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung || _readsHung, Reply = reply });
+                byte[] reply = CommandPacket.Build(_replyCommand, 0x04, 0xB0, 0x0A, 0xF0, 1, 30, 5);
+                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = (_hung && !(_answersControl && _hid.Calls[^2].StartsWith("HidD_SetOutputReport", StringComparison.Ordinal))) || _readsHung, Error = _readError, Reply = reply });
             }
         };
     }
@@ -196,6 +203,130 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[1] == 0x0E);
     }
 
+    private string[] RecoveryLines()
+        => _log.Faults.Where(line => line.Contains("recovery step", StringComparison.Ordinal)
+            || line.Contains("as a hang begins", StringComparison.Ordinal)).Select(line => line.Replace("  " + Path + ": ", string.Empty, StringComparison.Ordinal)).ToArray();
+
+    // One recovery, then the tries as they always were: nothing at all for three seconds with every handle
+    // closed, a status request by WriteFile, and at the next try one by the control endpoint before it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AHangThatBeginsWithError31_GetsOneRecovery_WithALineForEachStep(bool answersControl) {
+        _controller.SetTarget(0, 40);
+        Run(20);
+        _answersControl = answersControl;
+        _failsAtPacket = 1;
+        Run(1);
+        Assert.All(_hid.Handles, handle => Assert.Equal(1, handle.Releases));
+        int calls = _hid.Calls.Count;
+        Run(1);
+        Assert.Equal(calls, _hid.Calls.Count);
+
+        Run(7);
+        Run(120);
+
+        string[] lines = RecoveryLines();
+        Assert.Equal(4, lines.Length);
+        Assert.StartsWith("a write failed with error 31, as a hang begins, so its handles are closed and nothing is sent to it for 3000 ms", lines[0]);
+        Assert.Matches(@"^recovery step 1 of 2 \(all handles closed and nothing sent; 3\d\d\d ms after the failure\): the status request by WriteFile failed: WriteFile failed, handle faulted: WriteFile timed out after 500 ms$", lines[1]);
+        Assert.Matches(
+            @"^recovery step 2 of 2 \(control endpoint; \d+ ms after the failure\): the status request by HidD_SetOutputReport went through in 0 ms" + (answersControl ? " and was answered 0 ms later$" : ", but no answer came$"),
+            lines[2]);
+        Assert.Matches("^recovery step 2 of 2 .*: the status request by WriteFile failed: ", lines[3]);
+        byte[] sent = Assert.Single(_hid.OutputReports);
+        Assert.Equal(1024, sent.Length);
+        Assert.Equal(Galahad2Protocol.EncodeHandshakeRequest(), sent.Take(64));
+        Assert.All(sent.Skip(64), value => Assert.Equal(0, value));
+        Assert.Equal(DeviceHealth.NotAnswering, _controller.Condition.Health);
+
+        _hung = false;
+        Run(45);
+        Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
+        Assert.Single(_hid.OutputReports);
+    }
+
+    [Fact]
+    public void AHangTheQuietCures_NeedsNoControlRequest_AndTheFramesGoOn() {
+        _controller.SetTarget(0, 40);
+        Run(20);
+        _quietCures = true;
+        _failsAtPacket = 1;
+        Run(4);
+        int writtenBefore = _hid.Written.Count;
+        Run(20);
+
+        Assert.Matches("^recovery step 1 of 2 .*: the status request by WriteFile went through in 0 ms and was answered 0 ms later$", RecoveryLines()[^1]);
+        Assert.Equal(2, RecoveryLines().Length);
+        Assert.Empty(_hid.OutputReports);
+        Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[1] == 0x0E);
+    }
+
+    // A control request the cooler refuses, which leaves the handle as it is, and one that loses it.
+    [Theory]
+    [InlineData(31, 4)]
+    [InlineData(1167, 3)]
+    public void AControlRequestThatFails_IsLogged_AndEndsTheRecovery(int error, int lines) {
+        Run(20);
+        _failsAtPacket = 1;
+        _hid.TransferResults.Enqueue(error);
+        Run(60);
+
+        Assert.Equal(lines, RecoveryLines().Length);
+        Assert.Contains("the status request by HidD_SetOutputReport failed: HidD_SetOutputReport failed (error " + error, RecoveryLines()[2], StringComparison.Ordinal);
+        Assert.Single(_hid.OutputReports);
+    }
+
+    [Fact]
+    public void ARecoveryWhoseReopenFails_SaysSo_AndTakesTheNextStep() {
+        Run(20);
+        _failsAtPacket = 1;
+        _hid.StreamOpenErrors.Enqueue(5);
+        Run(20);
+
+        Assert.Contains("reopen of ", RecoveryLines()[1], StringComparison.Ordinal);
+        Assert.Contains("recovery step 2 of 2", RecoveryLines()[2], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WritesThatGoThroughUnanswered_AreLoggedAsThat() {
+        Run(20);
+        _failsAtPacket = 1;
+        Run(1);
+        _hung = false;
+        _readsHung = true;
+        Run(20);
+
+        Assert.EndsWith("the status request by WriteFile went through in 0 ms, but no answer came", RecoveryLines()[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnAnswerThatCannotBeRead_IsLoggedAsThat() {
+        Run(20);
+        _failsAtPacket = 1;
+        Run(1);
+        _hung = false;
+        _readError = 31;
+        Run(20);
+
+        Assert.Matches("^recovery step 1 of 2 .*: the status request by WriteFile went through in 0 ms, but its answer could not be read: .*error 31", RecoveryLines()[1]);
+        Assert.Contains("recovery step 2 of 2", RecoveryLines()[2], StringComparison.Ordinal);
+    }
+
+    // Reports that answer something else, for ever: the step stops reading them.
+    [Fact]
+    public void RepliesToOtherCommands_AreNoAnswer() {
+        Run(20);
+        _failsAtPacket = 1;
+        Run(1);
+        _hung = false;
+        _replyCommand = 0x8A;
+        Run(4);
+
+        Assert.EndsWith("went through in 0 ms, but no answer came", RecoveryLines()[1], StringComparison.Ordinal);
+    }
+
     // The commands that could change the cooler for good, or reset it and stop its pump for a moment:
     // upload, reset, streaming and test mode.
     [Fact]
@@ -293,7 +424,9 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.Single(_log.Faults, line => line.Contains("3 screen frames failed without 10 s of working frames in between", StringComparison.Ordinal));
         string packetLine = Assert.Single(_log.Faults, line => line.StartsWith("G0: packet 1 of 1 (a 1024-byte report handed to Windows as 1024 bytes", StringComparison.Ordinal));
         Assert.Contains(error == 0 ? "timed out after 500 ms" : $"(error {error})", packetLine);
-        Assert.Equal(2, _log.Faults.Count);
+        int recoveryLines = _log.Faults.Count(line => line.StartsWith("  " + Path, StringComparison.Ordinal));
+        Assert.Equal(2, _log.Faults.Count - recoveryLines);
+        Assert.InRange(recoveryLines, error == 31 ? 2 : 0, error == 31 ? 6 : 0); // two for each of the first three
 
         // The fan speeds go on: every second while the curve moves, else on the fifteen-second re-send; the pump's hand-over too.
         Assert.True(_hid.Written.Count(packet => packet[1] == 0x8B) >= (curveMoves ? 500 : 35));

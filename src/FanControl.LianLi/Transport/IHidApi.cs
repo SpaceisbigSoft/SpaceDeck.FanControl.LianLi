@@ -63,6 +63,13 @@ internal interface IHidApi {
     /// </summary>
     bool FlushInputQueue(SafeHandle handle, out int error);
 
+    /// <summary>
+    /// <c>HidD_SetOutputReport</c>: one whole output report by way of a SET_REPORT request instead of a
+    /// <c>WriteFile</c>; byte 0 of <paramref name="buffer"/> is the report id. Microsoft warns that a device which does not support
+    /// it may stop responding, so it is for one that already has.
+    /// </summary>
+    bool SetOutputReport(SafeHandle handle, byte[] buffer, out int error);
+
     /// <summary><c>HidD_SetFeature</c>: SET_REPORT(Feature); byte 0 of <paramref name="buffer"/> is the report id.</summary>
     bool SetFeature(SafeHandle handle, byte[] buffer, out int error);
 

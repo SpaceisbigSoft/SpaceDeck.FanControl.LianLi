@@ -86,6 +86,12 @@ internal sealed class HidTransport : IDeviceTransport {
     // What a transfer ends with when its cancel is what ended it (ERROR_OPERATION_ABORTED).
     private const int ErrorOperationAborted = 995;
 
+    // How long a recovery step waits for the status it asked for, and the reports it reads past at most.
+    // The cooler answers in under 50 ms when it is well.
+    private const int RecoveryAnswerMilliseconds = 500;
+    private const int MaxReportsPerRecoveryAnswer = 32;
+    private const int CoolerVendorId = 0x0416;
+
     private readonly HidInterface _device;
     private readonly IHidApi _hid;
     private readonly ILog _log;
@@ -123,6 +129,13 @@ internal sealed class HidTransport : IDeviceTransport {
     // Set on the thread of the bounded call and read once that call has returned.
     private volatile bool _streamTimedOut;
 
+    // The Win32 error it ended with, or 0; set and read the same way.
+    private volatile int _streamError;
+
+    // The one gentle recovery after a write that fails as every hang of a Vision LCD has begun; null for
+    // every other device.
+    private readonly HangRecovery? _recovery;
+
     // Whether the last write's flush failed, so a run of them is logged once, not per write.
     // Worker-thread only, like the handles.
     private bool _flushFailing;
@@ -136,6 +149,7 @@ internal sealed class HidTransport : IDeviceTransport {
     // The two control transfers, made into delegates once rather than on every call.
     private readonly ControlTransfer _setFeature;
     private readonly ControlTransfer _getInputReport;
+    private readonly ControlTransfer _setOutputReport;
 
     private HidTransport(
         HidInterface device,
@@ -152,6 +166,11 @@ internal sealed class HidTransport : IDeviceTransport {
         _delay = delay;
         _setFeature = hid.SetFeature;
         _getInputReport = hid.GetInputReport;
+        _setOutputReport = hid.SetOutputReport;
+        if (device.VendorId == CoolerVendorId && Galahad2Protocol.HasScreen(device.ProductId)) {
+            _recovery = new HangRecovery(calls.Clock, calls.ReopenLogOf(device.DevicePath + " recoveries"));
+        }
+
         _schedule = new ReopenSchedule(
             device.DevicePath, calls.Clock, log, calls.ReopenLogOf(device.DevicePath), calls.SilenceLogOf(device.DevicePath));
 
@@ -240,8 +259,12 @@ internal sealed class HidTransport : IDeviceTransport {
                 nameof(report));
         }
 
-        byte[] padded = new byte[outputReportLength];
-        Array.Copy(report, padded, report.Length);
+        SendReport(report);
+    }
+
+    // An output report, no longer than the interface's, on handles that are open.
+    private void SendReport(byte[] report) {
+        byte[] padded = PadToOutputLength(report);
         SafeHandle stream = _handles.Stream;
         Func<IHidTransfer> begin = () => _hid.BeginWrite(stream, padded);
         bool flushed = false;
@@ -270,6 +293,12 @@ internal sealed class HidTransport : IDeviceTransport {
         if (CommandPacket.AsksForAnswer(report)) {
             RecordFlush(flushed, flushError);
         }
+    }
+
+    private byte[] PadToOutputLength(byte[] report) {
+        byte[] padded = new byte[_device.Capabilities.OutputReportLength];
+        Array.Copy(report, padded, report.Length);
+        return padded;
     }
 
     // A flush that fails leaves whatever the driver still held in front of the next reply, where a
@@ -354,7 +383,11 @@ internal sealed class HidTransport : IDeviceTransport {
         }
 
         EnsureOpen("ReadFile");
+        return ReadOpened(length, timeoutMilliseconds, mayGoUnanswered);
+    }
 
+    // ReadReport on handles that are open.
+    private byte[]? ReadOpened(int length, int timeoutMilliseconds, bool mayGoUnanswered) {
         // Interrupt-IN read for the 0x0416 command-packet family: after a command write the device
         // answers on its input endpoint. byte 0 of the reply is the report id (0x01). The HID class
         // driver returns whole input reports only, so the buffer holds at least one; the caller gets
@@ -408,6 +441,7 @@ internal sealed class HidTransport : IDeviceTransport {
     private void RunStreamCall(string operation, DeviceFaultReason timeout, SafeHandle stream, Action<CancellationToken> call) {
         bool completed;
         _streamTimedOut = false;
+        _streamError = 0;
         string cancelOutcome = string.Empty;
         try {
             completed = _calls.TryRun(
@@ -416,7 +450,8 @@ internal sealed class HidTransport : IDeviceTransport {
             throw Fault(
                 _streamTimedOut ? timeout : DeviceFaultReason.TransferFailed,
                 string.Format(CultureInfo.InvariantCulture, "{0} failed, handle faulted: {1}", operation, ex.Message),
-                ex);
+                ex,
+                mayHaveHung: timeout == DeviceFaultReason.WriteTimeout && !_streamTimedOut && _streamError == HangRecovery.ErrorGenFailure);
         }
 
         if (!completed) {
@@ -469,6 +504,7 @@ internal sealed class HidTransport : IDeviceTransport {
             return 0;
         }
 
+        _streamError = error;
         throw new IOException(timedOut
             ? string.Format(CultureInfo.InvariantCulture, "{0} timed out after {1} ms", operation, timeoutMilliseconds)
             : string.Format(CultureInfo.InvariantCulture, "{0} failed (error {1})", operation, error));
@@ -536,9 +572,20 @@ internal sealed class HidTransport : IDeviceTransport {
     // again is closed at once instead of when it is next tried: Windows cannot restart a device a
     // program holds open, and a restart is what brings back one whose USB side has hung. Returns the
     // failure for the caller to throw.
-    private IOException Fault(DeviceFaultReason reason, string failure, Exception? cause = null) {
+    // The write that may begin a hang closes them at once as well, for the recovery's quiet.
+    private IOException Fault(DeviceFaultReason reason, string failure, Exception? cause = null, bool mayHaveHung = false) {
         if (_schedule.Faulted(reason, failure)) {
             Close(_handles);
+        } else if (mayHaveHung && _recovery != null && _recovery.Begin()) {
+            Close(_handles);
+            _log.WriteFault(string.Format(
+                CultureInfo.InvariantCulture,
+                "  {0}: a write failed with error {1}, as a hang begins, so its handles are closed and nothing is sent to it for {2} ms",
+                _device.DevicePath,
+                HangRecovery.ErrorGenFailure,
+                HangRecovery.QuietMilliseconds));
+        } else {
+            _recovery?.End();
         }
 
         return new IOException(failure, cause);
@@ -552,12 +599,85 @@ internal sealed class HidTransport : IDeviceTransport {
             return;
         }
 
+        if (_recovery != null && _recovery.IsQuiet) {
+            throw new IOException(string.Format(
+                CultureInfo.InvariantCulture, "{0} skipped: HID handle faulted, nothing is sent for a moment.", operation));
+        }
+
         if (!_schedule.ShouldAttempt()) {
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture, "{0} skipped: HID handle faulted, reopen pending.", operation));
         }
 
-        Reopen(operation);
+        HangRecovery.Step step = _recovery?.Take() ?? HangRecovery.Step.None;
+        if (_recovery is null || step == HangRecovery.Step.None) {
+            Reopen(operation);
+            return;
+        }
+
+        Recover(_recovery, step, operation);
+    }
+
+    // One step of the recovery, with a line for what came of each request in it, so the log tells apart a
+    // device that only needed the quiet, one whose outgoing interrupt endpoint alone is stuck, and one that
+    // answers nothing at all. The only thing sent is the status request the device is sent anyway. A
+    // transfer that loses the handle leaves the step as any other failed try leaves EnsureOpen; a request
+    // the device refuses, or leaves unanswered, leaves the handle to the transfer that asked for it.
+    private void Recover(HangRecovery recovery, HangRecovery.Step step, string operation) {
+        string about = "  " + _device.DevicePath + ": " + recovery.Describe(step) + ": ";
+        try {
+            Reopen(operation);
+        } catch (IOException ex) {
+            _log.WriteFault(about + ex.Message);
+            throw;
+        }
+
+        byte[] request = Galahad2Protocol.EncodeHandshakeRequest();
+        if (step == HangRecovery.Step.ControlEndpoint) {
+            _ = AskForStatus(about, "HidD_SetOutputReport", () => {
+                RunControlTransfer("HidD_SetOutputReport", DeviceFaultReason.WriteTimeout, _setOutputReport, PadToOutputLength(request));
+                _schedule.Succeeded(answered: false);
+            });
+        }
+
+        if (AskForStatus(about, "WriteFile", () => SendReport(request))) {
+            recovery.End();
+        }
+    }
+
+    // Send a status request and read to its answer: true when it came. Throws only once the handle is lost.
+    private bool AskForStatus(string about, string way, Action send) {
+        long started = _calls.Clock.NowMilliseconds;
+        string outcome = "the status request by " + way + " ";
+        bool sent = false;
+        try {
+            send();
+            sent = true;
+            long asked = _calls.Clock.NowMilliseconds;
+            outcome += string.Format(CultureInfo.InvariantCulture, "went through in {0} ms", asked - started);
+            for (int read = 0; read < MaxReportsPerRecoveryAnswer; read++) {
+                int left = (int)Math.Min(RecoveryAnswerMilliseconds, RecoveryAnswerMilliseconds - (_calls.Clock.NowMilliseconds - asked));
+                if (left <= 0 || ReadOpened(_device.Capabilities.InputReportLength, left, mayGoUnanswered: true) is not byte[] report) {
+                    break;
+                }
+
+                if (Galahad2Protocol.IsHandshakeReply(report)) {
+                    _log.WriteFault(about + outcome + string.Format(
+                        CultureInfo.InvariantCulture, " and was answered {0} ms later", _calls.Clock.NowMilliseconds - asked));
+                    return true;
+                }
+            }
+
+            _log.WriteFault(about + outcome + ", but no answer came");
+            return false;
+        } catch (IOException ex) {
+            _log.WriteFault(about + outcome + (sent ? ", but its answer could not be read: " : "failed: ") + ex.Message);
+            if (_schedule.IsFaulted) {
+                throw;
+            }
+
+            return false;
+        }
     }
 
     // Reopen the device on its original path. The stale handles are released first so the fresh
