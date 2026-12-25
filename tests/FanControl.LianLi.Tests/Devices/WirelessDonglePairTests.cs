@@ -248,6 +248,31 @@ public sealed class WirelessDonglePairTests {
         Assert.Contains(logger.Messages, m => m == "W3: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver");
     }
 
+    // A receiver that has failed beside a transmitter that answers: every answer starts the shared count
+    // again, so the receiver's own count is what resets it. The run ends when the receiver answers.
+    [Fact]
+    public void AReceiverThatReadsNothing_IsReset_ThoughTheTransmitterAnswers() {
+        var logger = new FakeLogger();
+        bool answers = false;
+        var transmitter = new FakeWirelessDongle { Responder = _ => new byte[] { 0x11 } };
+        var receiver = new FakeWirelessDongle { Responder = _ => answers ? new byte[] { 0x10 } : null };
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, logger);
+
+        for (int cycle = 0; cycle < 12; cycle++) {
+            pair.ReadTransmitter(64);
+            pair.ReadReceiver(64);
+        }
+
+        Assert.Equal(2, transmitter.Writes.Count(IsReset));
+        Assert.Equal(
+            "W0: receiver read nothing 5 times in a row while the transmitter answers; reset it through the transmitter", Assert.Single(logger.Messages));
+
+        answers = true;
+        pair.ReadReceiver(64);
+        Assert.Equal(
+            "W0: receiver answered again after 0 reset(s) of the transmitter and 2 of the receiver for reading nothing", logger.Messages[1]);
+    }
+
     // A transfer the transport refuses between two reopens tried nothing on the dongle: it is neither
     // a failure nor a success.
     [Fact]

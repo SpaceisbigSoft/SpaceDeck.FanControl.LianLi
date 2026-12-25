@@ -26,7 +26,9 @@ namespace FanControl.LianLi.Devices;
 /// first reset of a run is logged, and the answer that ends the run says how many each took. Those
 /// runs are kept in the controller's <see cref="RunLog"/>, so a pair that keeps dropping off the bus
 /// and coming back writes its first three runs in an hour in full and the controller sums up the rest
-/// (operational-awareness.md, "Log Volume").
+/// (operational-awareness.md, "Log Volume"). One thing is counted beside L-Connect's: each dongle's own
+/// empty reads in a row, since the shared count starts again at every answer of the healthy one and so
+/// would never reach five for a receiver that has failed beside a working transmitter.
 /// </summary>
 internal sealed class WirelessDonglePair : IDisposable {
     // WinUsb.RfSend: iSendErr >= 5 resets the dongle and starts the count again; RfRead does the
@@ -157,6 +159,13 @@ internal sealed class WirelessDonglePair : IDisposable {
         }
 
         _emptyReads = 0;
+        dongle.EmptyReads = 0;
+        dongle.AnsweredSinceReset = true;
+        if (partner.ReadResets > 0 && !partner.AnsweredSinceReset) {
+            // The run is the partner's too, and it still reads nothing.
+            return reply;
+        }
+
         if (_transmitter.ReadResets + _receiver.ReadResets > 0) {
             // One line ends both dongles' runs: written by the first whose run was logged in full.
             string? line = string.Format(
@@ -182,13 +191,20 @@ internal sealed class WirelessDonglePair : IDisposable {
     }
 
     private void CountEmptyRead(Dongle dongle, Dongle partner) {
-        if (++_emptyReads >= FailuresBeforeReset) {
+        bool ownRun = ++dongle.EmptyReads >= FailuresBeforeReset;
+        if (++_emptyReads >= FailuresBeforeReset || ownRun) {
             // As in Write: a reset that was refused is still due.
+            string why = _emptyReads >= FailuresBeforeReset
+                ? "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles"
+                : "read nothing " + FailuresBeforeReset + " times in a row while the " + partner.Name + " answers";
             _emptyReads = 0;
+            dongle.EmptyReads = 0;
             dongle.ReadResets++;
-            if (!Reset(dongle, partner, "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles", dongle.ReadsKey)) {
+            if (!Reset(dongle, partner, why, dongle.ReadsKey)) {
                 dongle.ReadResets--;
                 _emptyReads = FailuresBeforeReset;
+            } else {
+                dongle.AnsweredSinceReset = false;
             }
         }
     }
@@ -260,6 +276,12 @@ internal sealed class WirelessDonglePair : IDisposable {
 
         // Resets sent for failed writes since a write to this dongle last went through.
         public int WriteResets { get; set; }
+
+        // Reads of this dongle in a row that got nothing, whatever the other one answered.
+        public int EmptyReads { get; set; }
+
+        // Whether it has answered a read since it was last reset for reading nothing.
+        public bool AnsweredSinceReset { get; set; }
 
         // Resets of this dongle sent for reading nothing since a read of either last got an answer.
         public int ReadResets { get; set; }

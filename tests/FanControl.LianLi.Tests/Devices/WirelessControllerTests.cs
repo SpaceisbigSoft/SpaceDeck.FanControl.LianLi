@@ -4737,7 +4737,7 @@ public sealed class WirelessControllerTests : IDisposable {
             "W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver",
             "W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter",
             "W4:a00000000001 not heard for 30 list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
-            "W4: transmitter answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
+            "W4: receiver answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
             "W4 master recovered",
             "W4 list recovered",
             "W4:a00000000001 heard again",
