@@ -176,7 +176,7 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
 
     /// <summary>
     /// What <see cref="ReadIfAnswered"/> returns, given the wait asked for: null for no answer. Without
-    /// one it is the echo a cooler sends for a B command, <c>02</c> and the command last written. A test
+    /// one it is the start of a cooler's answer to the command last written: <c>01</c> and that command. A test
     /// that times an answer moves its clock here.
     /// </summary>
     public Func<int, byte[]?>? Answer { get; set; }
@@ -192,7 +192,7 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
             command = _lastWrite is byte[] written && written.Length > 1 ? written[1] : (byte)0;
         }
 
-        byte[]? answer = Answer is null ? new byte[] { 0x02, command } : Answer(timeoutMilliseconds);
+        byte[]? answer = Answer is null ? new byte[] { 0x01, command } : Answer(timeoutMilliseconds);
         if (answer is null) {
             return null;
         }

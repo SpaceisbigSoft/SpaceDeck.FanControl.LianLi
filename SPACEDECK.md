@@ -173,14 +173,16 @@ are a JPEG's.
   half second however often it is woken. A frame is never the write that reopens a
   cooler that is off the bus: it waits (and expires) instead. While the cooler does not answer, frames are dropped as
   they come.
-- **The cooler's answer.** The cooler answers a frame with one B packet that echoes 0x0E, and the loop waits for it, up
-  to 100 ms, before it writes anything else, reading past other reports. L-Connect and lian-li-linux wait for it too
-  (20 ms). Up to 2.0.180 nothing read it, and frames went out blind: on the dev PC the cooler's USB side hung four times
-  within 18 hours of moving pictures at 24 to 30 a second (2026-12-24), and not once in the 4 days before at one picture
-  every two seconds. That the missing wait was the cause is likely, not proven. A missing answer is not an error, since
-  the status poll says whether the cooler answers; but once a cooler has answered a frame, one it leaves unanswered
-  stops frames for a second. A cooler that never answers one is sent them all, each after its wait. The first answer
-  is logged with its first 16 bytes, and the first missing one of a run is logged too.
+- **Waiting for the cooler.** The cooler sends nothing back for a frame (listened to on the dev PC, `0x7395` firmware
+  1.6, 2026-12-24: 40 seconds of frames, status replies only), though lian-li-linux and CaseHUD read for an answer. So
+  behind each frame the plugin sends the status request (0x81), which the cooler does answer, and waits up to 100 ms for
+  that before it sends anything else, reading past other reports: a cooler still busy with one frame is not handed the
+  next. Until 2.0.180 frames went out blind: on the dev PC the cooler's USB side hung four times within 18 hours of
+  moving pictures at 24 to 30 a second (2026-12-24), and not once in the 4 days before at one picture every two seconds.
+  That sending blind was the cause is a guess that fits, not proven. A missing answer is not an error, since the status
+  poll says whether the cooler answers; but once it has answered behind a frame, one it leaves unanswered stops frames
+  for a second. A cooler that never answers is sent them all, each after its wait. The readings in these answers are
+  not used: the poll keeps its own schedule.
 - **What it costs.** Once a minute while frames are sent, `plugin.log` has one line per cooler (`ScreenFrameTally`):
   `G0: screen frames in the last minute: 1740 sent, 12 dropped before sending (replaced by a newer one or expired),
   21.4 ms average and 48.0 ms longest to write one, 38211 bytes average, 1740 answered after 9.8 ms on average and 31.0

@@ -45,8 +45,8 @@ internal sealed class ScreenFrameTally {
     }
 
     /// <summary>
-    /// The cooler answered a frame whose last packet was written at <paramref name="writtenUtc"/> at
-    /// <paramref name="answeredUtc"/>.
+    /// The cooler answered, at <paramref name="answeredUtc"/>, the status request behind a frame whose last
+    /// packet was written at <paramref name="writtenUtc"/>.
     /// </summary>
     public void Answered(DateTime writtenUtc, DateTime answeredUtc) {
         TimeSpan took = Took(writtenUtc, answeredUtc);

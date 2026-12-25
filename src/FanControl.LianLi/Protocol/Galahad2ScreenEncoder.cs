@@ -50,18 +50,6 @@ internal static class Galahad2ScreenEncoder {
     }
 
     /// <summary>
-    /// Whether a received packet is the cooler's answer to a frame: a B packet (report id 0x02) that
-    /// echoes 0x0E, sent once the frame's last packet has been taken. False for anything shorter.
-    /// </summary>
-    public static bool IsJpegAnswer(byte[] packet) {
-        if (packet is null) {
-            throw new ArgumentNullException(nameof(packet));
-        }
-
-        return packet.Length >= 2 && packet[0] == ReportId && packet[1] == SendJpegCommand;
-    }
-
-    /// <summary>
     /// The B packets that carry <paramref name="payload"/> for <paramref name="command"/>. Every packet
     /// repeats the payload's whole length and numbers itself from 0; a payload is at least one byte,
     /// since no command the plugin sends this way has none. <paramref name="command"/> is 0x0E

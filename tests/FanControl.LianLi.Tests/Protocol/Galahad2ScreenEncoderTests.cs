@@ -127,20 +127,6 @@ public class Galahad2ScreenEncoderTests {
         Assert.Throws<ArgumentException>(() => Galahad2ScreenEncoder.EncodeCommand(0x14, Array.Empty<byte>()));
     }
 
-    [Theory]
-    [InlineData(true, 0x02, 0x0E)]
-    [InlineData(true, 0x02, 0x0E, 0x00, 0x01)]
-    [InlineData(false, 0x02, 0x14)]
-    [InlineData(false, 0x01, 0x0E)]
-    [InlineData(false, 0x01, 0x81)]
-    [InlineData(false, 0x02)]
-    public void AFramesAnswer_IsABPacketThatEchoesSendJpeg(bool expected, params int[] packet)
-        => Assert.Equal(expected, Galahad2ScreenEncoder.IsJpegAnswer(packet.Select(b => (byte)b).ToArray()));
-
-    [Fact]
-    public void AFramesAnswer_OfNothing_Throws()
-        => Assert.Throws<ArgumentNullException>(() => Galahad2ScreenEncoder.IsJpegAnswer(null!));
-
     // Only 0x0E SendJpeg and 0x14 SetLedColors go out as B commands; every other byte is refused
     // before anything is encoded, 0x0C, 0x0D, 0x0F and 0x8E among them.
     [Theory]
