@@ -147,9 +147,7 @@ internal sealed class HidOverlappedTransfer : IHidTransfer {
         Volatile.Write(ref _givenUp, 1);
         IDisposable registration = _api.RegisterEventWait(_event, Release);
         Volatile.Write(ref _registration, registration);
-        if (Interlocked.Increment(ref _registrationHandoff) == 2) {
-            registration.Dispose();
-        }
+        HandOver();
     }
 
     public void Dispose() {
@@ -161,12 +159,16 @@ internal sealed class HidOverlappedTransfer : IHidTransfer {
     }
 
     // Once the kernel has completed a transfer given up on, on the thread-pool thread that saw it.
-    private void Release() {
-        if (Interlocked.Increment(ref _registrationHandoff) == 2) {
-            // Counting second means ReleaseWhenComplete stored the registration before it counted.
-            Volatile.Read(ref _registration)!.Dispose();
+    private void Release() => HandOver();
+
+    // The second of the two to get here knows that the wait has fired and that its registration is stored:
+    // it ends the wait before the event it was registered on is closed, then frees everything.
+    private void HandOver() {
+        if (Interlocked.Increment(ref _registrationHandoff) != 2) {
+            return;
         }
 
+        Volatile.Read(ref _registration)!.Dispose();
         Free();
         _released();
     }
