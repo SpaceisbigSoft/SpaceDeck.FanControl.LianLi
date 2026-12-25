@@ -62,6 +62,9 @@ internal sealed class RememberedController {
 
         _seenUtc = seen;
 
+        _retired = new HashSet<string>(
+            controller is IRetiredControlSource retired ? retired.RetiredControlIds : Array.Empty<string>(), StringComparer.Ordinal);
+
         // A controller that keeps sensors it no longer drives says which it drives; every other
         // controller drives everything it reports.
         DrivenIds = controller is IDrivenSensorSource driven
@@ -101,6 +104,9 @@ internal sealed class RememberedController {
     }
 
     private readonly Dictionary<string, DateTime> _seenUtc;
+
+    // The controls the built controller never has, which an earlier build of the plugin may have remembered.
+    private readonly HashSet<string> _retired = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>
     /// The ids of the sensors whose device the controller was driving when it was remembered: what
@@ -155,7 +161,8 @@ internal sealed class RememberedController {
     /// this one adds - except one of <paramref name="earlier"/>'s this one lacks that no build has
     /// reported for longer than <paramref name="forgetAfter"/> at <paramref name="nowUtc"/>. So a
     /// device that comes back incomplete does not shrink what the user's curves are bound to, and
-    /// hardware that is gone for good stops showing as a fan reading nothing.
+    /// hardware that is gone for good stops showing as a fan reading nothing. A control this one never
+    /// has (<see cref="IRetiredControlSource"/>) goes at once.
     /// </summary>
     public RememberedController MergedWith(RememberedController earlier, DateTime nowUtc, TimeSpan forgetAfter) {
         if (earlier is null) {
@@ -164,7 +171,7 @@ internal sealed class RememberedController {
 
         var seen = new Dictionary<string, DateTime>(_seenUtc, StringComparer.Ordinal);
         foreach (KeyValuePair<string, DateTime> sensor in earlier._seenUtc) {
-            if (!seen.ContainsKey(sensor.Key) && !ClockSpan.IsOlderThan(nowUtc, sensor.Value, forgetAfter)) {
+            if (!seen.ContainsKey(sensor.Key) && !_retired.Contains(sensor.Key) && !ClockSpan.IsOlderThan(nowUtc, sensor.Value, forgetAfter)) {
                 seen[sensor.Key] = sensor.Value;
             }
         }

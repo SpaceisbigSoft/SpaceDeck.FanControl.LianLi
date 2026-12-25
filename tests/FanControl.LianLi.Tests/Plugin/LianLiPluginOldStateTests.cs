@@ -63,7 +63,7 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
                 + ","
                 + Controller(
                     CoolerPath, "Galahad2", 1, Device(0x7395, CoolerPath),
-                    Channel("LianLi/1/ch0", "Lian Li GA II LCD Fan"),
+                    Channel("LianLi/1/ch0", "Lian Li GA II LCD Fan") + "," + Channel("LianLi/1/ch1", "Lian Li GA II LCD Pump"),
                     Sensor("LianLi/1/ch0/fan", "Lian Li GA II LCD Fan RPM") + "," + Sensor("LianLi/1/ch1/fan", "Lian Li GA II LCD Pump RPM"),
                     Sensor("LianLi/1/coolant/temp", "Lian Li GA II LCD Coolant"))
                 + "]}";
@@ -101,6 +101,8 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
         Assert.Equal(Readings, registered.Readings);
     }
 
+    // The old file still has the pump's control, from before the pump was handed to the board's header:
+    // duties for it were ignored, so it goes at once while its speed reading stays.
     [Fact]
     public void AfterTheUpdate_EveryIdIsTheOneItWas_AndStaysSoAtTheNextStart() {
         AssertSame(Start(Everything));
@@ -119,7 +121,8 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
 
     [Fact]
     public void ACoolerThatIsNotThereAtTheStart_OrOnAnotherPort_KeepsItsNumber() {
-        AssertSame(Start(Everything.Skip(1).ToArray()));
+        // Stood in for, it still has every sensor the file gives it, the pump's dead control included.
+        Assert.Contains("LianLi/1/ch0/ctl", Start(Everything.Skip(1).ToArray()).Controls);
 
         string moved = CoolerPath.Replace("8&1a2b3c4d", "7&99887766", StringComparison.Ordinal);
         AssertSame(Start(new[] { Cooler(moved) }.Concat(Everything.Skip(1)).ToArray()));

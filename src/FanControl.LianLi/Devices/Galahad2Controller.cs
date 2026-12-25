@@ -29,7 +29,7 @@ namespace FanControl.LianLi.Devices;
 /// has not answered for a while (<see cref="Condition"/>) has its readings forgotten at once and is sent
 /// no frames until it answers; only its duties and the status poll go on trying it.
 /// </summary>
-internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanSpeedSource, IDeviceHealthSource {
+internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanSpeedSource, IDeviceHealthSource, IRetiredControlSource {
     private const int FanChannel = 0;
     private const int PumpChannel = 1;
     private const int Channels = 2;
@@ -256,6 +256,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     /// FanControl drives it through the header's own control. Its RPM is still reported.
     /// </summary>
     public bool IsChannelPopulated(int channel) => !IsMotherboardPump(channel);
+
+    /// <inheritdoc />
+    public IReadOnlyCollection<string> RetiredControlIds
+        => _pumpFollowsMotherboard ? new[] { Describe(PumpChannel).ControlId } : Array.Empty<string>();
 
     /// <summary>One speed reading per channel, the fan's and the pump's, whether or not the channel is a control.</summary>
     public int FanSpeedCount => Channels;
