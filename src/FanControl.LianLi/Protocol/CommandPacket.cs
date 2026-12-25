@@ -13,6 +13,13 @@ internal static class CommandPacket {
     /// <summary>Report id every command packet begins with (0x01).</summary>
     public const byte ReportId = 0x01;
 
+    // The report ids of L-Connect's B and C packets, which carry a picture or the ring's colours.
+    private const byte BReportId = 0x02;
+    private const byte CReportId = 0x03;
+
+    /// <summary>Whether <paramref name="report"/> may be answered: every report but the picture packets.</summary>
+    public static bool AsksForAnswer(byte[] report) => Read(report, 0) != BReportId && Read(report, 0) != CReportId;
+
     /// <summary>Total packet length on the wire (64 bytes, zero-padded after the payload).</summary>
     public const int Length = 64;
 

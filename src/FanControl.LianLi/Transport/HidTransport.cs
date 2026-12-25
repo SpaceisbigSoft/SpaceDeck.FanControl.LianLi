@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using FanControl.LianLi.Logging;
+using FanControl.LianLi.Protocol;
 
 namespace FanControl.LianLi.Transport;
 
@@ -253,8 +254,10 @@ internal sealed class HidTransport : IDeviceTransport {
             // one's. Only what the driver already holds is dropped: an answer still on its way arrives
             // after the flush, and the controller reads past it. A flush that fails does not stop the
             // write; it is logged below. RunStreamTransfer checks the token again before the write.
+            // A picture's packets are not answered and come by the dozen, so nothing is flushed for them; the
+            // request that follows them does it.
             token.ThrowIfCancellationRequested();
-            flushed = _hid.FlushInputQueue(stream, out flushError);
+            flushed = !CommandPacket.AsksForAnswer(report) || _hid.FlushInputQueue(stream, out flushError);
             _ = RunStreamTransfer("WriteFile", begin, StreamTransferTimeoutMilliseconds, mayGoUnanswered: false, token);
         });
 
