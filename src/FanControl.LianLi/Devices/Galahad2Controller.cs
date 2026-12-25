@@ -183,6 +183,13 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private DateTime _lastFrameStartedUtc;
     private DateTime _lastFrameEndedUtc;
 
+    // What a frame that fails leaves in the log, to tell a transfer that goes wrong now and then from a
+    // cooler that falls behind: frames and packets written since the last failure, and when the cooler last
+    // answered a status request. Worker only.
+    private long _framesSinceFailure;
+    private long _packetsSinceFailure;
+    private DateTime? _lastAnswerUtc;
+
     // When the last handshake went out; the screen's token bucket and when it was last refilled; and
     // whether the last frame failed and any has been shown, so the log says each once. Worker only.
     private DateTime? _lastHandshakeUtc;
@@ -492,6 +499,11 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         _condition = condition;
     }
 
+    private static string Milliseconds(DateTime? from, DateTime to)
+        => from is DateTime start
+            ? string.Format(CultureInfo.InvariantCulture, "{0:0} ms", (to - start).TotalMilliseconds)
+            : "unknown";
+
     private string DescribeLastFrame() {
         if (_lastFrameBytes == 0) {
             return "none";
@@ -524,6 +536,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             reads++;
             if (Galahad2Protocol.IsHandshakeReply(reply)) {
                 _unansweredSinceUtc = null;
+                _lastAnswerUtc = _clock.UtcNow;
                 RecordHandshake(answered: true, reads, lastCommand);
                 return reply;
             }
@@ -543,7 +556,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             && ClockSpan.Since(_clock.UtcNow, last) < MinimumHandshakeGap;
 
     // Send the newest frame waiting for the screen, between two status polls, as 0x0E SendJpeg in
-    // B packets, and never again: the handoff gives a frame out once, and a tick sends at most one. A
+    // C packets, and never again: the handoff gives a frame out once, and a tick sends at most one. A
     // frame that arrives while the screen's token bucket is empty stays waiting for a later tick - the
     // next frame's wake, or the one-second tick - replaced by any newer one (and is dropped if it waits
     // five seconds); one that arrives while the cooler is off the bus waits the same way, so a frame is
@@ -566,10 +579,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         _frameCredit -= FrameCost;
+        DateTime? previousEndedUtc = _lastFrameBytes == 0 ? null : _lastFrameEndedUtc;
         _lastFrameBytes = jpeg.Length;
         _lastFrameStartedUtc = now;
         _lastFrameEndedUtc = now;
         IReadOnlyList<byte[]> packets = Galahad2ScreenEncoder.EncodeJpeg(jpeg);
+        int written = 0;
         try {
             foreach (byte[] packet in packets) {
                 // Measured from the frame's start; a clock that stepped back mid-frame reads as no time.
@@ -579,9 +594,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 }
 
                 _transport.Write(packet);
+                written++;
+                _packetsSinceFailure++;
             }
 
             _lastFrameEndedUtc = _clock.UtcNow;
+            _framesSinceFailure++;
             _frameTally.Sent(jpeg.Length, now, _lastFrameEndedUtc);
 
             // The check above runs only before a packet, so a frame that ran over on its last packet
@@ -598,6 +616,21 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _lastFrameEndedUtc = _clock.UtcNow;
             if (!_framesFailing) {
                 _framesFailing = true;
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "G{0}: packet {1} of {2} ({3} bytes each, frame of {4} bytes) failed {5:0} ms into the frame; {6} after the frame before; last status answer {7} before; since the last failure: {8} frames, {9} packets",
+                    _index,
+                    written + 1,
+                    packets.Count,
+                    packets[0].Length,
+                    jpeg.Length,
+                    (_lastFrameEndedUtc - now).TotalMilliseconds,
+                    Milliseconds(previousEndedUtc, now),
+                    Milliseconds(_lastAnswerUtc, _lastFrameEndedUtc),
+                    _framesSinceFailure,
+                    _packetsSinceFailure));
+                _framesSinceFailure = 0;
+                _packetsSinceFailure = 0;
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "G{0}: a screen frame could not be sent, so it was dropped (logged once until one is sent): {1}",
@@ -643,6 +676,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
                 now = _clock.UtcNow;
                 if (Galahad2Protocol.IsHandshakeReply(report)) {
+                    _lastAnswerUtc = now;
                     _frameTally.Answered(_lastFrameEndedUtc, now);
                     RecordFrameAnswer();
                     return;

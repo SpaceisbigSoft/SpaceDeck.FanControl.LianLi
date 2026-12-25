@@ -75,7 +75,7 @@ public sealed class Galahad2HangTests : IDisposable {
         _controller.SetTarget(0, 40);
         Run(60);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
-        Assert.Contains(_hid.Written, packet => packet[0] == 0x02);
+        Assert.Contains(_hid.Written, packet => packet[0] == 0x03);
         Assert.DoesNotContain(_log.Messages, line => line.Contains("did not answer", StringComparison.Ordinal));
         int linesBefore = _log.Messages.Count;
 
@@ -90,7 +90,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Run(3580);
 
         Assert.InRange(_hid.Written.Count - writtenWhenSilent, 1, 125); // a try every thirty seconds
-        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x02);
+        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x03);
         string[] lines = _log.Messages.Skip(linesBefore).ToArray();
         Assert.DoesNotContain(lines, line => line.Contains("recovered", StringComparison.Ordinal) || line.Contains("again after", StringComparison.Ordinal));
         Assert.InRange(lines.Length, 3, 15);
@@ -102,7 +102,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
         Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet[1] == 0x8B);
         Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet.Take(64).SequenceEqual(Galahad2Protocol.EncodeFollowMotherboardPump()));
-        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x03);
         Assert.Equal("G0: the cooler answers again", _log.Faults.First(line => line.Contains("answers again", StringComparison.Ordinal)));
     }
 
@@ -119,7 +119,7 @@ public sealed class Galahad2HangTests : IDisposable {
 
         var commands = new HashSet<(byte Report, byte Command)>(_hid.Written.Select(packet => (packet[0], packet[1])));
         Assert.Equal(
-            new[] { ((byte)0x01, (byte)0x81), ((byte)0x01, (byte)0x8A), ((byte)0x01, (byte)0x8B), ((byte)0x02, (byte)0x0E) },
+            new[] { ((byte)0x01, (byte)0x81), ((byte)0x01, (byte)0x8A), ((byte)0x01, (byte)0x8B), ((byte)0x03, (byte)0x0E) },
             commands.OrderBy(sent => sent.Report).ThenBy(sent => sent.Command));
     }
 

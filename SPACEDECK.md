@@ -162,7 +162,7 @@ are a JPEG's.
 - **How a frame reaches the screen.** The client puts the frame in the cooler's slot (`CoolerHandoff`, one per cooler
   for the life of the process): a newer frame replaces the one waiting, nothing queues, and one that has waited five
   seconds is dropped. Handing it over wakes that cooler's loop alone, which sends it after the duties and before the
-  status poll, as 0x0E SendJpeg in 1024-byte B packets of 1013 payload bytes each (`Galahad2ScreenEncoder`), at most
+  status poll, as 0x0E SendJpeg in 512-byte C packets (report 0x03) of 501 payload bytes each (`Galahad2ScreenEncoder`), at most
   one a tick and never twice. The frames a cooler is sent are rationed by a token bucket of 3, refilled at thirty a
   second (on the injected clock; a clock that steps back fills it): a frame with a token goes out at once, so frames
   at up to thirty a second that come a timer tick early or late are all sent, and one without a token waits for a
@@ -173,6 +173,12 @@ are a JPEG's.
   half second however often it is woken. A frame is never the write that reopens a
   cooler that is off the bus: it waits (and expires) instead. While the cooler does not answer, frames are dropped as
   they come.
+- **Small packets, on trial (2.0.184).** Up to 2.0.183 frames went out as 1024-byte B packets (report 0x02). The dev PC's
+  cooler hung on USB five times on 2026-12-24, the fifth time with the wait below in place, and the times in the log
+  suggest that a packet in the middle of a frame fails. C packets have the same header; other programs use them on
+  firmware 1.5 and up (lian-li-linux for H.264, CaseHUD for JPEGs, untested there). When a frame breaks off, the log
+  says at which packet, how long after the frame before and the last status answer, and how much went out since the
+  last failure. The ring's direct look (0x14) stays in B packets.
 - **Waiting for the cooler.** The cooler sends nothing back for a frame (listened to on the dev PC, `0x7395` firmware
   1.6, 2026-12-24: 40 seconds of frames, status replies only), though lian-li-linux and CaseHUD read for an answer. So
   behind each frame the plugin sends the status request (0x81), which the cooler does answer, and waits up to 100 ms for
