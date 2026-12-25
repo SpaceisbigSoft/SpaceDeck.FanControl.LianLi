@@ -983,12 +983,13 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         byte[] raw;
         try {
             list = RequestList(out raw);
-            if (list is null && !_faults.Runs.IsFailing("list")) {
+            if (list is null && Array.Exists(raw, b => b != 0) && !_faults.Runs.IsFailing("list")) {
                 // A broken reply is a single one: of 651 in six days on one PC all but two were
                 // followed by a good one, and each that could be checked was shorter than a whole
                 // reply, with nothing left over in front of the next. So it is asked for once more
-                // now. Only at the start of a run of failures, so that a receiver that has stopped
-                // answering gets no more requests, and its reset comes at most one read sooner.
+                // now. Only at the start of a run of failures, and never after a reply of nothing but
+                // zeros, which is a silent receiver: it gets no more requests, and its reset for
+                // reading nothing comes no sooner.
                 byte[] broken = raw;
                 list = RequestList(out raw);
                 if (list != null) {
@@ -1026,9 +1027,9 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         return WirelessProtocol.DecodeDeviceList(raw, _pages);
     }
 
-    // The first broken list reply of the process that a second request made good, as it came: its start, and how far it reaches (the
-    // transport pads a short reply with zeros), which tell a reply that lost its first packet from a
-    // leftover one or one of zeros.
+    // The first broken list reply of the process that a second request made good: its first bytes, and
+    // how far it reaches (the transport pads a short reply with zeros), which tell a reply that lost
+    // its first packet from a leftover one.
     private void NoteBrokenReply(byte[] raw) {
         int reach = Array.FindLastIndex(raw, b => b != 0) + 1;
         NoteBytes(
@@ -1044,7 +1045,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
     }
 
-    // One line an hour at most says how many broken replies a second request made good.
+    // One line an hour at most, and one for the rest on closing, says how many broken replies a second request made good.
     private void SumUpRereads(bool closing) {
         if (_rereads == 0 || (!closing && ClockSpan.Since(_clock.UtcNow, _rereadsSinceUtc) < LogVolume.Hour)) {
             return;

@@ -2527,13 +2527,16 @@ public sealed class WirelessControllerTests : IDisposable {
             Array.Copy(reply, 5, tail, 0, reply.Length - 5);
             return tail;
         };
+        _rig.Records[0].Rpm[0] = 1234;
 
         Tick();
 
         Assert.Equal(2, requests);
-        Assert.True(_rig.Records.Count == 1 && Controller.GetFanSpeed(0) != null);
+        Assert.Equal(1234f, Controller.GetFanSpeed(0));
         Assert.DoesNotContain(_log.Messages, m => m.Contains("list failed", StringComparison.Ordinal));
-        Assert.Single(_log.Messages, m => m.StartsWith("W4: first broken list reply (", StringComparison.Ordinal));
+        Assert.Single(_log.Messages, m => m.StartsWith(
+            "W4: first broken list reply (41 of 434 bytes up to the last that is not zero), made good by asking again: 00 00 00 00 01 ",
+            StringComparison.Ordinal));
 
         Tick();
         Assert.Equal(3, requests);
@@ -2563,6 +2566,23 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.DoesNotContain(_log.Messages, m => m.Contains("made good", StringComparison.Ordinal));
     }
 
+    // A reply of nothing but zeros is a silent receiver: asked once a second, as before.
+    [Fact]
+    public void AReceiverThatAnswersOnlyZeros_IsNotAskedAgainAtOnce() {
+        _rig.Records.Add(Group(1));
+        Build();
+        int requests = 0;
+        _rig.Receiver.Responder = packet => {
+            requests++;
+            return null;
+        };
+
+        Tick();
+
+        Assert.Equal(1, requests);
+        Assert.Contains("W4 list failed: the receiver's reply to the list request was not a list; it is read again next second", _log.Messages);
+    }
+
     // Eight broken replies an hour, all day: the bytes of the first, then one line an hour.
     [Fact]
     public void LogVolume_BrokenListRepliesAllDay_WriteOneLineAnHour() {
@@ -2581,6 +2601,10 @@ public sealed class WirelessControllerTests : IDisposable {
         IReadOnlyList<string> lines = LongRun.Since(_log, startup);
         Assert.DoesNotContain(lines, m => m.Contains("list failed", StringComparison.Ordinal));
         Assert.InRange(lines.Count(m => m.EndsWith("in the last hour, each made good by asking again at once", StringComparison.Ordinal)), 20, 24);
+        Assert.Single(lines, m => m.StartsWith("W4: first broken list reply (2 of 434 bytes", StringComparison.Ordinal));
+        Assert.All(
+            lines.Where(m => m.Contains("in the last hour", StringComparison.Ordinal)),
+            m => Assert.Matches("^W4: [89] broken list reply", m));
         Assert.InRange(lines.Count, 21, 26);
     }
 
@@ -4824,9 +4848,8 @@ public sealed class WirelessControllerTests : IDisposable {
         LongRun.AssertLines(new[] {
             "W4 master failed: the transmitter did not answer the master query",
             "W4 list failed: the receiver's reply to the list request was not a list; it is read again next second",
-            // The second list request of the first second is the one read that puts the receiver first.
-            "W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter",
             "W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver",
+            "W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter",
             "W4:a00000000001 not heard for 30 list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
             "W4 master recovered",
             "W4: receiver answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
