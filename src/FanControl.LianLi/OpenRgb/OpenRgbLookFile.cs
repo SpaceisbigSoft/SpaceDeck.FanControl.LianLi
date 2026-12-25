@@ -49,7 +49,9 @@ internal sealed class OpenRgbLookFile {
     // Under _gate. The looks as this keeps them - the file's as last read, with every save and removal
     // since - or null until the file is first read; the text the file holds as far as this knows; when
     // the file was last written; and when a line was last logged, with the lines left out since.
+    // The file held something that could not be read just now, so nothing is written over it.
     private SortedDictionary<string, Galahad2RingLook>? _looks;
+    private bool _unread;
     private string? _written;
     private long? _lastWriteMilliseconds;
     private long? _lastLineMilliseconds;
@@ -81,9 +83,7 @@ internal sealed class OpenRgbLookFile {
 
         lock (_gate) {
             WriteKept(log);
-            IReadOnlyDictionary<string, Galahad2RingLook> looks = Read(log);
-            _ = Remember(looks);
-            return looks;
+            return Remember(Read(log));
         }
     }
 
@@ -199,7 +199,7 @@ internal sealed class OpenRgbLookFile {
     }
 
     // Caller holds _gate. The looks as this keeps them, reading the file the first time.
-    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _looks ?? Remember(Read(log));
+    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _unread || _looks is null ? Remember(Read(log)) : _looks;
 
     // Caller holds _gate. What was read is what the file holds now.
     private SortedDictionary<string, Galahad2RingLook> Remember(IReadOnlyDictionary<string, Galahad2RingLook> read) {
@@ -217,6 +217,12 @@ internal sealed class OpenRgbLookFile {
             return;
         }
 
+        if (_unread) {
+            // Another program holds the file: written now, it would lose what it holds of other coolers.
+            Note(log, "OpenRGB: " + failed + _path + ": it could not be read just now, so it is left as it is");
+            return;
+        }
+
         long now = _clock.NowMilliseconds;
         if (_lastWriteMilliseconds is long last && now - last < MinimumWriteGapMilliseconds) {
             return;
@@ -227,7 +233,7 @@ internal sealed class OpenRgbLookFile {
 
     // Caller holds _gate. Write the looks kept since the last write, if any.
     private void WriteKept(ILog log) {
-        if (_looks is null) {
+        if (_looks is null || _unread) {
             return;
         }
 
@@ -243,10 +249,22 @@ internal sealed class OpenRgbLookFile {
     // Caller holds _gate. The whole file to a temporary one, then swapped in; each message ends with the path.
     private void Write(string text, long now, ILog log, string written, string failed) {
         _lastWriteMilliseconds = now;
-        string temporary = _path + ".tmp";
+        string temporary = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try {
             Directory.CreateDirectory(_directory);
-            File.WriteAllText(temporary, text, new UTF8Encoding(false));
+
+            // FanControl may run as SYSTEM or elevated, so a link put here would have it write somewhere
+            // else: neither the folder nor the file may be one, and the temporary file must be new.
+            RefuseLink(_directory);
+            if (File.Exists(_path)) {
+                RefuseLink(_path);
+            }
+
+            byte[] bytes = new UTF8Encoding(false).GetBytes(text);
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                stream.Write(bytes, 0, bytes.Length);
+            }
+
             if (File.Exists(_path)) {
                 File.Replace(temporary, _path, null);
             } else {
@@ -257,6 +275,22 @@ internal sealed class OpenRgbLookFile {
             Note(log, "OpenRGB: " + written + _path);
         } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
             Note(log, "OpenRGB: " + failed + _path + ": " + ex.Message);
+            DeleteTemporary(temporary, log);
+        }
+    }
+
+    private static void RefuseLink(string path) {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) {
+            throw new IOException(path + " is a link, so nothing is written through it");
+        }
+    }
+
+    // Each write has a temporary file of its own name, so one a failed swap left is not written over later.
+    private void DeleteTemporary(string temporary, ILog log) {
+        try {
+            File.Delete(temporary);
+        } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+            Note(log, "OpenRGB: " + temporary + " could not be deleted: " + ex.Message);
         }
     }
 
@@ -278,6 +312,7 @@ internal sealed class OpenRgbLookFile {
 
     // Caller holds _gate.
     private IReadOnlyDictionary<string, Galahad2RingLook> Read(ILog log) {
+        _unread = false;
         try {
             if (!File.Exists(_path)) {
                 return new Dictionary<string, Galahad2RingLook>();
@@ -289,6 +324,8 @@ internal sealed class OpenRgbLookFile {
 
             return Parse(JsonValue.Parse(File.ReadAllText(_path, Encoding.UTF8)));
         } catch (Exception ex) when (ex is FormatException || ex is IOException || ex is UnauthorizedAccessException) {
+            // A file that is not one of ours is replaced by the next save; one held for now is not.
+            _unread = !(ex is FormatException);
             log.Write("OpenRGB: no saved screen ring look read from " + _path + " (" + ex.Message + "); L-Connect's look is replayed instead");
             return new Dictionary<string, Galahad2RingLook>();
         }

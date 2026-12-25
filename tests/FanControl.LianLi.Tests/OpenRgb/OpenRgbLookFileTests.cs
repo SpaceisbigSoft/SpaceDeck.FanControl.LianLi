@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.OpenRgb;
 using FanControl.LianLi.Protocol;
@@ -114,6 +115,41 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         Assert.Contains(_log.Messages, m => m.Contains("larger than 65536 bytes"));
     }
 
+    // A save while another program holds the file would write it over with this one look alone.
+    [Fact]
+    public void AFileHeldAtTheRead_IsNotWrittenOver_AndKeepsItsLooksOnceItIsFree() {
+        Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+        OpenRgbLookFile looks = Looks();
+        using (new FileStream(looks.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+            Assert.Empty(looks.Load(_log));
+            looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log);
+            looks.Flush(_log);
+        }
+
+        Assert.Contains(_log.Messages, m => m.EndsWith("it could not be read just now, so it is left as it is", StringComparison.Ordinal));
+        Assert.Equal(new[] { "LianLi/0" }, Looks().Load(_log).Keys);
+
+        looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log);
+        looks.Flush(_log);
+        Assert.Equal(new[] { "LianLi/0", "LianLi/1" }, Looks().Load(_log).Keys.OrderBy(id => id, StringComparer.Ordinal));
+    }
+
+    // FanControl may run as SYSTEM: a link in place of the folder or the file is not written through.
+    [Fact]
+    public void ALinkInPlaceOfTheFile_IsNotWrittenThrough() {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "making a symbolic link takes a right a Windows test run may not have");
+        string elsewhere = Path.Combine(_directory, "elsewhere.txt");
+        Directory.CreateDirectory(_directory);
+        File.WriteAllText(elsewhere, "{\"version\":1,\"rings\":[]}");
+        File.CreateSymbolicLink(Looks().FilePath, elsewhere);
+
+        Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+
+        Assert.Equal("{\"version\":1,\"rings\":[]}", File.ReadAllText(elsewhere));
+        Assert.Contains(_log.Messages, m => m.Contains("is a link, so nothing is written through it", StringComparison.Ordinal));
+        Assert.Equal(2, Directory.GetFileSystemEntries(_directory).Length); // no temporary file is left
+    }
+
     [Fact]
     public void ALockedFile_IsLogged_AndHoldsNoLook() {
         Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
@@ -170,7 +206,7 @@ public sealed class OpenRgbLookFileTests : IDisposable {
     [Fact]
     public void ARemoveThatCannotWrite_IsLogged() {
         Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
-        Directory.CreateDirectory(Looks().FilePath + ".tmp"); // the temporary file cannot be written where a folder is
+        Directory.CreateDirectory(Looks().FilePath); // no file can be put where a folder is
 
         Looks().Remove("LianLi/0", _log);
 
