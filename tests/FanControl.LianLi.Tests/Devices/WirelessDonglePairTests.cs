@@ -292,7 +292,7 @@ public sealed class WirelessDonglePairTests {
     // A refused reset is still due for the dongle it was meant for, and for that one only.
     [Fact]
     public void ARefusedResetOfTheReceiver_StaysTheReceivers() {
-        var transmitter = new FakeWirelessDongle { Responder = _ => new byte[] { 0x11 }, RefuseWrites = true };
+        var transmitter = new FakeWirelessDongle { Responder = _ => new byte[] { 0x11 }, FailWrite = _ => throw new DeviceReopenPendingException("refused") };
         var receiver = new FakeWirelessDongle();
         using var pair = new WirelessDonglePair(transmitter, receiver, 0, new FakeLogger());
         for (int cycle = 0; cycle < 5; cycle++) {
@@ -305,7 +305,7 @@ public sealed class WirelessDonglePairTests {
         pair.ReadTransmitter(64);
         Assert.Empty(receiver.Writes);
 
-        transmitter.RefuseWrites = false;
+        transmitter.FailWrite = null;
         pair.ReadReceiver(64);
         Assert.True(IsReset(Assert.Single(transmitter.Writes)));
         Assert.Empty(receiver.Writes);
@@ -483,7 +483,8 @@ public sealed class WirelessDonglePairTests {
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(null!, dongle, 0, new FakeLogger()));
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, null!, 0, new FakeLogger()));
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, (FanControl.LianLi.Logging.ILog)null!));
-        Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, (RunLog)null!));
+        Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, null!, new FakeClock()));
+        Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, new RunLog("W0", new FakeLogger(), new FakeClock()), null!));
     }
 
     // A dongle gone for a long time is reset every five failures for as long as it is gone; only the
@@ -539,7 +540,7 @@ public sealed class WirelessDonglePairTests {
         var transmitter = new FakeWirelessDongle { FailWrite = _ => gone, Responder = _ => gone ? null : new byte[] { 7 } };
         var receiver = new FakeWirelessDongle();
         var runs = new RunLog("W0", logger, clock);
-        using var pair = new WirelessDonglePair(transmitter, receiver, 0, runs);
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, runs, clock);
 
         for (int second = 0; second < LongRun.Day; second++) {
             clock.Advance(TimeSpan.FromSeconds(1));
