@@ -2527,6 +2527,106 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Contains("W4 list recovered", _log.Messages);
     }
 
+    // What the owner's log shows some five times an hour: one broken reply, a good one after it.
+    [Fact]
+    public void ABrokenListReply_IsAskedForAgainAtOnce_AndIsNoFailure() {
+        _rig.Records.Add(Group(1));
+        Build();
+        bool broken = true;
+        int requests = 0;
+        _rig.Receiver.Responder = packet => {
+            requests++;
+            byte[]? reply = _rig.ListReply(packet[1]);
+            if (!broken || reply is null) {
+                return reply;
+            }
+
+            broken = false;
+            byte[] tail = new byte[reply.Length];
+            Array.Copy(reply, 5, tail, 0, reply.Length - 5);
+            return tail;
+        };
+        _rig.Records[0].Rpm[0] = 1234;
+
+        Tick();
+
+        Assert.Equal(2, requests);
+        Assert.Equal(1234f, Controller.GetFanSpeed(0));
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("list failed", StringComparison.Ordinal));
+        Assert.Single(_log.Messages, m => m.StartsWith(
+            "W4: first broken list reply (41 of 434 bytes up to the last that is not zero), made good by asking again: 00 00 00 00 01 ",
+            StringComparison.Ordinal));
+
+        Tick();
+        Assert.Equal(3, requests);
+
+        Controller.Dispose();
+        Assert.Contains("W4: 1 broken list reply(ies) before it was closed, each made good by asking again at once", _log.Messages);
+    }
+
+    // A receiver that keeps answering wrongly is asked twice in the first second only.
+    [Fact]
+    public void AReceiverThatKeepsAnsweringWrongly_IsAskedTwiceOnce_ThenOnceASecond() {
+        _rig.Records.Add(Group(1));
+        Build();
+        int requests = 0;
+        _rig.Receiver.Responder = packet => {
+            requests++;
+            return B(0x55, 1);
+        };
+
+        Tick();
+        Assert.Equal(2, requests);
+        Assert.Contains("W4 list failed: the receiver's reply to the list request was not a list; it is read again next second", _log.Messages);
+
+        Tick();
+        Tick();
+        Assert.Equal(4, requests);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("made good", StringComparison.Ordinal));
+    }
+
+    // A reply of nothing but zeros is a silent receiver: asked once a second, as before.
+    [Fact]
+    public void AReceiverThatAnswersOnlyZeros_IsNotAskedAgainAtOnce() {
+        _rig.Records.Add(Group(1));
+        Build();
+        int requests = 0;
+        _rig.Receiver.Responder = packet => {
+            requests++;
+            return null;
+        };
+
+        Tick();
+
+        Assert.Equal(1, requests);
+        Assert.Contains("W4 list failed: the receiver's reply to the list request was not a list; it is read again next second", _log.Messages);
+    }
+
+    // Eight broken replies an hour, all day: the bytes of the first, then one line an hour.
+    [Fact]
+    public void LogVolume_BrokenListRepliesAllDay_WriteOneLineAnHour() {
+        _rig.Records.Add(Group(1));
+        Build();
+        bool broken = false;
+        _rig.Receiver.Responder = packet => {
+            bool now = broken;
+            broken = false;
+            return now ? B(0x55, 1) : _rig.ListReply(packet[1]);
+        };
+        int startup = _log.Messages.Count;
+        using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
+        LongRun.Run(loop, _clock, LongRun.Day, tick => broken = tick % 450 == 0);
+
+        IReadOnlyList<string> lines = LongRun.Since(_log, startup);
+        Assert.DoesNotContain(lines, m => m.Contains("list failed", StringComparison.Ordinal));
+        Assert.InRange(lines.Count(m => m.EndsWith("in the last hour, each made good by asking again at once", StringComparison.Ordinal)), 20, 24);
+        Assert.Single(lines, m => m.StartsWith("W4: first broken list reply (2 of 434 bytes", StringComparison.Ordinal));
+        Assert.All(
+            lines.Where(m => m.Contains("in the last hour", StringComparison.Ordinal)),
+            m => Assert.Matches("^W4: [89] broken list reply", m));
+        Assert.InRange(lines.Count, 21, 26);
+    }
+
     // RefreshList: get_page_cnt follows the receiver's count, growing and shrinking.
     [Fact]
     public void ThePageCount_FollowsTheReceiversCount() {

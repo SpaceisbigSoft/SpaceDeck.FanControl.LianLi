@@ -150,6 +150,10 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private bool _heardDevices;
     private int _disposed;
     private bool _listRead;
+
+    // Broken list replies made good by a second request since the last line about them, and when the first was.
+    private int _rereads;
+    private DateTime _rereadsSinceUtc;
     private int _setUpTransmitterGeneration;
     private int _setUpReceiverGeneration;
     private readonly ReconnectReplay _reconnectReplay;
@@ -429,6 +433,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     /// </summary>
     public void ApplyPending() {
         _faults.SumUpIfDue();
+        SumUpRereads(closing: false);
         CountTransmitterLoss();
         ReplaySetupIfReconnected();
 
@@ -496,6 +501,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         // dongles are let go, so the controller built in this one's place finds the looks owed.
         CountTransmitterLoss();
         _faults.Flush();
+        SumUpRereads(closing: true);
         _dongles.Dispose();
         _processState.ForgetBoundDevices(this);
     }
@@ -978,9 +984,21 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         WirelessDeviceList? list;
         byte[] raw;
         try {
-            _dongles.WriteReceiver(WirelessProtocol.EncodeDeviceListRequest(_pages));
-            raw = _dongles.ReadReceiver(WirelessProtocol.DeviceListReplyLength(_pages));
-            list = WirelessProtocol.DecodeDeviceList(raw, _pages);
+            list = RequestList(out raw);
+            if (list is null && Array.Exists(raw, b => b != 0) && !_faults.Runs.IsFailing("list")) {
+                // A broken reply is a single one: of 651 in six days on one PC all but two were
+                // followed by a good one, and each that could be checked was shorter than a whole
+                // reply, with nothing left over in front of the next. So it is asked for once more
+                // now. Only at the start of a run of failures, and never after a reply of nothing but
+                // zeros, which is a silent receiver: it gets no more requests, and its reset for
+                // reading nothing comes no sooner.
+                byte[] broken = raw;
+                list = RequestList(out raw);
+                if (list != null) {
+                    NoteBrokenReply(broken);
+                    CountReread();
+                }
+            }
         }
 #pragma warning disable CA1031 // resilience: a failed read counts as a read in which nothing was heard, as RefreshList counts it
         catch (Exception ex) {
@@ -989,8 +1007,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 #pragma warning restore CA1031
 
-        // A reply that came but does not echo the request: most likely the late rest of an earlier
-        // reply, which the read drains, so the next second's read is a clean one again.
+        // Replies that came but do not echo the request, twice in a row (or in a run of failures).
         if (list is null) {
             _faults.Failed("list", "the receiver's reply to the list request was not a list; it is read again next second");
             return null;
@@ -1003,6 +1020,46 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
 
         return list;
+    }
+
+    // One exchange with the receiver; null for a reply that does not echo the request.
+    private WirelessDeviceList? RequestList(out byte[] raw) {
+        _dongles.WriteReceiver(WirelessProtocol.EncodeDeviceListRequest(_pages));
+        raw = _dongles.ReadReceiver(WirelessProtocol.DeviceListReplyLength(_pages));
+        return WirelessProtocol.DecodeDeviceList(raw, _pages);
+    }
+
+    // The first broken list reply of the process that a second request made good: its first bytes, and
+    // how far it reaches (the transport pads a short reply with zeros), which tell a reply that lost
+    // its first packet from a leftover one.
+    private void NoteBrokenReply(byte[] raw) {
+        int reach = Array.FindLastIndex(raw, b => b != 0) + 1;
+        NoteBytes(
+            "wireless broken list reply",
+            "W{0}: first broken list reply (" + reach.ToString(CultureInfo.InvariantCulture) + " of "
+                + raw.Length.ToString(CultureInfo.InvariantCulture) + " bytes up to the last that is not zero), made good by asking again: {1}",
+            raw.Take(WirelessProtocol.ListHeaderLength + WirelessProtocol.RecordLength));
+    }
+
+    private void CountReread() {
+        if (_rereads++ == 0) {
+            _rereadsSinceUtc = _clock.UtcNow;
+        }
+    }
+
+    // One line an hour at most, and one for the rest on closing, says how many broken replies a second request made good.
+    private void SumUpRereads(bool closing) {
+        if (_rereads == 0 || (!closing && ClockSpan.Since(_clock.UtcNow, _rereadsSinceUtc) < LogVolume.Hour)) {
+            return;
+        }
+
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "W{0}: {1} broken list reply(ies) {2}, each made good by asking again at once",
+            _index,
+            _rereads,
+            closing ? "before it was closed" : "in the last hour"));
+        _rereads = 0;
     }
 
     // What the first hardware report needs and the table's own lines do not show, each written once

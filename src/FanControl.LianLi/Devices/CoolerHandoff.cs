@@ -1,7 +1,5 @@
 using System;
-#if ENABLE_LIGHTING
 using FanControl.LianLi.Protocol;
-#endif
 
 namespace FanControl.LianLi.Devices;
 
@@ -114,6 +112,16 @@ internal sealed class CoolerHandoff {
             }
 
             return frame;
+        }
+    }
+
+    /// <summary>
+    /// Take the frame waiting when it is one flat colour (<see cref="FlatPicture"/>), as the black one is
+    /// that the collector ends with; null, leaving any other frame waiting, when it is not.
+    /// </summary>
+    public byte[]? TakeFlatFrame() {
+        lock (_gate) {
+            return _frame != null && FlatPicture.Is(_frame) ? TakeFrame() : null;
         }
     }
 

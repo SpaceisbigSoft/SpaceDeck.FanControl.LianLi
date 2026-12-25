@@ -1092,6 +1092,50 @@ public class Galahad2ControllerTests {
         Assert.Single(logger.Messages, m => m == "G0: screen frames are sent again (10 bytes in 1 packets)");
     }
 
+    // SpaceDeck's black picture comes once when its service stops: a pause after a slow frame lets one flat
+    // picture through, and stays as long as it was, whether or not the cooler answers behind it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ABlackPicture_GetsThroughThePauseAfterASlowFrame_Once(bool answered) {
+        var (controller, transport, clock, handoff, _) = NewScreen();
+        transport.Answer = _ => FrameAnswer;
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[1] == 0x0E ? 1200 : 0));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        transport.OnWrite = null;
+        transport.Clear();
+        if (!answered) {
+            transport.Answer = null;
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        handoff.OfferFrame(Jpeg(3000));
+        controller.ApplyPending();
+        Assert.Empty(FramePackets(transport));
+
+        byte[] black = Protocol.FlatPictureTests.Black();
+        handoff.OfferFrame(black);
+        controller.ApplyPending();
+        Assert.Equal(Galahad2ScreenEncoder.EncodeJpeg(black).Count, FramePackets(transport).Count);
+
+        transport.Clear();
+        clock.Advance(TimeSpan.FromSeconds(5));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        handoff.OfferFrame(black);
+        controller.ApplyPending();
+        Assert.Empty(FramePackets(transport));
+
+        clock.Advance(Galahad2Controller.SlowFramePause);
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Single(FramePackets(transport));
+    }
+
     // The limit is checked before each packet, so a frame that runs over on its last packet (or its
     // only one) goes out whole: it still pauses frames and is logged, with nothing cut.
     [Fact]
