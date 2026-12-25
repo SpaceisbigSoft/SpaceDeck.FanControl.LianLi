@@ -4206,6 +4206,7 @@ public sealed class WirelessControllerTests : IDisposable {
 
         Assert.NotEmpty(Payloads(0x20));
         Assert.Equal(127, Assert.Single(SpeedPayloads()).Payload[17]);
+        AssertSpeedBeforeEffect();
     }
 
     // FanControl setting a speed wakes the worker between two cycles, and only a cycle sends speeds: a device
@@ -4223,8 +4224,12 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Empty(Payloads(0x20));
 
         Tick();
-        Assert.NotEmpty(SpeedPayloads());
-        Assert.NotEmpty(Payloads(0x20));
+        AssertSpeedBeforeEffect();
+    }
+
+    private void AssertSpeedBeforeEffect() {
+        List<byte> commands = _rig.Payloads().Select(p => p.Payload[1]).ToList();
+        Assert.InRange(commands.IndexOf(0x10), 0, commands.IndexOf(0x20) - 1);
     }
 
     // The plugin's one departure from SyncRgbData: a device that keeps refusing its saved effect is

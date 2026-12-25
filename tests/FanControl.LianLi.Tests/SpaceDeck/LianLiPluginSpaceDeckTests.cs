@@ -98,7 +98,7 @@ public class LianLiPluginSpaceDeckTests {
         Assert.StartsWith("{\"t\":\"health\",\"devices\":[{\"id\":\"LianLi/0\",\"state\":\"", connection.Lines[3], StringComparison.Ordinal);
         Assert.Contains("},{\"id\":\"LianLi/1\",\"state\":\"", connection.Lines[3], StringComparison.Ordinal);
         Assert.Equal(new[] { "SpaceDeck.Screen" }, _pipe.ReadAttempts);
-        Assert.DoesNotContain(enumerator.TransportFor("fake/1-trinity").SnapshotTransfers(), t => t.Value[0] == 0x02);
+        Assert.DoesNotContain(enumerator.TransportFor("fake/1-trinity").SnapshotTransfers(), t => t.Value[0] == 0x02 || t.Value[0] == 0x03);
 
         plugin.Close();
 

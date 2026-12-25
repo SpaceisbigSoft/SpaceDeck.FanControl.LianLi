@@ -135,7 +135,9 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
     [Fact]
     public void ACoolerThatIsNotThereAtTheStart_OrOnAnotherPort_KeepsItsNumber() {
         // Stood in for, it still has every sensor the file gives it, the pump's dead control included.
-        Assert.Contains("LianLi/1/ch0/ctl", Start(Everything.Skip(1).ToArray()).Controls);
+        (string[] controls, string[] readings) = Start(Everything.Skip(1).ToArray());
+        Assert.Equal(new[] { "LianLi/1/ch0/ctl", "LianLi/1/ch1/ctl", Group + "/ctl" }, controls);
+        Assert.Equal(Readings, readings);
 
         string moved = CoolerPath.Replace("8&1a2b3c4d", "7&99887766", StringComparison.Ordinal);
         AssertSame(Start(new[] { Cooler(moved) }.Concat(Everything.Skip(1)).ToArray()));
