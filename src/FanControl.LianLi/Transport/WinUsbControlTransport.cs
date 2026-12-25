@@ -153,6 +153,8 @@ internal sealed class WinUsbControlTransport : IDeviceTransport {
         return received;
     }
 
+    public int HandedOverLength(int reportLength) => reportLength;
+
     public void Write(byte[] report)
         => throw new NotSupportedException("The Uni Hub's WinUSB interface takes only vendor control transfers.");
 

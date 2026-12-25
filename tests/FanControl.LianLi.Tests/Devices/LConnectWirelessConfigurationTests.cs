@@ -710,6 +710,19 @@ public sealed class LConnectWirelessConfigurationTests : IDisposable {
         Assert.Null(Locked("[" + noAddress + "]"));
     }
 
+    // A file someone holds open costs its own setting, never the wait.
+    [Fact]
+    public void FindLockedDevices_AReadThatDoesNotFinish_IsLoggedAsNoLock() {
+        var log = new FakeLogger();
+        var runner = new FakeDeviceCallRunner { TimesOut = operation => operation.Contains("locked", StringComparison.Ordinal) };
+        var guard = new LConnectDocumentGuard(_root, new FakeFileOwnerApi(), new DeviceCallGate(runner, new FakeDeviceCallClock(), log));
+        var configuration = new LConnectWirelessConfiguration(_wireless, _device, _pumpFile, _screenFile, guard, readsEffects: true, log);
+
+        Assert.Null(configuration.FindLockedDevices("aabbccddeeff"));
+
+        Assert.Contains("did not finish within 3000 ms", Assert.Single(log.Messages, m => m.StartsWith("wireless: saved locked device list unusable", StringComparison.Ordinal)), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void FindLockedDevices_LogsEachDeviceLeftOut() {
         File.WriteAllText(

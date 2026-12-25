@@ -4208,6 +4208,25 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(127, Assert.Single(SpeedPayloads()).Payload[17]);
     }
 
+    // FanControl setting a speed wakes the worker between two cycles, and only a cycle sends speeds: a device
+    // just adopted would be streamed its effect first, and its speed held back for as long as that takes.
+    [Fact]
+    public void AWakeBeforeTheNextCycle_DoesNotStreamToADeviceWhoseSpeedIsStillToCome() {
+        _configuration.Effects[MacText(1)] = Effect(B(1, 2, 3, 4));
+        Build();
+        _rig.Records.Add(Group(1, receiver: 1));
+        Tick();
+        Controller.SetTarget(0, 50);
+        ClearWrites();
+
+        Controller.ApplyPending();
+        Assert.Empty(Payloads(0x20));
+
+        Tick();
+        Assert.NotEmpty(SpeedPayloads());
+        Assert.NotEmpty(Payloads(0x20));
+    }
+
     // The plugin's one departure from SyncRgbData: a device that keeps refusing its saved effect is
     // not kept from its fan speed for ever. After ten streams in a row its lighting is given up and
     // it is driven like any other device.

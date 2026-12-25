@@ -769,6 +769,19 @@ public sealed class LConnectConfigReaderTests : IDisposable {
             Assert.Single(_stopped));
     }
 
+    // Folders planted by a user are looked at only while there is time, and are not L-Connect's to count.
+    [Fact]
+    public void Read_ManyFoldersThatAreNotTrusted_StopAtTheTimeBudget() {
+        for (int folder = 0; folder < 20; folder++) {
+            _owners.Owners[CreateFolder("planted" + folder.ToString(System.Globalization.CultureInfo.InvariantCulture))] = FakeFileOwnerApi.UserSid;
+        }
+
+        Assert.Empty(Read(new SteppingClock(TimeSpan.FromSeconds(1))));
+
+        Assert.Equal(3, _skipped.Count);
+        Assert.Contains("took more than 2.5 seconds", Assert.Single(_stopped), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Read_AClockSteppedBack_DoesNotStopTheRead() {
         string folder = CreateFolder("back");

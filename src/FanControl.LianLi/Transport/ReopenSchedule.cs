@@ -289,7 +289,7 @@ internal sealed class ReopenSchedule {
         // A device that came back at the first try, as after a wake, has its reopened line already.
         if (_silenceLogged) {
             _log.WriteFault(RecoveredLine(now));
-        } else if (_tries > 1 && _reopenWritten && !_silenceSeen) {
+        } else if (_tries > 1 && _reopenWritten) {
             _log.Write(RecoveredLine(now));
         }
 

@@ -1771,6 +1771,8 @@ public sealed class LianLiPluginLifecycleTests {
         public void RetrySoon() {
         }
 
+        public int HandedOverLength(int reportLength) => reportLength;
+
         public void Write(byte[] report) {
         }
 

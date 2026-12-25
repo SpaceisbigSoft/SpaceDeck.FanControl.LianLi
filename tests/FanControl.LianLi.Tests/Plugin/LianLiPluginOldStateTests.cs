@@ -118,6 +118,20 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
         AssertSame(Start(Everything));
     }
 
+    // A stand-in has no screen to show a picture on, so none waits for it.
+    [Fact]
+    public void ACoolerStoodInFor_TakesNoPictures() {
+        var runtime = new PluginRuntime(_clock, new RememberedControllerFile(_directory));
+        using LianLiPlugin plugin = PluginFixture.NewPlugin(new FakeEnumerator(Everything) { FailOpen = true }, runtime, _log, _clock);
+        _ = PluginFixture.Load(plugin);
+
+        runtime.Coolers.For(1).OfferFrame(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
+
+        Assert.Equal(1, runtime.Coolers.For(1).TakeDroppedFrames());
+        Assert.Null(runtime.Coolers.For(1).TakeFrame());
+        plugin.Close();
+    }
+
     [Fact]
     public void ACoolerThatIsNotThereAtTheStart_OrOnAnotherPort_KeepsItsNumber() {
         // Stood in for, it still has every sensor the file gives it, the pump's dead control included.

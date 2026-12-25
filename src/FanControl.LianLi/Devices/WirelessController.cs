@@ -1674,12 +1674,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         }
     }
 
-    // Whether FanControl gives any of the device's fans a speed.
+    // Whether FanControl gives the device a speed.
     private bool HasSpeed(WirelessDevice device) {
         lock (_lock) {
-            return _processState.ChainTarget(device.MacText) >= 0
-                || (_sensorsByDevice.TryGetValue(device.MacText, out DeviceSensors? sensors)
-                    && sensors.Controls.Any(control => control.Kind != ControlKind.Pump && control.Duty >= 0));
+            // A driven device has its sensors (UpdateTargets); a FLEX chain's speed may be in the shared state.
+            return _sensorsByDevice[device.MacText].Controls.Any(control => control.Duty >= 0)
+                || _processState.ChainTarget(device.MacText) >= 0;
         }
     }
 

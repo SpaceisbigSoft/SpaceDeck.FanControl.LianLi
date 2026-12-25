@@ -346,4 +346,22 @@ public class ReopenScheduleTests {
         _schedule.Succeeded(answered: true);
         Assert.Same(DeviceCondition.Ok, _schedule.Condition);
     }
+
+    // The fourth quick outage in an hour that took more than one try: neither its reopen nor its end is written.
+    [Fact]
+    public void AShortOutageThatIsNotLogged_SaysNothingWhenItEndsEither() {
+        for (int outage = 0; outage < 4; outage++) {
+            _schedule.Faulted(DeviceFaultReason.WriteTimeout, "lost");
+            Assert.True(_schedule.ShouldAttempt());
+            _schedule.OpenFailed(DeviceFaultReason.OpenFailed, "refused");
+            _clock.NowMilliseconds += DoublingBackoff.DeviceFirstGapMilliseconds;
+            Assert.True(_schedule.ShouldAttempt());
+            _schedule.Opened();
+            _clock.NowMilliseconds += ReopenSchedule.HealthyAfterMilliseconds;
+            _schedule.Succeeded(answered: true);
+        }
+
+        Assert.Equal(3, _log.Messages.Count(m => m.StartsWith("  reopened ", StringComparison.Ordinal)));
+        Assert.Equal(3, _log.Messages.Count(m => m.Contains("works again", StringComparison.Ordinal)));
+    }
 }

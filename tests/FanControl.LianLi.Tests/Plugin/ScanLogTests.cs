@@ -89,4 +89,15 @@ public sealed class ScanLogTests {
         Assert.Throws<ArgumentNullException>(() => new ScanLog(null!));
         Assert.Throws<ArgumentNullException>(() => new ScanLog(_inner).Begin(null!));
     }
+
+    // A device that stopped answering is said as it happens, whatever the last scan wrote.
+    [Fact]
+    public void AFaultLine_IsNeverHeld() {
+        var log = new ScanLog(_inner);
+        log.Begin(new[] { "G0: the cooler is not answering" });
+
+        log.WriteFault("G0: the cooler is not answering");
+
+        Assert.Equal(new[] { "G0: the cooler is not answering" }, _inner.Faults);
+    }
 }

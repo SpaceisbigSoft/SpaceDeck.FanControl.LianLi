@@ -113,8 +113,10 @@ internal static class LConnectConfigurationReader {
         foreach (string folder in documents.Directories(directory)) {
             // Any user can add a folder here; one not L-Connect's is skipped without being opened, and
             // does not count towards the folders read, so planted ones cannot crowd out L-Connect's.
+            IReadOnlyList<string> settings;
             try {
                 documents.Trust(folder);
+                settings = documents.Files(folder, "*.0", MaximumFilesPerFolder + 1);
             } catch (Exception ex) when (LConnectWirelessConfiguration.IsSettingsFault(ex)) {
                 skipped(folder, ex);
                 if (ClockSpan.IsOlderThan(clock.UtcNow, startUtc, ReadBudget)) {
@@ -136,14 +138,6 @@ internal static class LConnectConfigurationReader {
 
             int files = 0;
             var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            IReadOnlyList<string> settings;
-            try {
-                settings = documents.Files(folder, "*.0", MaximumFilesPerFolder + 1);
-            } catch (Exception ex) when (LConnectWirelessConfiguration.IsSettingsFault(ex)) {
-                skipped(folder, ex);
-                continue;
-            }
-
             foreach (string file in settings) {
                 // A clock stepped back mid-read counts as no time passed (ClockSpan.IsOlderThan);
                 // the folder and file caps still bound the read.

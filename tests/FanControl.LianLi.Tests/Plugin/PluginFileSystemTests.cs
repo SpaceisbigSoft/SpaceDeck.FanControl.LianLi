@@ -92,4 +92,17 @@ public sealed class PluginFileSystemTests : IDisposable {
         Assert.All(allowed, entry => Assert.StartsWith("S-1-", entry.Key, StringComparison.Ordinal));
         Assert.NotNull(PluginFolderAccessDecision.ChangeableBy(allowed));
     }
+
+    [Fact]
+    public void IsLink_TellsALinkFromAFolder() {
+        Assert.False(_files.IsLink(_directory));
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "making a symbolic link takes a right a Windows test run may not have");
+        string link = Path.Combine(_directory, "link");
+        File.CreateSymbolicLink(link, _directory);
+        Assert.True(_files.IsLink(link));
+    }
+
+    [WindowsFact]
+    public void OwnerOf_ReadsTheFoldersOwner()
+        => Assert.StartsWith("S-1-", _files.OwnerOf(_directory), StringComparison.Ordinal);
 }

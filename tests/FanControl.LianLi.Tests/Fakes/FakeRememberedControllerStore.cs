@@ -48,9 +48,13 @@ internal sealed class FakeRememberedControllerStore : IRememberedControllerStore
     /// <summary>Whether saves fail, as a file that cannot be written does: logged, and nothing kept.</summary>
     public bool FailSaves { get; set; }
 
+    /// <summary>Given the log of each save that fails.</summary>
+    public Action<ILog>? FailedSave { get; set; }
+
     public bool Save(IReadOnlyList<StoredController> controllers, DateTime savedUtc, ILog log) {
         if (FailSaves) {
             log.Write("remembered controllers not saved: simulated failure");
+            FailedSave?.Invoke(log);
             return false;
         }
 

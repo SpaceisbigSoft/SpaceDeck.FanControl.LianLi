@@ -28,6 +28,7 @@ public sealed class ClaimedTransportTests {
         Assert.Equal(0xE021, Assert.Single(inner.VendorWrites).Key);
         Assert.Equal(new ushort[] { 0xE800 }, inner.VendorReads);
         Assert.Equal(inner.CanWrite, claimed.CanWrite);
+        Assert.Equal(1024, claimed.HandedOverLength(512));
         Assert.Equal(inner.Generation, claimed.Generation);
         inner.IsFaulted = true;
         Assert.True(claimed.IsFaulted);

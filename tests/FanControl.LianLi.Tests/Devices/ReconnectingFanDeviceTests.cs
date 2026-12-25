@@ -803,4 +803,29 @@ public class ReconnectingFanDeviceTests {
         Assert.False(working.IsDisposed);
         Assert.Contains(logger.Messages, m => m.Contains("subscriber", StringComparison.Ordinal));
     }
+
+    // Windows can refuse a thread. The next try comes when it is due, not never.
+    [Fact]
+    public void ARebuildThatGetsNoThread_IsTriedAgain() {
+        var clock = new FakeDeviceCallClock();
+        var built = new FakeFanDevice("ctl/0", "ctl/1");
+        bool refuse = true;
+        var device = new ReconnectingFanDevice(
+            0, TwoChannels, Array.Empty<FanSpeedDescriptor>(), Array.Empty<TemperatureDescriptor>(), () => built, new FakeLogger(),
+            work => {
+                if (refuse) {
+                    throw new System.Threading.ThreadStateException("no thread");
+                }
+
+                work();
+            },
+            clock);
+
+        Assert.Throws<System.Threading.ThreadStateException>(() => device.ApplyPending());
+        refuse = false;
+        clock.NowMilliseconds += DoublingBackoff.DeviceMaximumGapMilliseconds;
+        device.ApplyPending();
+
+        Assert.True(device.IsConnected);
+    }
 }

@@ -42,6 +42,8 @@ internal sealed class FakeWirelessDongle : IDeviceTransport {
 
     public bool CanWrite => true;
 
+    public int HandedOverLength(int reportLength) => reportLength;
+
     public void Write(byte[] report) {
         if (ReopenPending) {
             throw new DeviceReopenPendingException("simulated refused write");

@@ -369,6 +369,20 @@ public class WinUsbControlTransportTests {
         Assert.Throws<NotSupportedException>(() => transport.SetFeature(new byte[] { 1 }));
         Assert.Throws<NotSupportedException>(() => transport.GetInputReport(0, 65));
         Assert.Throws<NotSupportedException>(() => transport.Read(64));
+        Assert.Throws<NotSupportedException>(() => transport.ReadIfAnswered(64, 10));
+        Assert.Equal(64, transport.HandedOverLength(64));
+    }
+
+    [Fact]
+    public void ItsConditionAndRetry_AreItsSchedules() {
+        using WinUsbControlTransport transport = Open();
+        Assert.Same(DeviceCondition.Ok, transport.Condition);
+
+        Fault(transport);
+        Assert.Equal(DeviceHealth.Recovering, transport.Condition.Health);
+        transport.RetrySoon();
+        _ = transport.VendorRead(0x81, 0xE800, 2);
+        Assert.False(transport.IsFaulted);
     }
 
     [Fact]

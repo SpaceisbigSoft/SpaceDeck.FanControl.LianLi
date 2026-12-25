@@ -1115,6 +1115,7 @@ public sealed class PluginRuntimeTests {
             clock.Advance(PluginRuntime.SaveWhileRunningInterval);
             runtime.PersistIfDue(owner, log);
             runtime.PersistIfDue(owner, log);
+            store.FailedSave = failedLog => failedLog.WriteFault("about a later failure"); // as quiet as the line itself
         }
 
         store.FailSaves = false;

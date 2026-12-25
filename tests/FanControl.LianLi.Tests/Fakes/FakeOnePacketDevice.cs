@@ -59,6 +59,8 @@ internal sealed class FakeOnePacketDevice : IDeviceTransport {
         }
     }
 
+    public int HandedOverLength(int reportLength) => reportLength;
+
     public byte[] Read(int length) {
         Reads++;
         if (_replyLate) {

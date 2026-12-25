@@ -83,12 +83,19 @@ internal sealed class FakePluginFileSystem : IPluginFileSystem {
 
     public IReadOnlyList<KeyValuePair<string, int>> AllowedAccessOf(string directory) {
         AccessReads++;
+        if (Unreadable.Contains(directory)) {
+            throw new IOException("Access is denied.");
+        }
+
         if (AccessFailure != null) {
             throw AccessFailure;
         }
 
         return AllowedAccess;
     }
+
+    /// <summary>The folders whose access list Windows will not give.</summary>
+    public HashSet<string> Unreadable { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The paths that are links.</summary>
     public HashSet<string> Links { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

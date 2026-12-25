@@ -840,6 +840,7 @@ public class PluginCopyGuardTests {
     [InlineData("folder link", "is a link to another folder")]
     [InlineData("folder owner", "is owned by S-1-5-21-1-2-3-1001, not by administrators")]
     [InlineData("file link", "it is a link to another file")]
+    [InlineData("folder unreadable", "Windows would not say who can change its folder: Access is denied.")]
     public void ALinkOrAForeignFolderOnTheWayToTheFile_LeavesItInPlace(string what, string reason) {
         string folder = Path.Combine(Plugins, "LianLi");
         string other = Path.Combine(folder, "FanControl.LianLi.dll");
@@ -852,6 +853,9 @@ public class PluginCopyGuardTests {
                 break;
             case "folder owner":
                 _files.Owners[folder] = "S-1-5-21-1-2-3-1001";
+                break;
+            case "folder unreadable":
+                _files.Unreadable.Add(folder);
                 break;
             default:
                 _files.Links.Add(other);

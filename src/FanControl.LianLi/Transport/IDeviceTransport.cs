@@ -54,6 +54,13 @@ internal interface IDeviceTransport : IDisposable {
     void Write(byte[] report);
 
     /// <summary>
+    /// How many bytes <see cref="Write"/> hands Windows for a report of <paramref name="reportLength"/>
+    /// bytes: a HID write is always as long as the interface's longest output report. For the log; what
+    /// then goes over the wire is the driver's affair.
+    /// </summary>
+    int HandedOverLength(int reportLength);
+
+    /// <summary>
     /// Send a raw HID feature report (SET_REPORT(Feature) / <c>HidD_SetFeature</c>). This is the Uni
     /// family's whole control path: set-speed, manual-mode, the RPM primer, and ARGB sync are all
     /// feature reports, as are the lighting effect, fan-quantity, and frame-latch commands - only

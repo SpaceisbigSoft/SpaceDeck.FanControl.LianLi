@@ -164,8 +164,8 @@ internal sealed class FakeHidApi : IHidApi {
     }
 
     public IHidTransfer BeginWrite(SafeHandle stream, byte[] report) {
-        Record(string.Format(CultureInfo.InvariantCulture, "WriteFile {0} {1}", stream, report.Length));
         Written.Add((byte[])report.Clone());
+        Record(string.Format(CultureInfo.InvariantCulture, "WriteFile {0} {1}", stream, report.Length));
         return Begin(report.Length, null);
     }
 

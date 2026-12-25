@@ -137,8 +137,8 @@ since it follows the motherboard's header. The plugin goes on trying the cooler,
   `transfer-failed`, `open-failed`, `not-found` or `no-reply`. A collector that does not know the line ignores it.
 - **In the log.** The first error, the first reopen, one line when the cooler is taken as not answering (with the
   first error, the last good transfer, and the last screen frame's size and write time), a summary after ten minutes,
-  after an hour and then hourly, and one line when it is back. The lines that say it stopped and that it is back are
-  also kept in `plugin-faults.log` beside `plugin.log` (256 KB, and one previous file), which the ordinary log's
+  after an hour and then hourly, and one line when it is back. The lines that say it stopped and that it is back, and
+  the one that says where a screen frame broke off, are also kept in `plugin-faults.log` beside `plugin.log` (256 KB, and one previous file), which the ordinary log's
   rotation does not reach.
 - **How it is plugged in matters.** See "The cooler's screen freezes" in `docs/troubleshooting.md`.
 - **The wireless dongles** are tried the same way. Unlike a cooler they do get reset, as L-Connect does it: a
@@ -172,7 +172,7 @@ are a JPEG's.
 - **How a frame reaches the screen.** The client puts the frame in the cooler's slot (`CoolerHandoff`, one per cooler
   for the life of the process): a newer frame replaces the one waiting, nothing queues, and one that has waited five
   seconds is dropped. Handing it over wakes that cooler's loop alone, which sends it after the duties and before the
-  status poll, as 0x0E SendJpeg in 1024-byte B packets of 1013 payload bytes each (`Galahad2ScreenEncoder`), at most
+  status poll, as 0x0E SendJpeg in 512-byte C packets (report 0x03) of 501 payload bytes each (`Galahad2ScreenEncoder`), at most
   one a tick and never twice. The frames a cooler is sent are rationed by a token bucket of 3, refilled at thirty a
   second (on the injected clock; a clock that steps back fills it): a frame with a token goes out at once, so frames
   at up to thirty a second that come a timer tick early or late are all sent, and one without a token waits for a
@@ -185,6 +185,22 @@ are a JPEG's.
   woken; that holds for the poll only, since the cooler gets a status request behind every frame as well. A frame is
   never the write that reopens a cooler that is off the bus: it waits (and expires) instead. While the cooler
   does not answer, frames are dropped as they come.
+- **Small packets, on trial (2.0.184).** Up to 2.0.183 frames went out as 1024-byte B packets (report 0x02). The dev PC's
+  cooler hung on USB five times on 2026-12-24, the fifth time with the wait below in place, and the times in the log
+  suggest that a packet in the middle of a frame fails. C packets have the same header; other programs use them on
+  firmware 1.5 and up (lian-li-linux for H.264, CaseHUD for JPEGs, untested there). The plugin builds 512-byte reports,
+  but hands Windows 1024 bytes for each, padded with zeros, because a HID write is always as long as the interface's
+  longest output report; how many bytes then go over the wire has not been measured. When a frame breaks off,
+  `plugin.log` and `plugin-faults.log` say at which packet, after how many ms and with which Windows error, how long
+  after the frame before and the last status answer, how much went out since the last failure, how many frames since
+  the plugin started, and the plugin's version. When it is the status request right behind a frame that fails, they say
+  that instead. The ring's direct look (0x14) stays in B packets.
+- **A cooler that refuses frames.** A frame that fails costs the handle the readings come through. So the next frame
+  waits until the cooler has answered its status, and after three failed frames in a row (with no ten good seconds in
+  between), each with the status answered after it, no more are sent: the coolant, pump and fan readings and the duties go
+  on, and the cooler keeps the last picture it got. One frame is tried again after ten minutes and then an hour after each try
+  that failed, and frames start afresh with the plugin. It is logged once, in both logs, and so is the end of it. A cooler
+  that answers no status either has hung, and is handled as in "A cooler that stops answering".
 - **Waiting for the cooler.** The cooler sends nothing back for a frame (listened to on the dev PC, `0x7395` firmware
   1.6, 2026-12-24: 40 seconds of frames, status replies only), though lian-li-linux and CaseHUD read for an answer. So
   behind each frame the plugin sends the status request (0x81), which the cooler does answer, and waits up to 100 ms
@@ -207,7 +223,7 @@ are a JPEG's.
   1.6: five minutes and more), so when SpaceDeck stops drawing - or FanControl, the plugin or the collector stops -
   old readings may stay on the screen until something else draws there or the cooler loses power. A
   frame write that fails costs only that frame (the next complete one puts the screen right) and is logged once until
-  one is sent again; it never touches the duties or the status poll. A frame that took more than 1 s (cut, or whole
+  one is sent again; the duties and the status poll go on once the handle is reopened. A frame that took more than 1 s (cut, or whole
   but slow on its last packet) stops frames for 15 s, while the last picture stays, logged once until one is sent: `G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the
   rest of it was dropped and no frames are sent for 15 s (logged once until one is sent)`. Commands that could change the cooler for good
   (0x0F upload, 0x8E reset, 0x0D streaming, 0x0C test mode) are never sent.

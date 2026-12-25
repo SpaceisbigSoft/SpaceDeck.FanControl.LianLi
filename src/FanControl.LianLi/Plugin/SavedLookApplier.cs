@@ -46,18 +46,19 @@ internal sealed class SavedLookApplier {
         try {
             int skippedFiles = 0;
             IReadOnlyList<LConnectControllerConfiguration> configurations = Array.Empty<LConnectControllerConfiguration>();
+            Action<string, Exception> skipped = (file, ex) => {
+                if (++skippedFiles <= MaximumSkippedLines) {
+                    _log.Write(string.Format(
+                        CultureInfo.InvariantCulture, "Lighting: saved setting unusable, skipped ({0}): {1}: {2}", file, ex.GetType().Name, ex.Message));
+                }
+            };
             _lConnect.Documents.Bounded(
                 "the L-Connect lighting read",
                 documents => configurations = LConnectConfigurationReader.Read(
                     _lConnect.DeviceDirectory,
                     documents,
                     _clock,
-                    (file, ex) => {
-                        if (++skippedFiles <= MaximumSkippedLines) {
-                            _log.Write(string.Format(
-                                CultureInfo.InvariantCulture, "Lighting: saved setting unusable, skipped ({0}): {1}: {2}", file, ex.GetType().Name, ex.Message));
-                        }
-                    },
+                    skipped,
                     reason => _log.Write("Lighting: " + reason)));
             if (skippedFiles > MaximumSkippedLines) {
                 _log.Write(string.Format(
