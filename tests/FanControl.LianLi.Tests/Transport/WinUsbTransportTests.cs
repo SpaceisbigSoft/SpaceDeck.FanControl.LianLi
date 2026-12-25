@@ -176,6 +176,14 @@ public class WinUsbTransportTests {
     }
 
     [Fact]
+    public void VendorControlTransfers_AreNotSupported() {
+        using WinUsbTransport transport = Open();
+
+        Assert.Throws<NotSupportedException>(() => transport.VendorWrite(0x80, 0xE021, new byte[] { 0x31, 0xF0 }));
+        Assert.Throws<NotSupportedException>(() => transport.VendorRead(0x81, 0xE800, 2));
+    }
+
+    [Fact]
     public void Write_FlushesTheInPipe_ThenWritesThePacketOut_UnderTheWriteBound() {
         using WinUsbTransport transport = Open();
         byte[] packet = Packet(0x10);
@@ -893,5 +901,26 @@ public class WinUsbTransportTests {
         Assert.Throws<IOException>(() => transport.Write(Packet(1)));
 
         Assert.Single(_log.Messages, m => m.Contains("close of " + Path + " timed out", StringComparison.Ordinal));
+    }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A dongle that opens but fails its first write every time, offered a write a second for a day, is
+    // one outage: its first reopen, the line that it does not answer, and a summary now and then.
+    [Fact]
+    public void LogVolume_ADongleThatReopensAndFailsAgain_AllDay_IsOneOutage() {
+        using WinUsbTransport transport = Open();
+        for (int second = 0; second < LongRun.Day; second++) {
+            _clock.NowMilliseconds += 1000;
+            if (_api.WriteResults.Count == 0) {
+                _api.WriteResults.Enqueue((false, 0, 31));
+            }
+
+            Assert.ThrowsAny<IOException>(() => transport.Write(Packet(1)));
+        }
+
+        Assert.Single(_log.Messages, m => m.StartsWith("  reopened ", StringComparison.Ordinal));
+        Assert.Single(_log.Faults);
+        Assert.Equal(26, _log.Messages.Count);
     }
 }

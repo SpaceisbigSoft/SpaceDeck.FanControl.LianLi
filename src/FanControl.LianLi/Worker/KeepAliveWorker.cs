@@ -18,12 +18,13 @@ namespace FanControl.LianLi.Worker;
 /// </summary>
 internal sealed class KeepAliveWorker : IDisposable {
     // The controllers' own timing: RPM once a second, the keepalive re-assert every 15 s.
-    private const int DefaultTickIntervalMs = 1000;
+    internal const int DefaultTickIntervalMs = 1000;
 
     // How long Dispose waits for every loop to finish, together. FanControl waits for Close.
     private const int JoinTimeoutMs = 2000;
 
     private readonly ControllerLoop[] _loops;
+    private readonly ILog _log;
     private int _disposed;
 
     public KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log)
@@ -31,7 +32,17 @@ internal sealed class KeepAliveWorker : IDisposable {
     }
 
     /// <summary>A worker ticking every <paramref name="tickIntervalMs"/>; a test lengthens it to see a wake alone.</summary>
-    internal KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log, int tickIntervalMs) {
+    internal KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log, int tickIntervalMs)
+        : this(controllers, log, tickIntervalMs, new SystemClock()) {
+    }
+
+    /// <summary>
+    /// A worker ticking every <paramref name="tickIntervalMs"/>, whose loops time their failure lines
+    /// by <paramref name="clock"/> (see <see cref="ControllerLoop"/>); a test passes a fake one. The
+    /// count of each loop's outages in the hour is kept in <paramref name="budgets"/>, the process's,
+    /// so a refresh does not start it afresh; null keeps them to each loop.
+    /// </summary>
+    internal KeepAliveWorker(IReadOnlyList<IFanDevice> controllers, ILog log, int tickIntervalMs, IClock clock, LogBudgets? budgets = null) {
         if (controllers is null) {
             throw new ArgumentNullException(nameof(controllers));
         }
@@ -44,9 +55,14 @@ internal sealed class KeepAliveWorker : IDisposable {
             throw new ArgumentOutOfRangeException(nameof(tickIntervalMs));
         }
 
+        if (clock is null) {
+            throw new ArgumentNullException(nameof(clock));
+        }
+
+        _log = log;
         _loops = new ControllerLoop[controllers.Count];
         for (int i = 0; i < controllers.Count; i++) {
-            _loops[i] = new ControllerLoop(i, controllers[i], log, tickIntervalMs);
+            _loops[i] = new ControllerLoop(i, controllers[i], log, tickIntervalMs, clock, budgets);
         }
     }
 
@@ -63,6 +79,12 @@ internal sealed class KeepAliveWorker : IDisposable {
             loop.Tick();
         }
     }
+
+    /// <summary>
+    /// Whether the controller at <paramref name="index"/>, in the order the worker was given them,
+    /// answered its last poll (<see cref="ControllerLoop.IsAnswering"/>).
+    /// </summary>
+    public bool IsAnswering(int index) => _loops[index].IsAnswering;
 
     /// <summary>
     /// Tick every controller now instead of at its next interval, because a target changed. Safe
@@ -88,7 +110,16 @@ internal sealed class KeepAliveWorker : IDisposable {
         }
     }
 
-    public void Dispose() {
+    public void Dispose() => Stop(null);
+
+    /// <summary>
+    /// Stop every loop as <see cref="Dispose"/> does, then run <paramref name="whenStopped"/>, if
+    /// given, once every loop has stopped and released its controller: before this returns when they
+    /// all stop within the bounded wait, and on the stop's own thread when the last of them does
+    /// otherwise, however long its device call takes. Only the first call to this or
+    /// <see cref="Dispose"/> stops anything.
+    /// </summary>
+    public void Stop(Action? whenStopped) {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) {
             return;
         }
@@ -105,6 +136,8 @@ internal sealed class KeepAliveWorker : IDisposable {
             foreach (ControllerLoop loop in _loops) {
                 _ = loop.Join(Timeout.Infinite);
             }
+
+            RunWhenStopped(whenStopped);
         }) {
             IsBackground = true,
             Name = "LianLiWorkerStop",
@@ -117,5 +150,22 @@ internal sealed class KeepAliveWorker : IDisposable {
                 }
             }
         }
+    }
+
+    // Runs on the stop's own thread, where an exception that escaped would end FanControl's process.
+    private void RunWhenStopped(Action? whenStopped) {
+        if (whenStopped is null) {
+            return;
+        }
+
+        try {
+            whenStopped();
+        }
+#pragma warning disable CA1031 // resilience: this runs on a thread of the plugin's own, where an escaping exception ends FanControl's process
+        catch (Exception ex) {
+            // A bug in the plugin, which only the stack trace can place; written once, as the stop is.
+            _log.Write("after the controllers stopped: " + ex.ToString());
+        }
+#pragma warning restore CA1031
     }
 }

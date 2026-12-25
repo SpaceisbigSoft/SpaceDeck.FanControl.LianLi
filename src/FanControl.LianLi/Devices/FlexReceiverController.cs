@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
@@ -14,8 +15,14 @@ namespace FanControl.LianLi.Devices;
 /// wired controllers drive it (<c>docs/protocol.md</c>, "The FLEX receivers over USB"): the status
 /// record read once a second for the fan count and each fan's RPM, and one speed command for the
 /// whole chain whenever its duty changes or is due its re-send. Each command is written and its
-/// one-packet reply read, and a reply that does not echo the command is refused rather than
-/// parsed, which L-Connect does not check.
+/// one-packet reply read, and once a reply was missed or read out of turn the pipe is read empty
+/// before the next command (<see cref="StaleReplyDrain"/>). A status reply too short for the record or naming no address is refused,
+/// as L-Connect 2.2.1 refuses it; one that does not echo the command is taken, as 2.2.1 takes it,
+/// and said once, except that once the address is known one naming another is taken only when the
+/// next read names it too. A chain whose status puts it on receiver slot
+/// <see cref="WirelessProtocol.SyncReceiverType"/>, the slot L-Connect 2.2.1's ARGB sync box gives a
+/// chain it holds, is still sent its speed, as v1.1.47 sent it: L-Connect sends it none only while
+/// the box it names is connected, which the plugin cannot see, so the slot is only logged.
 ///
 /// <para>The receiver is the same device the L-Wireless list carries, and its RF address, read
 /// from the status reply, is its identity in both modes; so every sensor id is the one the
@@ -62,9 +69,43 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     private bool _resendAfterReconnect;
     private WirelessDeviceRecord _lastStatus;
 
+    // Whether the last status put the chain on the ARGB sync box's slot when the worker last
+    // looked, so the change is logged once each way. Worker-thread only.
+    private bool _noticedSyncBox;
+
     // Whether the chain was the radio's when the worker last looked, so a change of hands is
     // noticed once and reported; never what a write is decided on. Worker-thread only.
     private bool _noticedBound;
+
+    // Whose the chain was when the plugin was last told (Changed), and when what the worker noticed
+    // last changed. A change of hands is told at once when what was told last had held for
+    // OwnershipSettles, or when it is among the first three quick changes in an hour
+    // (_quickReports), and otherwise only once the new hands have held that long, so a chain whose
+    // record names this master on one read and another on the next (two kits in range, a damaged
+    // record) is told a few times, not every second, and asks FanControl for no refresh per flip.
+    // Worker-thread only, after SettleOwnership.
+    private bool _reportedBound;
+
+    // Long ago until the first change: the hands settled at the build are taken as held.
+    private DateTime _noticedUtc = DateTime.MinValue;
+
+    // Whether the hands the chain last left were the ones last told, held for OwnershipSettles.
+    private bool _leftSettled;
+    private readonly RepeatWindow _quickReports;
+
+    // Longer than a refresh takes, and far shorter than a real change of hands is apart.
+    private static readonly TimeSpan OwnershipSettles = TimeSpan.FromMinutes(1);
+
+    // The lines saying the chain is the radio's, or on the ARGB sync box's slot, and the line saying
+    // it no longer is. Neither is a failure: an owner whose kit drives the chain, or who has the box,
+    // lives in that state for weeks, so they are not RunLog runs, which would sum a fourth build in an
+    // hour up as "still failing" every hour. Each pair is written for the first three times in an
+    // hour the state is entered (the budgets are the process's, so the builds a refresh makes count
+    // too), the line leaving it only when the line entering it was written, and nothing after that.
+    private readonly RepeatWindow _radioLines;
+    private readonly RepeatWindow _syncBoxLines;
+    private bool _radioLineWritten;
+    private bool _syncBoxLineWritten;
 
     // The transport generation under which the status last named _mac. A newer one means the
     // transport lost its handle to the device and its next transfer reopens the path, so whatever
@@ -76,13 +117,43 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     private volatile bool _anotherReceiver;
     private readonly ReconnectReplay _reconnectReplay;
 
+    // Whether a reconnect is among the first three in an hour, and so logged with the re-send that follows it.
+    private readonly RepeatWindow _reconnects;
+
+    // A reply that comes late stays in the receiver's IN endpoint and would be read as the next
+    // command's; once one is missed or read out of turn, the next exchange drains the pipe first.
+    private readonly StaleReplyDrain _drain;
+
+    // The runs of drains that found replies left over, logged under the Log Volume rule.
+    private readonly RunLog _runs;
+
+    // Set once the build has identified the receiver: a drain during the build is not logged, since a
+    // build that fails is retried as a new controller and one that succeeds says how many attempts it took.
+    private bool _identified;
+
+    // The status is asked for this many times at the build, a drain before each after a slip, so one
+    // late or stray reply does not leave the receiver unbuilt until FanControl's next refresh. L-Connect
+    // asks again on its receiver timer, every round, until a status is valid (SetStatus: "wait for the
+    // next round").
+    private const int BuildStatusAttempts = 3;
+
+    // RunLog key of a drain that found replies left over from earlier commands.
+    private const string ReplyOrderKey = "reply order";
+
     /// <summary>
-    /// Take ownership of the receiver and read its status once for its address and fan count.
-    /// Throws when the receiver does not answer, or answers with something other than its status.
+    /// Take ownership of the receiver and read its status for its address and fan count, asking up
+    /// to three times. Throws when the receiver does not answer, or answers with something other than
+    /// its status, at all three.
     /// The chain gets no sensors until <see cref="SettleOwnership"/> says it is driven here.
     /// </summary>
     public FlexReceiverController(
-        int index, IDeviceTransport transport, FlexReceiverFamily family, IClock clock, ILog log, WirelessProcessState processState) {
+        int index,
+        IDeviceTransport transport,
+        FlexReceiverFamily family,
+        IClock clock,
+        ILog log,
+        WirelessProcessState processState,
+        LogBudgets? budgets = null) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _family = family;
@@ -90,14 +161,56 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _processState = processState ?? throw new ArgumentNullException(nameof(processState));
         _reconnectReplay = new ReconnectReplay(_clock);
+        string owner = "F" + index.ToString(CultureInfo.InvariantCulture);
+        _reconnects = LogBudgets.WindowOf(budgets, owner + " reconnects", _clock);
+        _drain = new StaleReplyDrain(_transport, FlexReceiverProtocol.PacketLength);
+        _runs = new RunLog(owner, _log, _clock, budgets);
+        _quickReports = LogBudgets.WindowOf(budgets, owner + " quick changes of hands", _clock);
+        _radioLines = LogBudgets.WindowOf(budgets, owner + " radio lines", _clock);
+        _syncBoxLines = LogBudgets.WindowOf(budgets, owner + " sync box lines", _clock);
 
-        WirelessDeviceRecord status = ReadStatus();
+        // A build past the third of this receiver in an hour, which only a FanControl refreshing again
+        // and again makes, sends its first speed without a line, as if it had been logged already.
+        if (!LogBudgets.WindowOf(budgets, owner + " builds", _clock).IsLogged()) {
+            _loggedDuty = 0;
+        }
+
+        WirelessDeviceRecord status;
+        byte[] reply;
+        string? firstFailure = null;
+        int attempt = 1;
+        while (true) {
+            try {
+                status = ReadStatus(null, out reply);
+                break;
+            } catch (IOException ex) when (attempt < BuildStatusAttempts && !_transport.IsFaulted) {
+                // Asked again, after a drain when the failure was a slip; the last attempt's failure fails
+                // the build, and so does one that lost the handle, which the transport reopens on its backoff.
+                firstFailure ??= ex.Message;
+                attempt++;
+            }
+        }
+
         _mac = status.Mac;
         MacText = status.MacText;
         _label = "Lian Li " + FlexReceiverProtocol.ProductName(family) + " USB " + MacText.Substring(MacText.Length - 6);
         _fanCount = status.FanCount;
         _lastStatus = status;
         _identifiedGeneration = _transport.Generation;
+        _identified = true;
+        if (firstFailure != null) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "F{0}:{1} answered the status request at attempt {2} of {3}; the first failed: {4}",
+                _index,
+                MacText,
+                attempt,
+                BuildStatusAttempts,
+                firstFailure));
+        }
+
+        NoteFirstStatus(reply);
+        NoteNotEchoed(reply);
     }
 
     /// <summary>
@@ -126,9 +239,9 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     public bool IsLeftToWireless => _processState.IsBoundToMaster(MacText);
 
     /// <summary>
-    /// Whether a speed may go to the chain over USB at this moment: the device on the path has
+    /// Whether the chain's sensors are this controller's at this moment: the device on the path has
     /// answered as this receiver since the transport last opened it, and the radio does not have
-    /// the chain.
+    /// the chain. A speed goes out only then.
     /// </summary>
     public bool IsDrivingChain
         => !_anotherReceiver && Volatile.Read(ref _identifiedGeneration) == _transport.Generation && !IsLeftToWireless;
@@ -200,8 +313,9 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     public void SettleOwnership() {
         bool bound = IsLeftToWireless;
         _noticedBound = bound;
+        _reportedBound = bound;
         if (bound) {
-            _log.Write(string.Format(
+            EnterState(_radioLines, ref _radioLineWritten, string.Format(
                 CultureInfo.InvariantCulture,
                 "F{0}:{1} is bound to the L-Wireless controller's master, which drives it; left to the radio, with no sensors of its own",
                 _index,
@@ -211,6 +325,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
 
         _ = EnsureSensors();
         Publish(_lastStatus);
+        NoticeSyncBox(_lastStatus);
     }
 
     // ---------- FanControl-thread methods (no I/O) ----------
@@ -251,9 +366,14 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
 
         // After the handle was lost the device on the path is identified before anything is sent
         // to it (the status request is what reopens the path); a failed read throws to the worker's
-        // catch and is tried again next tick.
-        if (_transport.Generation != _identifiedGeneration && !TryReadStatus(out _)) {
-            return;
+        // catch and is tried again next tick. Its status is the chain's from now, so the speed sent
+        // straight after is built from the fan types and count it reports.
+        if (_transport.Generation != _identifiedGeneration) {
+            if (!TryReadStatus(out WirelessDeviceRecord reopened)) {
+                return;
+            }
+
+            TakeStatus(reopened);
         }
 
         // Registered work still owed after the reconnect (it reported failure then) is tried again
@@ -261,7 +381,8 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
         _reconnectReplay.Apply();
 
         // The decision, from the shared state now: the radio's chain gets nothing over USB, and the
-        // duty is the one the host last commanded for the chain, whichever controller it told.
+        // duty is the one the host last commanded for the chain, whichever controller it told. A
+        // chain on the sync box's slot still gets its speed (NoticeSyncBox says why).
         if (IsLeftToWireless) {
             return;
         }
@@ -284,15 +405,24 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
             return;
         }
 
-        byte[] command = FlexReceiverProtocol.EncodeSpeed(_family, target, fanCount);
+        // The last status record's per-slot fan types decide a stopped SL-INF FLEX LCD fan's byte.
+        byte[] command = FlexReceiverProtocol.EncodeSpeed(_family, target, fanCount, _lastStatus.FanTypes);
         byte[] reply = Exchange(command);
+        // The exception's text is fixed, since the worker's fault log writes every new one and a
+        // refused speed is sent again every tick: a reply's changing bytes in it would write a line a
+        // tick. The bytes are said once for the process instead.
         if (!FlexReceiverProtocol.IsSpeedAccepted(reply)) {
-            throw new IOException(string.Format(
-                CultureInfo.InvariantCulture,
-                "{0} refused the speed write: reply {1:x2} {2:x2}",
-                MacText,
-                reply[0],
-                reply[1]));
+            if (_processState.NoteOnce("flex speed refused " + MacText)) {
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "F{0}:{1} refused a speed write with reply {2:x2} {3:x2} (said once)",
+                    _index,
+                    MacText,
+                    reply[0],
+                    reply[1]));
+            }
+
+            throw new IOException(MacText + " refused the speed write");
         }
 
         DateTime writtenAt = _clock.UtcNow;
@@ -307,9 +437,10 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
             _resendAfterReconnect = false;
         }
 
-        // Only the first speed is logged, with what was sent for it, and the one re-send that follows a
-        // reconnect, since that is the receiver being driven again. Each later change and the keepalive
-        // re-send are not: a curve moves the speed hundreds of times a day.
+        // Only the first speed is logged, with every slot's byte sent for it (an SL-INF FLEX LCD chain
+        // at 0% sends its screen fans and plain fans different bytes), and the one re-send that follows
+        // a reconnect, since that is the receiver being driven again. Each later change and the
+        // keepalive re-send are not: a curve moves the speed hundreds of times a day.
         if (first) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -317,7 +448,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
                 _index,
                 MacText,
                 target,
-                command[1],
+                string.Join(", ", command.Skip(1).Take(Math.Max(1, fanCount)).Select(b => b.ToString(CultureInfo.InvariantCulture))),
                 Math.Max(1, fanCount)));
         } else if (afterReconnect) {
             _log.Write(string.Format(CultureInfo.InvariantCulture, "F{0}:{1} duty re-sent after the reconnect", _index, MacText));
@@ -337,26 +468,25 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     /// and notice the chain changing hands with the wireless controller.
     /// </summary>
     public PollOutcome PollRpm() {
+        _runs.SumUpIfDue();
         if (_anotherReceiver || !TryReadStatus(out WirelessDeviceRecord status)) {
             return PollOutcome.Skipped;
         }
 
-        _lastStatus = status;
-        lock (_lock) {
-            _fanCount = status.FanCount;
-        }
-
+        TakeStatus(status);
         bool bound = IsLeftToWireless;
         FlexReceiverChange? change = null;
         if (bound != _noticedBound) {
+            DateTime now = _clock.UtcNow;
+            _leftSettled = _noticedBound == _reportedBound && ClockSpan.Since(now, _noticedUtc) >= OwnershipSettles;
             _noticedBound = bound;
+            _noticedUtc = now;
             if (bound) {
-                _log.Write(string.Format(
+                EnterState(_radioLines, ref _radioLineWritten, string.Format(
                     CultureInfo.InvariantCulture,
                     "F{0}:{1} is now bound to the L-Wireless controller's master, which drives it; nothing more is sent over USB",
                     _index,
                     MacText));
-                change = FlexReceiverChange.TakenByRadio;
             } else {
                 // Back from the radio: whatever the receiver holds now is the radio's or the
                 // motherboard's, so the duty goes out on the next tick whether or not it changed.
@@ -364,20 +494,27 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
                     _lastWritten = -2;
                 }
 
-                _log.Write(string.Format(
+                LeaveState(ref _radioLineWritten, string.Format(
                     CultureInfo.InvariantCulture,
                     "F{0}:{1} is no longer bound to the L-Wireless controller's master; driven over USB",
                     _index,
                     MacText));
                 _ = EnsureSensors();
-                change = FlexReceiverChange.ReleasedByRadio;
             }
         } else if (!bound && EnsureSensors()) {
             change = FlexReceiverChange.FanReported;
         }
 
+        if (OwnershipToReport(bound)) {
+            change = bound ? FlexReceiverChange.TakenByRadio : FlexReceiverChange.ReleasedByRadio;
+        }
+
         // After the sensors, so a reading added for a fan just reported carries this poll's value.
         Publish(status);
+        if (!bound) {
+            NoticeSyncBox(status);
+        }
+
         if (change is FlexReceiverChange noticed) {
             Changed?.Invoke(this, noticed);
         }
@@ -386,6 +523,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     }
 
     public void Dispose() {
+        _runs.Flush();
         _transport.Dispose();
     }
 
@@ -396,24 +534,197 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     private string FanName(int slot) => _label + " Fan " + (slot + 1).ToString(CultureInfo.InvariantCulture) + " RPM";
 
     // Every command is answered with one packet, which is read and returned so it is never left in
-    // the pipe to be read as the next request's reply (SendAndRead reads after every write).
+    // the pipe to be read as the next request's reply (SendAndRead reads after every write). A reply
+    // that did not come, or that echoes the other command, is a slip: the reply it stands for may
+    // still be in the pipe, so the next exchange drains it first (StaleReplyDrain).
     private byte[] Exchange(byte[] command) {
-        _transport.Write(command);
-        return _transport.Read(FlexReceiverProtocol.PacketLength);
-    }
-
-    // The status record, refused unless it echoes the command: a reply that is another command's
-    // is not a status. The address is checked by TryReadStatus, once there is one to check against.
-    private WirelessDeviceRecord ReadStatus() {
-        byte[] reply = Exchange(FlexReceiverProtocol.EncodeStatusRequest());
-        WirelessDeviceRecord? status = FlexReceiverProtocol.DecodeStatus(reply);
-        if (status is null) {
-            throw new IOException(string.Format(
-                CultureInfo.InvariantCulture, "the receiver answered the status request with {0:x2}, not its status", reply[0]));
+        int? drained = _drain.DrainIfSlipped();
+        if (drained > 0 && _identified) {
+            _runs.Failed(ReplyOrderKey, "replies left over", string.Format(
+                CultureInfo.InvariantCulture,
+                "F{0}:{1}: {2} reply packet(s) left over from earlier commands were drained from the receiver's pipe, as L-Connect drains it after every reply",
+                _index,
+                MacText,
+                drained));
         }
 
-        return status;
+        _transport.Write(command);
+        byte[] reply;
+        try {
+            reply = _transport.Read(FlexReceiverProtocol.PacketLength);
+        } catch (DeviceReplyMissingException) {
+            _drain.Slipped();
+            throw;
+        }
+
+        if (FlexReceiverProtocol.IsOtherCommandsReply(command, reply)) {
+            _drain.Slipped();
+        } else if (_runs.IsFailing(ReplyOrderKey)) {
+            _runs.Recovered(ReplyOrderKey, string.Format(
+                CultureInfo.InvariantCulture, "F{0}:{1}: the receiver's replies are in turn again", _index, MacText));
+        }
+
+        return reply;
     }
+
+    // The receiver's first status reply whole, once per process for each receiver, so the first
+    // owner's log holds the bytes the record is decoded from.
+    private void NoteFirstStatus(byte[] reply) {
+        if (_processState.NoteOnce("flex status " + MacText)) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture, "F{0}:{1} status reply: {2}", _index, MacText, Hex(reply)));
+        }
+    }
+
+    // The status record, refused when it is too short or names no address, as
+    // UsbRecevierController.StatusFailReason refuses it. One that does not echo the command is taken,
+    // as SetStatus takes it; the caller says so once (NoteNotEchoed). The one safety the plugin adds
+    // is against a stray packet: a non-echo reply at the build, when no address is known yet, or one
+    // naming another address than the one held, has the status asked for again at once, and is taken
+    // (as the receiver's identity, or for TryReadStatus to find another receiver on the path) only
+    // when that reply names the same address; otherwise this read is refused, and the build fails
+    // and is retried, or the tick's read is tried again next tick.
+    // An echoing reply naming another address is taken as it is. The refusals' messages are fixed
+    // text, since the worker's fault log writes every new message: a reply's changing bytes in them
+    // would write a line a tick. The bytes of the first refused reply are logged once instead.
+    private WirelessDeviceRecord ReadStatus(byte[]? knownMac, out byte[] reply) {
+        reply = Exchange(FlexReceiverProtocol.EncodeStatusRequest());
+        WirelessDeviceRecord? status = FlexReceiverProtocol.DecodeStatus(reply);
+        if (status is null) {
+            throw Refused("the receiver answered the status request with no address, not its status", reply, knownMac);
+        }
+
+        if (FlexReceiverProtocol.IsStatusEcho(reply) || (knownMac != null && SameBytes(status.Mac, knownMac))) {
+            return status;
+        }
+
+        byte[] again = Exchange(FlexReceiverProtocol.EncodeStatusRequest());
+        WirelessDeviceRecord? confirmed = FlexReceiverProtocol.DecodeStatus(again);
+        if (confirmed is null || !SameBytes(confirmed.Mac, status.Mac)) {
+            throw Refused(
+                knownMac is null
+                    ? "the receiver answered the status request without its echo, and did not name the same receiver again; not taken as its status"
+                    : "the receiver answered the status request without its echo, naming another receiver, and did not name it again; not taken as its status",
+                reply,
+                knownMac);
+        }
+
+        reply = again;
+        return confirmed;
+    }
+
+    // A refused status reply's exception, with its first bytes logged the first time a reply is
+    // refused after a build in the process (a build that fails is retried as a new controller, so it
+    // logs nothing). Once for the process, not per controller, since every refresh builds one again;
+    // the exception's own text is fixed, since a reply that changes from read to read would otherwise
+    // make every failure message new.
+    private IOException Refused(string reason, byte[] reply, byte[]? knownMac) {
+        if (knownMac != null && _processState.NoteOnce("flex refused " + MacText)) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "F{0}:{1}: a status reply was refused ({2}); it began {3} (said once)",
+                _index,
+                MacText,
+                reason,
+                Head(reply)));
+        }
+
+        return new IOException(reason);
+    }
+
+    // Say once for the process that the receiver answers the status request without echoing it, as
+    // UsbRecevierController.SetStatus warns once.
+    private void NoteNotEchoed(byte[] reply) {
+        if (FlexReceiverProtocol.IsStatusEcho(reply) || !_processState.NoteOnce("flex not echoed " + MacText)) {
+            return;
+        }
+
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "F{0}:{1} answers the status request with {2}, not its echo; taken, as L-Connect 2.2.1 takes it (said once)",
+            _index,
+            MacText,
+            Head(reply)));
+    }
+
+    // The status as the chain's latest: its fan types decide a stopped SL-INF FLEX LCD fan's byte,
+    // its count the speed command's slots, and its receiver slot whether it is on the sync box's.
+    private void TakeStatus(WirelessDeviceRecord status) {
+        _lastStatus = status;
+        lock (_lock) {
+            _fanCount = status.FanCount;
+        }
+    }
+
+    // A device the ARGB sync box holds reports receiver slot 0xF0 (RfDevice.rx_type's setter sets IsSync).
+    // L-Connect 2.2.1 sends such a chain no wired speed only when the box is plugged into this PC and
+    // the device names it (RfDevice.GetStatus calls it BindLink only when ArgbSyncController's box is
+    // connected and SyncMacStr is the device's master, and canWriteFanCurve refuses a BindLink
+    // device); it then drives the chain through the box (ArgbSyncController.SetPWM). The plugin never
+    // opens the box and cannot see whether it is connected, so it keeps sending the speed over USB,
+    // as v1.1.47 did, rather than leave the chain with no speed from anything: a departure from
+    // 2.2.1 for an owner of the box whose box is connected.
+    private static bool IsOnSyncBoxSlot(WirelessDeviceRecord status) => status.ReceiverType == WirelessProtocol.SyncReceiverType;
+
+    // Whether the plugin is to be told the chain changed hands now (see _reportedBound): the chain is
+    // not in the hands it was last told of, and either those had held for OwnershipSettles when it
+    // left them, or the new ones have held that long, or it is among the first three quick changes
+    // in an hour. A quick change past them is counted while the flips go on, so they stay untold.
+    private bool OwnershipToReport(bool bound) {
+        if (bound == _reportedBound
+            || (!_leftSettled && ClockSpan.Since(_clock.UtcNow, _noticedUtc) < OwnershipSettles && !_quickReports.IsLogged())) {
+            return false;
+        }
+
+        _reportedBound = bound;
+        _leftSettled = false;
+        return true;
+    }
+
+    // Log the chain going to the sync box's slot and leaving it, once each way, for the first three
+    // times in an hour it goes there.
+    private void NoticeSyncBox(WirelessDeviceRecord status) {
+        bool held = IsOnSyncBoxSlot(status);
+        if (held == _noticedSyncBox) {
+            return;
+        }
+
+        _noticedSyncBox = held;
+        if (held) {
+            EnterState(_syncBoxLines, ref _syncBoxLineWritten, string.Format(
+                CultureInfo.InvariantCulture,
+                "F{0}:{1} reports receiver slot 0xf0, the ARGB sync box's: its speed still goes out over USB, since whether the box is connected cannot be seen (L-Connect 2.2.1 drives it through the box when it is)",
+                _index,
+                MacText));
+            return;
+        }
+
+        LeaveState(ref _syncBoxLineWritten, string.Format(
+            CultureInfo.InvariantCulture, "F{0}:{1} no longer reports the ARGB sync box's receiver slot", _index, MacText));
+    }
+
+    // The chain entered a state its owner can live in for weeks: write the line saying so if it is
+    // among the first three in an hour, and remember whether it was, for the line leaving it.
+    private void EnterState(RepeatWindow lines, ref bool written, string line) {
+        written = lines.IsLogged();
+        if (written) {
+            _log.Write(line);
+        }
+    }
+
+    // The chain left that state: say so only when entering it was said.
+    private void LeaveState(ref bool written, string line) {
+        if (written) {
+            written = false;
+            _log.Write(line);
+        }
+    }
+
+    // A reply's first bytes, for the said-once lines: the command byte, the address and the master.
+    private static string Head(byte[] reply) => Hex(reply.Take(13));
+
+    private static string Hex(IEnumerable<byte> bytes)
+        => string.Join(" ", bytes.Select(b => b.ToString("x2", CultureInfo.InvariantCulture)));
 
     // The status of the receiver on the path, which must name this address: false, with the
     // receiver given up on permanently, when it names another (two receivers swapped between ports while
@@ -423,7 +734,7 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
     // leaves everything as it was, to be tried again next tick.
     private bool TryReadStatus(out WirelessDeviceRecord status) {
         int generation = _transport.Generation;
-        status = ReadStatus();
+        status = ReadStatus(_mac, out byte[] reply);
         if (!SameBytes(status.Mac, _mac)) {
             _anotherReceiver = true;
             _log.Write(string.Format(
@@ -436,21 +747,26 @@ internal sealed class FlexReceiverController : IFanDevice, IFanSpeedSource, IDri
             return false;
         }
 
+        NoteNotEchoed(reply);
+
         if (generation != _identifiedGeneration) {
-            _reconnectReplay.Owe();
+            _reconnectReplay.Owe(generation);
             _reconnectReplay.Apply();
+            bool logged = _reconnects.IsLogged();
             lock (_lock) {
                 _lastWritten = -2;
-                _resendAfterReconnect = true;
+                _resendAfterReconnect = logged;
             }
 
             Volatile.Write(ref _identifiedGeneration, generation);
-            _log.Write(string.Format(
-                CultureInfo.InvariantCulture,
-                "F{0}:{1} reconnected and answers as the same receiver (transport generation {2})",
-                _index,
-                MacText,
-                generation));
+            if (logged) {
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "F{0}:{1} reconnected and answers as the same receiver (transport generation {2})",
+                    _index,
+                    MacText,
+                    generation));
+            }
         }
 
         return true;

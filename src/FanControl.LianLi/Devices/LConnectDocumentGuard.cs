@@ -137,16 +137,32 @@ internal sealed class LConnectDocumentGuard {
         return Directory.Exists(path);
     }
 
-    /// <summary>The directories in <paramref name="directory"/>.</summary>
-    public string[] Directories(string directory) {
+    /// <summary>
+    /// The directories in <paramref name="directory"/>, listed as they are asked for, so a caller that
+    /// stops early pays only for the ones it took.
+    /// </summary>
+    public IEnumerable<string> Directories(string directory) {
         _token.ThrowIfCancellationRequested();
-        return Directory.GetDirectories(directory);
+        foreach (string found in Directory.EnumerateDirectories(directory)) {
+            yield return found;
+            _token.ThrowIfCancellationRequested();
+        }
     }
 
-    /// <summary>The files in <paramref name="directory"/> that match <paramref name="pattern"/>.</summary>
-    public string[] Files(string directory, string pattern) {
+    /// <summary>The first <paramref name="most"/> files in <paramref name="directory"/> that match <paramref name="pattern"/>.</summary>
+    public IReadOnlyList<string> Files(string directory, string pattern, int most) {
         _token.ThrowIfCancellationRequested();
-        return Directory.GetFiles(directory, pattern);
+        var files = new List<string>();
+        foreach (string found in Directory.EnumerateFiles(directory, pattern)) {
+            files.Add(found);
+            if (files.Count >= most) {
+                break;
+            }
+
+            _token.ThrowIfCancellationRequested();
+        }
+
+        return files;
     }
 
     /// <summary>A gzipped JSON document (<see cref="LConnectFile.Read"/>), once <see cref="Trust"/> has passed it.</summary>

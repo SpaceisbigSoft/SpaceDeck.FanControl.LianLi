@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
@@ -117,7 +118,7 @@ public sealed class LConnectDocumentGuardTests : IDisposable {
         Assert.False(_guard.FileExists(Path.Combine(_folder, "absent.0")));
         Assert.True(_guard.DirectoryExists(_folder));
         Assert.Equal(new[] { Path.Combine(_root, "device") }, _guard.Directories(_root));
-        Assert.Equal(new[] { _document }, _guard.Files(_folder, "*.0"));
+        Assert.Equal(new[] { _document }, _guard.Files(_folder, "*.0", 64));
     }
 
     [Fact]
@@ -158,8 +159,8 @@ public sealed class LConnectDocumentGuardTests : IDisposable {
         var calls = new List<Action<LConnectDocumentGuard>> {
             documents => documents.FileExists(_document),
             documents => documents.DirectoryExists(_folder),
-            documents => documents.Directories(_root),
-            documents => documents.Files(_folder, "*.0"),
+            documents => _ = documents.Directories(_root).Count(),
+            documents => documents.Files(_folder, "*.0", 64),
             documents => documents.Trust(_document),
             documents => documents.ReadJson(_document),
             documents => documents.ReadText(_document),

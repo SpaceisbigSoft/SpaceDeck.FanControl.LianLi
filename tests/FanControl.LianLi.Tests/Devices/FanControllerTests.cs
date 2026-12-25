@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
+using FanControl.LianLi.Transport;
+using FanControl.LianLi.Worker;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -25,8 +28,7 @@ public class FanControllerTests {
 
 #if ENABLE_ARGB
     [Fact]
-    public void AssertManualMode_EmitsArgbSyncThenManualModeOnEveryChannel()
-    {
+    public void AssertManualMode_EmitsArgbSyncThenManualModeOnEveryChannel() {
         var (controller, transport, _) = NewSlController();
 
         controller.AssertManualMode();
@@ -253,7 +255,7 @@ public class FanControllerTests {
     }
 
     [Fact]
-    public void ApplyPending_ReplayFaults_RetriesOnTheNextTick() {
+    public void ApplyPending_SetupFaults_RetriesTheSetupOnTheNextTick_ButNotTheLookItAlreadyReplayed() {
         var (controller, transport, _) = NewSlController();
         int replays = 0;
         controller.ReplayOnReconnect(() => {
@@ -265,14 +267,15 @@ public class FanControllerTests {
         transport.Clear();
 
         // The device is back but still refuses writes: the fault reaches the worker and the
-        // generation stays unrecorded, so the whole replay runs again once writes succeed.
+        // generation stays unrecorded, so the setup runs again once writes succeed. The look was
+        // replayed for this reconnect already and is not sent again.
         transport.Generation = 1;
         transport.FailFeatures = true;
         Assert.Throws<IOException>(() => controller.ApplyPending());
         transport.FailFeatures = false;
         controller.ApplyPending();
 
-        Assert.Equal(2, replays);
+        Assert.Equal(1, replays);
         Assert.Equal(SetupWrites + 2, transport.Features.Count);
     }
 
@@ -338,6 +341,53 @@ public class FanControllerTests {
         clock.Advance(ChannelWriteDecision.RefreshInterval);
         controller.ApplyPending();
         Assert.Equal(2, replays); // done
+    }
+
+    // A device that refuses manual mode after a reconnect has the setup tried again every tick, but
+    // the look, already replayed for that reconnect, is not re-sent with it each time.
+    [Fact]
+    public void ApplyPending_AReconnectWhoseManualModeIsRefused_DoesNotReplayTheLookEveryTick() {
+        var (controller, transport, clock) = NewSlController();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return true;
+        });
+
+        transport.Generation = 1;
+        transport.FailFeatures = true;
+        for (int tick = 0; tick < 10; tick++) {
+            Assert.Throws<IOException>(controller.ApplyPending);
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(1, replays);
+
+        transport.FailFeatures = false;
+        controller.ApplyPending();
+        Assert.Equal(1, replays);
+        Assert.Equal(SetupWrites, transport.Features.Count); // manual mode went through in the end
+    }
+
+    // A look the device keeps refusing while it also refuses manual mode is still tried on the
+    // keepalive interval, not every tick.
+    [Fact]
+    public void ApplyPending_ALookRefusedWhileManualModeIsRefused_IsTriedOnTheKeepaliveInterval() {
+        var (controller, transport, clock) = NewSlController();
+        int replays = 0;
+        controller.ReplayOnReconnect(() => {
+            replays++;
+            return false;
+        });
+
+        transport.Generation = 1;
+        transport.FailFeatures = true;
+        for (int tick = 0; tick < 30; tick++) {
+            Assert.Throws<IOException>(controller.ApplyPending);
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(2, replays); // at once, then fifteen seconds on
     }
 
     [Fact]
@@ -568,4 +618,268 @@ public class FanControllerTests {
         controller.PollRpm();
         Assert.Null(controller.GetRpm(0));
     }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    private static (FanController controller, FakeDeviceTransport transport, FakeClock clock, FakeLogger log) NewLoggedSlController() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        return (new FanController(0, transport, new SlProtocol(), NoStartStop, clock, log), transport, clock, log);
+    }
+
+    [Fact]
+    public void LogVolume_ADayOfSteadyRunning_WithTheDutiesMovingAndTheRefreshResending_WritesNothing() {
+        var (controller, transport, clock, log) = NewLoggedSlController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(0, 50);
+        controller.SetTarget(3, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        LongRun.Run(loop, clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(0, duty);
+                controller.SetTarget(3, 100 - duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(log, startup));
+        Assert.True(transport.Features.Count >= 2 * LongRun.Day / 15); // the refresh re-sent all day
+    }
+
+    [Fact]
+    public void LogVolume_AnHourLongOutage_AndItsRecovery_WriteTheFailuresOnce_ThenTheReconnect() {
+        var (controller, transport, clock, log) = NewLoggedSlController();
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(0, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        transport.FailFeatures = true;
+        transport.FailReads = true;
+        transport.IsFaulted = true;
+        transport.Generation = 1;
+        LongRun.Run(loop, clock, LongRun.Hour, tick => controller.SetTarget(0, LongRun.MovingDuty(tick) ?? 50));
+        transport.FailFeatures = false;
+        transport.FailReads = false;
+        transport.IsFaulted = false;
+        LongRun.Run(loop, clock, LongRun.Hour);
+
+        LongRun.AssertLines(new[] {
+            "apply err C0: simulated device feature-report failure",
+            "poll err C0: simulated device feature-report failure",
+            "C0 reconnected: setup replayed (transport generation 1)",
+            "Set C0:0 = 50%",
+            "apply C0 recovered after 3587 failed tick(s)",
+            "poll C0 recovered after 3600 failed tick(s)",
+        }, LongRun.Since(log, startup));
+    }
+
+    // A channel that reads the idle buffer's 50000 rpm one poll in ten, all day, as one can on the first
+    // read after each reconnect: the reading is ignored every time, while the log has the first three
+    // runs of it, when each starts and ends, then one line an hour.
+    [Fact]
+    public void LogVolume_AChannelThatReadsGarbageOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, log) = NewLoggedSlController();
+        var good = new byte[65];
+        good[1] = 0x05;
+        good[2] = 0xDC; // ch0 -> 1500
+        var garbage = new byte[65];
+        garbage[1] = 0xC3;
+        garbage[2] = 0x50; // ch0 -> 50000
+        transport.InputReport = good;
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.InputReport = down ? garbage : good);
+
+        var firstRuns = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            firstRuns.Add("C0:0 implausible rpm 50000 ignored, keeping 1500");
+            firstRuns.Add("C0:0 rpm recovered (1500)");
+        }
+
+        LongRun.AssertLines(LongRun.RunLogDayLines(firstRuns, "C0", "rpm 0: implausible rpm 50000"), LongRun.Since(log, startup));
+        Assert.Equal(1500f, controller.GetRpm(0));
+    }
+
+    // A device that works for a few ticks after each reopen and then fails a transfer, all day,
+    // through the real HidTransport, controller and loop: reopened on the next transfer after each
+    // fault, as it always was, while the log has the failure, reopen, reconnect and recovery of its
+    // first three runs (the reopen of the first only, for one that is a single outage to the transport),
+    // then one line an hour, then nothing once an hour has nothing to sum up.
+    // The reopen counts are v1.1.47's on the same run.
+    [Theory]
+    [InlineData(3, 17280)]
+    [InlineData(10, 7200)]
+    public void LogVolume_ADeviceThatWorksBrieflyAfterEachReopen_AllDay_WritesItsFirstThreeRunsInFull_ThenOneLineAnHour(int workTicks, int headReopens) {
+        const string Path = @"\\?\hid#vid_0cf2&pid_a100&mi_01#fake";
+        var hid = new FakeHidApi();
+        var callClock = new FakeDeviceCallClock();
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        var gate = new DeviceCallGate(new FakeDeviceCallRunner(), callClock, log);
+        var device = new HidInterface(0x0CF2, 0xA100, Path, new HidCapabilities(0xFF72, 65, 65, 65));
+        HidTransport transport = HidTransport.Open(device, hid, log, gate, new FakeTransferDelay(), System.Threading.CancellationToken.None);
+        var controller = new FanController(0, transport, new SlProtocol(), NoStartStop, clock, log);
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(0, 50);
+        controller.SetTarget(1, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+        int lastOpens = 1;
+        int sinceReopen = 0;
+        LongRun.Run(
+            loop,
+            clock,
+            LongRun.Day,
+            tick => {
+                int opens = hid.HandlesOf("stream").Count;
+                if (opens != lastOpens) {
+                    lastOpens = opens;
+                    sinceReopen = 0;
+                }
+
+                if (!transport.IsFaulted) {
+                    if (sinceReopen >= workTicks && hid.TransferResults.Count == 0) {
+                        hid.TransferResults.Enqueue(1167);
+                    }
+
+                    sinceReopen++;
+                }
+            },
+            callClock);
+        int reopens = hid.HandlesOf("stream").Count - 1;
+        LongRun.Run(loop, clock, 2 * LongRun.Hour, callClock: callClock);
+
+        Assert.Equal(headReopens, reopens);
+        const string LastFailure = "poll: HidD_SetFeature failed (error 1167); device gone, handle faulted.";
+        string Summary(int runs) => string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "C0 is failing on and off: {0} more failure(s), {0} recovery(ies) and {0} failed tick(s) in the last hour, the last {1}",
+            runs,
+            LastFailure);
+        var expected = new List<string>();
+        for (int run = 1; run <= 3; run++) {
+            expected.Add("poll err C0: HidD_SetFeature failed (error 1167); device gone, handle faulted.");
+            if (run == 1 || workTicks >= 10) {
+                expected.Add("  reopened " + Path + " after 1 faulted transfer(s)");
+            }
+
+            expected.Add("poll C0 recovered after 1 failed tick(s)");
+            expected.Add("C0 reconnected: setup replayed (transport generation " + run.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")");
+            expected.Add("Set C0:0 = 50%");
+            expected.Add("Set C0:1 = 50%");
+        }
+
+        // A run every workTicks + 2 ticks; the summaries start with the fourth.
+        int perHour = LongRun.Hour / (workTicks + 2);
+        expected.AddRange(Enumerable.Repeat(Summary(perHour), 23));
+        expected.Add(Summary(perHour - 3));
+
+        // One that never works for ten seconds is one outage to the transport, which says so once and
+        // sums it up now and then.
+        Assert.Equal(workTicks >= 10 ? 0 : 2, log.Faults.Count);
+        LongRun.AssertLines(
+            expected,
+            LongRun.Since(log, startup).Where(m => !log.Faults.Contains(m) && !m.Contains("still not back after", StringComparison.Ordinal)).ToList());
+    }
+
+    // A device that comes back a fourth time inside an hour is set up and sent its speeds again as
+    // before, but neither the reconnect nor the speeds are logged: the loop sums up a device that
+    // keeps coming back. One that comes back once fewer than three are in the hour before is logged again.
+    [Fact]
+    public void TheFourthReconnectInAnHour_IsReplayedButNotLogged_AndOneOnceFewerThanThreeAreInTheHourBefore_IsLoggedAgain() {
+        var (controller, transport, clock, log) = NewLoggedSlController();
+        controller.SetTarget(0, 50);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+            Assert.Contains("C0 reconnected: setup replayed (transport generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", log.Messages);
+        }
+
+        int lines = log.Messages.Count;
+        int sent = transport.Writes.Count + transport.Features.Count;
+
+        clock.Advance(TimeSpan.FromMinutes(50));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count);
+        Assert.True(transport.Writes.Count + transport.Features.Count > sent, "the setup and the speed went out again");
+
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 5;
+        controller.ApplyPending();
+        Assert.Contains("C0 reconnected: setup replayed (transport generation 5)", log.Messages);
+    }
+
+    // FanControl refreshing again and again builds the controller again each time: with the process's
+    // budgets the first speeds of its first three builds in an hour are logged, a fourth build's go
+    // out without a line, and a logged reconnect of that build logs its speeds again.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedsWithoutALine_UntilALoggedReconnect() {
+        var transport = new FakeDeviceTransport();
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        var budgets = new LogBudgets();
+        FanController Build() {
+            var built = new FanController(0, transport, new SlProtocol(), NoStartStop, clock, log, budgets);
+            built.SetTarget(0, 50);
+            built.ApplyPending();
+            clock.Advance(TimeSpan.FromSeconds(30));
+            return built;
+        }
+
+        for (int build = 0; build < 3; build++) {
+            _ = Build();
+        }
+
+        Assert.Equal(3, log.Messages.Count(m => m == "Set C0:0 = 50%"));
+        int sent = transport.Features.Count;
+        FanController fourth = Build();
+        Assert.Equal(3, log.Messages.Count(m => m == "Set C0:0 = 50%"));
+        Assert.True(transport.Features.Count > sent, "the fourth build's speed went out");
+
+        int beforeReconnect = log.Messages.Count;
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 1;
+        fourth.ApplyPending();
+        Assert.Equal(4, log.Messages.Count(m => m == "Set C0:0 = 50%"));
+        IReadOnlyList<string> reconnect = log.Messages.Skip(beforeReconnect).ToList();
+        Assert.Contains("C0 reconnected: setup replayed (transport generation 1)", reconnect);
+        Assert.Contains("Set C0:0 = 50%", reconnect);
+    }
+
+    // A reconnect that is not logged re-sends the speeds it had quietly, but a channel that had no
+    // speed then has nothing re-sent: the first speed FanControl gives it later is its first, and logged.
+    // A speed of 0% is a speed like any other: it is re-sent quietly, not logged again.
+    [Theory]
+    [InlineData(50)]
+    [InlineData(0)]
+    public void AChannelWithNoSpeedAtAReconnectThatIsNotLogged_HasItsFirstSpeedLogged(int duty) {
+        var (controller, transport, clock, log) = NewLoggedSlController();
+        controller.SetTarget(0, duty);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+        }
+
+        int lines = log.Messages.Count;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count); // the fourth reconnect and the speed it re-sends, 0% as much as any
+
+        controller.SetTarget(1, 70);
+        controller.ApplyPending();
+
+        Assert.Equal(new[] { "Set C0:1 = 70%" }, log.Messages.Skip(lines));
+    }
 }
+

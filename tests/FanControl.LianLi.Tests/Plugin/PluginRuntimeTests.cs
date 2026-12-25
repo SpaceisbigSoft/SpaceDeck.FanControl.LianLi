@@ -236,6 +236,7 @@ public sealed class PluginRuntimeTests {
             new ControllerPlan(DeviceKind.TlFan, new LocatedDevice(0x0416, 0x7372, "tl", null)), planned));
         Assert.Throws<ArgumentNullException>(() => runtime.TakeOverMoved(null!, planned));
         Assert.Throws<ArgumentNullException>(() => runtime.TakeOverMoved(Plan("x"), null!));
+        Assert.Throws<ArgumentNullException>(() => runtime.CountMissing(DeviceKind.LegacyUniHub, 0x7750, null!));
     }
 
     // Of two remembered units, the one Windows kept in the same container is the one that moved.
@@ -276,11 +277,11 @@ public sealed class PluginRuntimeTests {
         };
         var first = new Thread(() => runtime.Persist(new FakeLogger()));
         first.Start();
-        Assert.True(inside.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.True(inside.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
         var second = new Thread(() => runtime.Persist(new FakeLogger()));
         second.Start();
         // The second is blocked - on the save gate, the only place it can wait - not in the store.
-        Assert.True(SpinWait.SpinUntil(() => (second.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => (second.ThreadState & ThreadState.WaitSleepJoin) != 0, TestWait.Eventually));
         Assert.Equal(1, store.MostAtOnce);
 
         release.Set();
@@ -289,6 +290,39 @@ public sealed class PluginRuntimeTests {
 
         Assert.Equal(1, store.MostAtOnce);
         Assert.Equal(2, store.Saves);
+    }
+
+    // A saved file that cannot be read for a long while (another program holding it): every scan,
+    // close and sensor report asks for a save, and the save that is refused says why once, not each time.
+    [Fact]
+    public void Persist_WhileTheFileHasNotBeenRead_SaysSoOnce_NotAtEverySave() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore { UnreadableLoads = 1000 };
+        var runtime = new PluginRuntime(clock, store);
+        var logger = new FakeLogger();
+
+        for (int scan = 0; scan < 100; scan++) {
+            runtime.Restore(logger);
+            runtime.Persist(logger);
+            runtime.Persist(logger);
+        }
+
+        Assert.Equal(0, store.Saves);
+        Assert.Single(logger.Messages, m => m == "remembered controllers not saved: the saved ones have not been read yet");
+    }
+
+    // The lines of the last scan written, kept for the next plugin object's scan to compare with.
+    [Fact]
+    public void LastScan_IsNoneAtFirst_ThenACopyOfTheLinesKept() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+        Assert.Empty(runtime.LastScan);
+
+        var lines = new System.Collections.Generic.List<string> { "a", "b" };
+        runtime.LastScan = lines;
+        lines.Add("c");
+
+        Assert.Equal(new[] { "a", "b" }, runtime.LastScan);
+        Assert.Throws<ArgumentNullException>(() => runtime.LastScan = null!);
     }
 
     // A saved file that could not be read at boot is read again at the next scan, and nothing is
@@ -414,18 +448,28 @@ public sealed class PluginRuntimeTests {
         Assert.False(runtime.IsOwnedBy(ownerB));
     }
 
+    // What follows the stop (the plugin giving up its claim on driving the fans) runs once the owner's
+    // controllers are released, and not at all for an instance that runs nothing.
     [Fact]
     public void StopIfOwnedBy_LeavesAnotherInstancesWorkerRunning() {
         var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
         var device = new FakeFanDevice(new[] { "c0" }, Array.Empty<string>());
         object owner = new object();
         runtime.Start(owner, new IFanDevice[] { device }, new FakeLogger());
+        bool? disposedWhenStopped = null;
 
-        runtime.StopIfOwnedBy(new object());
+        Assert.Throws<ArgumentNullException>(() => runtime.StopIfOwnedBy(owner, null!));
+        Assert.False(runtime.StopIfOwnedBy(new object(), () => disposedWhenStopped = false));
         Assert.False(device.IsDisposed);
+        Assert.Null(disposedWhenStopped);
 
-        runtime.StopIfOwnedBy(owner);
+        Assert.True(runtime.StopIfOwnedBy(owner, () => disposedWhenStopped = device.IsDisposed));
+
+        // The stop waits a bounded time for the loop; a starved one finishes after it, so its end is
+        // waited for rather than assumed.
+        Assert.True(SpinWait.SpinUntil(() => disposedWhenStopped.HasValue, TestWait.Eventually));
         Assert.True(device.IsDisposed);
+        Assert.True(disposedWhenStopped);
     }
 
     [Fact]
@@ -448,7 +492,7 @@ public sealed class PluginRuntimeTests {
         runtime.Wake(device);
 
         Assert.True(SpinWait.SpinUntil(() => device.PollCount >= 2, TimeSpan.FromSeconds(5)), "the wake did not bring the next tick forward");
-        runtime.StopIfOwnedBy(owner);
+        runtime.StopIfOwnedBy(owner, () => { });
     }
 
     [Fact]
@@ -504,7 +548,10 @@ public sealed class PluginRuntimeTests {
         Assert.Throws<ArgumentNullException>(() => new PluginRuntime(new FakeClock(), null!));
         Assert.Throws<ArgumentNullException>(() => runtime.Restore(null!));
         Assert.Throws<ArgumentNullException>(() => runtime.Persist(null!));
+        Assert.Throws<ArgumentNullException>(() => runtime.PersistIfDue(new object(), null!));
         Assert.Throws<ArgumentNullException>(() => runtime.Start(null!, Array.Empty<IFanDevice>(), new FakeLogger()));
+        Assert.Throws<ArgumentNullException>(() => runtime.Start(new object(), (IReadOnlyList<KeyValuePair<string, IFanDevice>>)null!, new FakeLogger()));
+        Assert.Throws<ArgumentNullException>(() => runtime.Start(null!, Array.Empty<KeyValuePair<string, IFanDevice>>(), new FakeLogger()));
         Assert.Throws<ArgumentNullException>(() => runtime.Remember(null!, Remembered("a", 0)));
         Assert.Throws<ArgumentNullException>(() => runtime.Remember("a", null!));
         Assert.Throws<ArgumentNullException>(() => runtime.IndexFor(null!, new HashSet<int>()));
@@ -519,6 +566,7 @@ public sealed class PluginRuntimeTests {
         var store = new FakeRememberedControllerStore();
         store.Stored.Add(new StoredController("fresh", Remembered("fresh", 0), clock.UtcNow - TimeSpan.FromDays(29)));
         store.Stored.Add(new StoredController("stale", Remembered("stale", 1), clock.UtcNow - TimeSpan.FromDays(31)));
+        store.Stored.Add(new StoredController("newest", Remembered("newest", 3), clock.UtcNow));
         var runtime = new PluginRuntime(clock, store);
         var logger = new FakeLogger();
 
@@ -529,7 +577,7 @@ public sealed class PluginRuntimeTests {
         Assert.NotNull(runtime.Recall("fresh"));
         Assert.Null(runtime.Recall("stale"));
         Assert.Null(runtime.Recall("later"));
-        Assert.Single(logger.Messages, m => m.Contains("remembered 1 controller(s) from earlier runs; 1 not built for 30 days were let go"));
+        Assert.Single(logger.Messages, m => m.Contains("remembered 2 controller(s) from earlier runs; 1 not built for 30 days were let go"));
     }
 
     [Fact]
@@ -539,7 +587,7 @@ public sealed class PluginRuntimeTests {
         ControllerPlan plan = new ControllerPlan(DeviceKind.UniFan, new LocatedDevice(0x0CF2, 0xA102, "a", null));
         var seen = new Dictionary<string, DateTime>(StringComparer.Ordinal) {
             ["fresh"] = clock.UtcNow - TimeSpan.FromDays(1),
-            ["stale"] = clock.UtcNow - TimeSpan.FromDays(31),
+            ["stale"] = clock.UtcNow - TimeSpan.FromDays(32), // 31 days before the controller was last built
         };
         store.Stored.Add(new StoredController(
             "a",
@@ -789,5 +837,632 @@ public sealed class PluginRuntimeTests {
         runtime.RequestRefresh("second", new FakeLogger());
 
         Assert.True(runtime.TryTakeRefresh(owner, out _));
+    }
+
+    [Fact]
+    public void Tick_RunsOneTickOfTheRunningWorker_OnTheCallingThread() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()) { TicksByHandOnly = true };
+        var device = new FakeFanDevice("c0");
+        runtime.Start(new object(), new IFanDevice[] { device }, new FakeLogger());
+
+        runtime.Tick();
+        Assert.Equal(1, device.PollCount);
+        runtime.Tick();
+
+        Assert.Equal(2, device.PollCount);
+        runtime.Stop();
+    }
+
+    // A test driving the plugin by hand has the worker built without its loops' threads: nothing
+    // ticks but the test, however long it waits, and stopping the worker still releases every
+    // controller, as it does a loop that never started.
+    [Fact]
+    public void TicksByHandOnly_StartsNoLoopThread_AndAStopStillReleasesTheControllers() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()) { TicksByHandOnly = true, WorkerTickIntervalMilliseconds = 1 };
+        var device = new FakeFanDevice("c0");
+        object owner = new object();
+        runtime.Start(owner, new IFanDevice[] { device }, new FakeLogger());
+        runtime.Wake();
+
+        Thread.Sleep(200); // a started loop ticking every millisecond would have polled by now
+        Assert.Equal(0, device.PollCount);
+        bool stopped = false;
+        Assert.True(runtime.StopIfOwnedBy(owner, () => stopped = true));
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref stopped), TestWait.Eventually));
+        Assert.True(device.IsDisposed);
+        Assert.Equal(0, device.PollCount);
+    }
+
+    [Fact]
+    public void Tick_WithNoWorkerRunning_DoesNothing() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+
+        runtime.Tick();
+
+        Assert.False(runtime.IsOwnedBy(new object()));
+    }
+
+    // ---------- the window counts only time the plugin ran, and a controller let go keeps its index ----------
+
+    // The newest time in what was saved is when this account's plugin last ran a scan that built
+    // something: the weeks since (the machine off, or the app's window not opened while the service
+    // ran) count for nothing, so nothing saved is let go for them and no controller is numbered anew.
+    [Fact]
+    public void Restore_AgesWhatWasSaved_FromTheNewestTimeInIt() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("a", Remembered("a", 2), clock.UtcNow));
+        store.Stored.Add(new StoredController("b", Remembered("b", 0), clock.UtcNow - TimeSpan.FromDays(5)));
+        clock.Advance(TimeSpan.FromDays(40));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+
+        Assert.Equal(2, runtime.Recall("a")!.Index);
+        Assert.Contains("LianLi/0/ch0/ctl", runtime.Recall("b")!.Ids);
+        Assert.Equal(1, runtime.IndexFor("c", new HashSet<int>()));
+        runtime.Persist(new FakeLogger());
+        Assert.Equal(clock.UtcNow - TimeSpan.FromDays(5), store.Stored.Single(stored => stored.Key == "b").LastSeenUtc);
+
+        // From here the time runs as the plugin runs: b goes 25 days on, a not until 30.
+        clock.Advance(TimeSpan.FromDays(26));
+        runtime.ForgetExpired(new FakeLogger());
+        Assert.NotNull(runtime.Recall("a"));
+        Assert.Null(runtime.Recall("b"));
+    }
+
+    // A controller gone for good while FanControl is started every day for weeks: each run saves
+    // when it ran, so only the nights off are moved on and the thirty days of running let it go.
+    // Aged from its own last time alone, it would be moved on to now at every start and kept for good.
+    [Fact]
+    public void Restore_AgesWhatWasSaved_FromWhenItWasSaved_SoAControllerGoneForGoodIsLetGoAcrossRestarts() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("gone", Remembered("gone", 0), clock.UtcNow));
+        store.SavedUtc = clock.UtcNow;
+
+        for (int day = 0; day < 100 && store.Stored.Any(stored => stored.Key == "gone" && !stored.IsReservation); day++) {
+            clock.Advance(TimeSpan.FromHours(14)); // the PC off overnight
+            var runtime = new PluginRuntime(clock, store);
+            runtime.Restore(new FakeLogger());
+            runtime.Persist(new FakeLogger());
+            clock.Advance(TimeSpan.FromHours(10)); // a day's running, the device never found
+            runtime.ForgetExpired(new FakeLogger());
+            runtime.Persist(new FakeLogger());     // as FanControl closes the plugin
+        }
+
+        StoredController gone = Assert.Single(store.Stored);
+        Assert.True(gone.IsReservation, "let go, its index kept");
+        Assert.Equal(clock.UtcNow, store.SavedUtc);
+    }
+
+    // As above, but FanControl ends every session without closing the plugin (Windows shutting it
+    // down with it running): the saves made about once an hour while it runs keep the time in the
+    // file within an hour of the end, so the controller is still let go.
+    [Fact]
+    public void Restore_AgesWhatWasSaved_WhenEverySessionEndsWithoutClose_FromTheLastHourlySave() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("gone", Remembered("gone", 0), clock.UtcNow));
+        store.SavedUtc = clock.UtcNow;
+        var owner = new object();
+
+        for (int day = 0; day < 100 && store.Stored.Any(stored => stored.Key == "gone" && !stored.IsReservation); day++) {
+            clock.Advance(TimeSpan.FromHours(14)); // the PC off overnight
+            var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+            runtime.Restore(new FakeLogger());
+            runtime.Persist(new FakeLogger());     // the start's scan
+            runtime.Start(owner, Array.Empty<IFanDevice>(), new FakeLogger());
+            for (int minute = 0; minute < 10 * 60; minute++) {
+                clock.Advance(TimeSpan.FromMinutes(1)); // a day's running, the device never found
+                runtime.PersistIfDue(owner, new FakeLogger());
+            }
+
+            runtime.ForgetExpired(new FakeLogger());
+            runtime.Stop();                        // ended without Close: nothing saved
+        }
+
+        Assert.True(Assert.Single(store.Stored).IsReservation, "let go, its index kept");
+    }
+
+    // A PC used for forty minutes at a time and shut down with FanControl running, which never
+    // closes the plugin: the saves made every quarter of an hour still count most of each session, so
+    // a controller gone for good is let go. Saved once an hour, no session would ever count.
+    [Fact]
+    public void Restore_AgesWhatWasSaved_WhenEverySessionLastsFortyMinutes_AndEndsWithoutClose() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("gone", Remembered("gone", 0), clock.UtcNow));
+        store.SavedUtc = clock.UtcNow;
+        var owner = new object();
+
+        for (int session = 0; session < 3000 && store.Stored.Any(stored => stored.Key == "gone" && !stored.IsReservation); session++) {
+            clock.Advance(TimeSpan.FromHours(5)); // the PC off between sessions
+            var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+            runtime.Restore(new FakeLogger());
+            runtime.Persist(new FakeLogger());     // the start's scan
+            runtime.Start(owner, Array.Empty<IFanDevice>(), new FakeLogger());
+            for (int minute = 0; minute < 40; minute++) {
+                clock.Advance(TimeSpan.FromMinutes(1)); // the device never found
+                runtime.PersistIfDue(owner, new FakeLogger());
+            }
+
+            runtime.ForgetExpired(new FakeLogger());
+            runtime.Stop();                        // ended without Close: nothing saved
+        }
+
+        Assert.True(Assert.Single(store.Stored).IsReservation, "let go, its index kept");
+    }
+
+    // A FanControl left running for longer than the thirty days: each save made while it runs marks
+    // the controllers the worker drives whose last poll went through as seen, with the sensors their
+    // latest build reported, so they are kept. A controller whose device stopped answering, a stand-in
+    // that has not reached its controller, one remembered only from the file, and a sensor another
+    // controller has claimed since are left to age; one not remembered at all is not added.
+    [Fact]
+    public void PersistIfDue_MarksOnlyTheRunningControllersThatAnswer_AsSeen() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("file", Remembered("file", 5), clock.UtcNow));
+        store.SavedUtc = clock.UtcNow;
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+        var owner = new object();
+        runtime.Restore(new FakeLogger());
+        runtime.PersistIfDue(owner, new FakeLogger()); // read, but nothing running: nothing saved
+        Assert.Equal(0, store.Saves);
+
+        var answering = new FakeFanDevice(new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch1/ctl" }, Array.Empty<string>());
+        var silent = new FakeFanDevice(new[] { "LianLi/1/ch0/ctl" }, Array.Empty<string>()) { PollFault = new System.IO.IOException("gone") };
+        var waiting = new ReconnectingFanDevice(
+            2,
+            new[] { new ChannelDescriptor("LianLi/2/ch0/ctl", "c", "LianLi/2/ch0/fan", "f") },
+            Array.Empty<FanSpeedDescriptor>(),
+            Array.Empty<TemperatureDescriptor>(),
+            () => throw new System.IO.IOException("not there"),
+            new FakeLogger(),
+            _ => { },
+            new FakeDeviceCallClock());
+        var aroundBuilt = new FakeFanDevice(new[] { "LianLi/3/ch0/ctl" }, Array.Empty<string>());
+        var around = ReconnectingFanDevice.Around(
+            aroundBuilt,
+            3,
+            new[] { aroundBuilt.Describe(0) },
+            Array.Empty<FanSpeedDescriptor>(),
+            Array.Empty<TemperatureDescriptor>(),
+            () => aroundBuilt,
+            new FakeLogger());
+        var fromFile = new FakeFanDevice(new[] { "LianLi/5/ch0/ctl" }, Array.Empty<string>());
+        var unremembered = new FakeFanDevice(new[] { "LianLi/6/ch0/ctl" }, Array.Empty<string>());
+        _ = runtime.Remember("a", new RememberedController(Plan("a"), 0, answering, clock.UtcNow));
+        _ = runtime.Remember("b", new RememberedController(Plan("b"), 1, silent, clock.UtcNow));
+        _ = runtime.Remember("c", new RememberedController(Plan("c"), 2, waiting, clock.UtcNow));
+        _ = runtime.Remember("d", new RememberedController(Plan("d"), 3, around, clock.UtcNow));
+        _ = runtime.Remember("claimer", new RememberedController(Plan("claimer"), 4, new FakeFanDevice("LianLi/0/ch1/ctl"), clock.UtcNow));
+        runtime.Start(
+            owner,
+            new[] {
+                new KeyValuePair<string, IFanDevice>("a", answering),
+                new KeyValuePair<string, IFanDevice>("b", silent),
+                new KeyValuePair<string, IFanDevice>("c", waiting),
+                new KeyValuePair<string, IFanDevice>("d", around),
+                new KeyValuePair<string, IFanDevice>("file", fromFile),
+                new KeyValuePair<string, IFanDevice>("unremembered", unremembered),
+            },
+            new FakeLogger());
+        runtime.Tick();
+
+        for (int day = 0; day < 40; day++) {
+            clock.Advance(TimeSpan.FromDays(1));
+            runtime.Tick();
+            runtime.PersistIfDue(owner, new FakeLogger());
+        }
+
+        runtime.ForgetExpired(new FakeLogger());
+        runtime.Stop();
+
+        RememberedController kept = runtime.Recall("a")!;
+        Assert.Equal(new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch0/ctl/fan" }, kept.Ids); // ch1 is the claimer's
+        Assert.All(kept.Ids, id => Assert.Equal(clock.UtcNow, kept.LastSeenUtc(id)));
+        Assert.NotNull(runtime.Recall("d"));
+        Assert.Null(runtime.Recall("b"));
+        Assert.Null(runtime.Recall("c"));
+        Assert.Null(runtime.Recall("file"));
+        Assert.Null(runtime.Recall("claimer"));
+        Assert.Null(runtime.Recall("unremembered")); // not remembered by being marked
+    }
+
+    // A worker running while the saved controllers could not be read (the file held by another
+    // process at the start) has nothing to save over the file yet: nothing is saved and nothing said.
+    [Fact]
+    public void PersistIfDue_WhileTheSavedOnesCouldNotBeRead_SavesNothing_AndSaysNothing() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore { UnreadableLoads = 1 };
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(new FakeLogger());
+        runtime.Start(owner, Array.Empty<IFanDevice>(), new FakeLogger());
+
+        runtime.PersistIfDue(owner, log);
+
+        Assert.Equal(0, store.Saves);
+        Assert.Empty(log.Messages);
+        runtime.Stop();
+    }
+
+    // A save while running is made at most once an interval, only by the instance running the
+    // controllers; one that fails is logged once, not at every interval, and once when saves go through again.
+    [Fact]
+    public void PersistIfDue_SavesAtMostOnceAnInterval_LoggingAFailureOnceAndItsEnd() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.PersistIfDue(owner, log); // nothing read yet: nothing saved, nothing said
+        runtime.Restore(new FakeLogger());
+        runtime.Start(owner, Array.Empty<IFanDevice>(), new FakeLogger());
+        runtime.PersistIfDue(new object(), log);
+        Assert.Equal(0, store.Saves);
+
+        runtime.PersistIfDue(owner, log);
+        runtime.PersistIfDue(owner, log);
+        Assert.Equal(1, store.Saves);
+
+        store.FailSaves = true;
+        for (int hour = 0; hour < 5; hour++) {
+            clock.Advance(PluginRuntime.SaveWhileRunningInterval);
+            runtime.PersistIfDue(owner, log);
+            runtime.PersistIfDue(owner, log);
+        }
+
+        store.FailSaves = false;
+        clock.Advance(PluginRuntime.SaveWhileRunningInterval);
+        runtime.PersistIfDue(owner, log);
+
+        Assert.Equal(2, store.Saves);
+        Assert.Equal(new[] { "remembered controllers not saved: simulated failure", "remembered controllers saved again" }, log.Messages);
+        runtime.Stop();
+    }
+
+    // FanControl's Update runs PersistIfDue holding the lock over every device it drives. With no
+    // save due it returns at once, even while another thread (a worker remembering a sensor, a late
+    // build) is inside a save, a file write flushed to disk that a stalled disk can hold for seconds.
+    [Fact]
+    public void PersistIfDue_WithNoSaveDue_DoesNotWaitForAnotherThreadsSave() {
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(new FakeClock(), store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(log);
+        runtime.Start(owner, new[] { new KeyValuePair<string, IFanDevice>("a", new FakeFanDevice("c0")) }, log);
+        runtime.Persist(log); // saved just now: nothing is due for a quarter of an hour
+        using var inSave = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        store.DuringSave = () => {
+            inSave.Set();
+            release.Wait();
+        };
+        var saver = new Thread(() => runtime.Persist(log));
+        saver.Start();
+        Assert.True(inSave.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
+
+        var update = new Thread(() => runtime.PersistIfDue(owner, log));
+        update.Start();
+        // Update must return while the other thread's write is still held: one that waited for it
+        // would wait until the release below, which comes only after this bound.
+        bool returnedWhileTheSaveRan = update.Join(TestWait.Eventually);
+
+        release.Set();
+        saver.Join();
+        update.Join();
+        runtime.Stop();
+        Assert.True(returnedWhileTheSaveRan, "PersistIfDue was still blocked behind another thread's save, with no save due");
+        Assert.Equal(2, store.Saves);
+    }
+
+    // A save is due, but another thread is inside one: Update skips its own rather than wait for that
+    // write, since the save in flight is as new as its own would be and starts the interval again.
+    [Fact]
+    public void PersistIfDue_WhileAnotherThreadSaves_SkipsItsOwnSave_WithoutWaiting() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(log);
+        runtime.Start(owner, new[] { new KeyValuePair<string, IFanDevice>("a", new FakeFanDevice("c0")) }, log);
+        using var inSave = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        store.DuringSave = () => {
+            inSave.Set();
+            release.Wait();
+        };
+        var saver = new Thread(() => runtime.Persist(log));
+        saver.Start();
+        Assert.True(inSave.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
+        clock.Advance(PluginRuntime.SaveWhileRunningInterval); // due by the time of the save in flight
+
+        var update = new Thread(() => runtime.PersistIfDue(owner, log));
+        update.Start();
+        // Update must return while the other thread's write is still held: one that waited for it
+        // would wait until the release below, which comes only after this bound.
+        bool returnedWhileTheSaveRan = update.Join(TestWait.Eventually);
+
+        release.Set();
+        saver.Join();
+        update.Join();
+        runtime.Stop();
+        Assert.True(returnedWhileTheSaveRan, "PersistIfDue was still blocked behind another thread's save");
+        Assert.Equal(1, store.Saves);
+        Assert.Empty(log.Messages);
+    }
+
+    // A save is due when Update looks, and another thread saves before Update reaches the gate: the
+    // save that landed starts the interval again, so Update does not write the file a second time.
+    [Fact]
+    public void PersistIfDue_WhenAnotherThreadSavesAfterItFoundASaveDue_DoesNotSaveAgain() {
+        var clock = new FakeClock();
+        var hooked = new ClockWithHook(clock);
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(hooked, store) { TicksByHandOnly = true };
+        var log = new FakeLogger();
+        var owner = new object();
+        runtime.Restore(log);
+        runtime.Start(owner, new[] { new KeyValuePair<string, IFanDevice>("a", new FakeFanDevice("c0")) }, log);
+        runtime.Persist(log);
+        clock.Advance(PluginRuntime.SaveWhileRunningInterval);
+
+        // Update's first read of the clock is the check that finds the save due, made with the time
+        // of the last save already read; the other thread saves inside that read.
+        hooked.RunOnRead(1, () => {
+            var saver = new Thread(() => runtime.Persist(log));
+            saver.Start();
+            Assert.True(saver.Join(TestWait.Eventually));
+        });
+        runtime.PersistIfDue(owner, log);
+
+        runtime.Stop();
+        Assert.Equal(2, store.Saves);
+    }
+
+    // Restore marks the saved controllers as read, so saves go through again, only inside the lock
+    // that merges them in: a save from another thread while Restore runs (a late build, a stand-in's
+    // adoption, a loop that outlived its stop) either is refused or writes the file with them, never
+    // the memory without them over the file. The file was unreadable at the first Initialize (the
+    // only way a plugin thread runs before it has been read), and that scan built "b". The save is
+    // made from the store's own load, after the file is read and before Restore merges it.
+    [Fact]
+    public void Restore_ASaveFromAnotherThreadWhileItRuns_NeverWritesTheFileWithoutWhatTheFileHeld() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore { UnreadableLoads = 1 };
+        store.Stored.Add(new StoredController("a", Remembered("a", 0), clock.UtcNow));
+        var runtime = new PluginRuntime(clock, store);
+        var log = new FakeLogger();
+        runtime.Restore(log);
+        _ = runtime.Remember("b", Remembered("b", 1));
+        bool savedBetweenReadAndMerge = false;
+        int savesMidRestore = -1;
+        store.AfterRead = () => {
+            store.AfterRead = null;
+            var late = new Thread(() => runtime.Persist(log));
+            late.Start();
+            Assert.True(late.Join(TestWait.Eventually));
+            savesMidRestore = store.Saves;
+            savedBetweenReadAndMerge = true;
+        };
+
+        runtime.Restore(log);
+
+        // The save between the read and the merge was refused, so the file still holds "a".
+        Assert.True(savedBetweenReadAndMerge);
+        Assert.Equal(0, savesMidRestore);
+        Assert.Equal(new[] { "a" }, store.Snapshot().Select(c => c.Key));
+        runtime.Persist(log);
+        Assert.Equal(new[] { "a", "b" }, store.Snapshot().Select(c => c.Key));
+    }
+
+    // A file an earlier version saved has no time of its own and is aged from its newest controller
+    // time, as before; one with a saved time is aged from that, however old its controllers are.
+    [Fact]
+    public void Restore_AgesFromTheSavedTime_WhenTheFileHasOne() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("a", Remembered("a", 0), clock.UtcNow - TimeSpan.FromDays(29)));
+        store.SavedUtc = clock.UtcNow;
+        clock.Advance(TimeSpan.FromDays(100));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+        clock.Advance(TimeSpan.FromDays(2));
+        runtime.ForgetExpired(new FakeLogger());
+
+        Assert.Null(runtime.Recall("a"));
+    }
+
+    // A controller time at the end of the calendar (a damaged file) beside a sane saved time: moved
+    // on by the weeks off it would throw out of Initialize into FanControl at every start. It is taken
+    // as now, and the rest are not moved on, since the latest time in the file is taken as the last run.
+    [Fact]
+    public void Restore_OfAControllerSeenInTheYear9999_DoesNotThrow_AndMovesNothingPastNow() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("damaged", Remembered("damaged", 0), DateTime.MaxValue));
+        store.Stored.Add(new StoredController("a", Remembered("a", 1), clock.UtcNow - TimeSpan.FromDays(20)));
+        store.SavedUtc = clock.UtcNow;
+        clock.Advance(TimeSpan.FromDays(40));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+        runtime.Persist(new FakeLogger());
+
+        Assert.Equal(clock.UtcNow, store.Stored.Single(stored => stored.Key == "damaged").LastSeenUtc);
+        Assert.Equal(clock.UtcNow - TimeSpan.FromDays(60), store.Stored.Single(stored => stored.Key == "a").LastSeenUtc);
+        clock.Advance(PluginRuntime.ForgetAfter + TimeSpan.FromDays(1));
+        runtime.ForgetExpired(new FakeLogger());
+        Assert.Null(runtime.Recall("damaged"));
+    }
+
+    // A file saved on a boot with the clock years back, its controllers seen with the right clock
+    // before: aged from that saved time, a controller missing for good would be moved years into the
+    // future and kept for years. The later controller time is taken as the last run instead.
+    [Fact]
+    public void Restore_OfAFileSavedWithTheClockYearsBack_AgesFromItsNewestControllerTime() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("gone", Remembered("gone", 0), clock.UtcNow - TimeSpan.FromDays(25)));
+        store.Stored.Add(new StoredController("a", Remembered("a", 1), clock.UtcNow));
+        store.SavedUtc = clock.UtcNow - TimeSpan.FromDays(7 * 365);
+        clock.Advance(TimeSpan.FromDays(3));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+        runtime.Persist(new FakeLogger());
+
+        Assert.All(store.Stored, stored => Assert.True(stored.LastSeenUtc <= clock.UtcNow, stored.Key + " is not in the future"));
+        Assert.Equal(clock.UtcNow - TimeSpan.FromDays(25), store.Stored.Single(stored => stored.Key == "gone").LastSeenUtc);
+        clock.Advance(TimeSpan.FromDays(6));
+        runtime.ForgetExpired(new FakeLogger());
+        Assert.Null(runtime.Recall("gone"));
+    }
+
+    // A newest time after now means the clock went back since it was saved: nothing is moved on, and
+    // the time after now is brought back to now, so that controller is kept a whole window from now.
+    [Fact]
+    public void Restore_WithTheClockBehindWhatWasSaved_MovesNothingOn_AndBringsATimeAfterNowBackToNow() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("ahead", Remembered("ahead", 0), clock.UtcNow + TimeSpan.FromDays(1)));
+        store.Stored.Add(new StoredController("stale", Remembered("stale", 1), clock.UtcNow - TimeSpan.FromDays(31)));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+
+        Assert.NotNull(runtime.Recall("ahead"));
+        Assert.Null(runtime.Recall("stale"));
+        Assert.Equal(2, runtime.IndexFor("new", new HashSet<int>())); // 1 is kept for stale
+        runtime.Persist(new FakeLogger());
+        Assert.Equal(clock.UtcNow, store.Stored.Single(stored => stored.Key == "ahead").LastSeenUtc);
+        Assert.Equal(clock.UtcNow - TimeSpan.FromDays(31), store.Stored.Single(stored => stored.Key == "stale").LastSeenUtc);
+    }
+
+    // The wired sensor ids carry the index, so a controller let go keeps its number: one that comes
+    // back gets it again, and a new one never takes it meanwhile.
+    [Fact]
+    public void ForgetExpired_KeepsTheIndexOfWhatItLetsGo_ForItAlone() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store);
+        runtime.Restore(new FakeLogger());
+        _ = runtime.Remember("a", Remembered("a", 0));
+        _ = runtime.Remember("b", Remembered("b", 1));
+        clock.Advance(PluginRuntime.ForgetAfter + TimeSpan.FromDays(1));
+        _ = runtime.Remember("b", Remembered("b", 1));
+
+        runtime.ForgetExpired(new FakeLogger());
+
+        Assert.Null(runtime.Recall("a"));
+        Assert.Equal(2, runtime.IndexFor("new", new HashSet<int>()));
+        runtime.Persist(new FakeLogger());
+        StoredController kept = store.Stored.Single(stored => stored.IsReservation);
+        Assert.Equal("a", kept.Key);
+        Assert.Equal(0, kept.Controller.Index);
+        Assert.Empty(kept.Controller.Ids);
+
+        Assert.Equal(0, runtime.IndexFor("a", new HashSet<int>()));
+        Assert.NotEqual(0, runtime.IndexFor("a", new HashSet<int> { 0 })); // already taken: a free one
+        _ = runtime.Remember("a", Remembered("a", 0));
+        runtime.Persist(new FakeLogger());
+        Assert.DoesNotContain(store.Stored, stored => stored.IsReservation);
+    }
+
+    // A kept index is read back with the rest, and is not stood in for. One that a remembered
+    // controller, or an earlier kept index, has is not kept, and neither is one under the key of a
+    // controller still remembered.
+    [Fact]
+    public void Restore_KeepsTheIndicesSaved_UnlessAnotherControllerHasThem() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("a", Remembered("a", 0), clock.UtcNow));
+        store.Stored.Add(new StoredController("a", Remembered("a", 5), clock.UtcNow, isReservation: true));
+        store.Stored.Add(new StoredController("b", Remembered("b", 0), clock.UtcNow, isReservation: true));
+        store.Stored.Add(new StoredController("c", Remembered("c", 2), clock.UtcNow, isReservation: true));
+        store.Stored.Add(new StoredController("d", Remembered("d", 2), clock.UtcNow, isReservation: true));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+
+        Assert.Equal(new[] { "a" }, runtime.Remembered().Select(entry => entry.Key));
+        Assert.Equal(2, runtime.IndexFor("c", new HashSet<int>()));
+        Assert.Equal(1, runtime.IndexFor("d", new HashSet<int>()));
+        Assert.Equal(1, runtime.IndexFor("b", new HashSet<int>()));
+    }
+
+    // A file holding only kept indices has no time to age from: nothing is moved.
+    [Fact]
+    public void Restore_OfOnlyKeptIndices_KeepsThem() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("a", Remembered("a", 0), clock.UtcNow - TimeSpan.FromDays(400), isReservation: true));
+        var runtime = new PluginRuntime(clock, store);
+
+        runtime.Restore(new FakeLogger());
+
+        Assert.Equal(0, runtime.RememberedCount);
+        Assert.Equal(1, runtime.IndexFor("new", new HashSet<int>()));
+        Assert.Equal(0, runtime.IndexFor("a", new HashSet<int>()));
+    }
+
+    // A scan that ran while the file could not be read numbered without it. One it numbered onto an
+    // index the file keeps for another controller is let go, to be numbered again; the controller
+    // the index is kept for, built at it, is that controller back.
+    [Fact]
+    public void Restore_ReadLate_LetsGoOfOneNumberedOntoAnotherControllersKeptIndex() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore { UnreadableLoads = 1 };
+        store.Stored.Add(new StoredController("gone", Remembered("gone", 0), clock.UtcNow, isReservation: true));
+        store.Stored.Add(new StoredController("back", Remembered("back", 1), clock.UtcNow, isReservation: true));
+        store.Stored.Add(new StoredController("moved", Remembered("moved", 3), clock.UtcNow, isReservation: true));
+        var runtime = new PluginRuntime(clock, store);
+        var logger = new FakeLogger();
+        runtime.Restore(logger);
+        _ = runtime.Remember("guess", Remembered("guess", 0));
+        _ = runtime.Remember("back", Remembered("back", 1));
+        _ = runtime.Remember("moved", Remembered("moved", 2));
+
+        runtime.Restore(logger);
+
+        Assert.Null(runtime.Recall("guess"));
+        Assert.Contains("controller guess was numbered 0 before the saved controllers could be read; it is numbered again at the next scan", logger.Messages);
+        Assert.Equal(1, runtime.Recall("back")!.Index);
+        Assert.Equal(2, runtime.Recall("moved")!.Index);
+        Assert.Equal(4, runtime.IndexFor("guess", new HashSet<int> { 3 })); // 0 kept for gone, 1 and 2 remembered
+        runtime.Persist(logger);
+        Assert.Equal(new[] { "gone" }, store.Stored.Where(stored => stored.IsReservation).Select(stored => stored.Key));
+    }
+
+    // A sensor id belongs to one controller. A file that gives one to two (not one this writes, or
+    // a merge of a file read late) leaves it with the controller seen last, the lower index on a tie,
+    // and OwnerOf and Owners give the same owner for every id.
+    [Fact]
+    public void Restore_ASensorRememberedUnderTwoControllers_IsLeftWithTheOneSeenLast() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        store.Stored.Add(new StoredController("older", Pair("older", 0, "LianLi/wa/ctl", "LianLi/wb/ctl"), clock.UtcNow - TimeSpan.FromHours(1)));
+        store.Stored.Add(new StoredController("newer", Receiver("newer", 1, "LianLi/wa/ctl"), clock.UtcNow));
+        store.Stored.Add(new StoredController("tie", Receiver("tie", 2, "LianLi/wa/ctl"), clock.UtcNow));
+        var runtime = new PluginRuntime(clock, store);
+        var logger = new FakeLogger();
+
+        runtime.Restore(logger);
+
+        Assert.Equal(new[] { "LianLi/wb/ctl" }, runtime.Recall("older")!.Ids);
+        Assert.Equal(new[] { "LianLi/wa/ctl" }, runtime.Recall("newer")!.Ids);
+        Assert.Empty(runtime.Recall("tie")!.Ids);
+        Assert.Contains("remembered controller older let go of 1 sensor(s) another controller seen later also had: LianLi/wa/ctl", logger.Messages);
+        Dictionary<string, string> owners = runtime.Owners();
+        Assert.All(owners, owner => Assert.Equal(runtime.OwnerOf(owner.Key), owner.Value));
+        Assert.Equal("newer", owners["LianLi/wa/ctl"]);
     }
 }

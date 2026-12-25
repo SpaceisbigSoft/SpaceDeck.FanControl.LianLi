@@ -9,7 +9,9 @@ namespace FanControl.LianLi.Transport;
 /// gathers packets until one does not arrive (<c>WinUsb.ReadAll</c>); the HydroShift II OLED
 /// Curve's pump MCU and a FLEX receiver answer every command with exactly one packet
 /// (<c>WinUsbHS2.SendAndReadLed</c> and <c>WinUsbLed.SendAndRead</c>, each one write then one
-/// read), so a read takes that packet and does not wait for a second that never comes.
+/// read), so a read takes that packet and does not wait for a second that never comes. A reply that
+/// comes later than its read is left to the controller, which drains the pipe once it sees one
+/// (<c>Devices/StaleReplyDrain</c>).
 /// </summary>
 internal sealed class WinUsbPipePolicy {
     // L-Connect gives a dongle packet write 100 ms (WinUsb.RfSend: writer.Write(bytes, 100, ...)); a
@@ -24,9 +26,12 @@ internal sealed class WinUsbPipePolicy {
     private const uint PumpReadTimeoutMilliseconds = 200;
 
     // WinUsbLed.SendAndRead: writer.Write(sendBytes, 2000), since the receiver has to gather the
-    // chain's RF state to answer, then Led_Read with its default 100 ms.
+    // chain's RF state to answer. L-Connect 2.2.1 waits 300 ms for the status reply
+    // (GetLedStatus's SendAndReadStrict(array, 300)) and 100 ms for any other; the IN pipe has one
+    // timeout, so the plugin gives every reply the status read's 300 ms, which costs 200 ms more
+    // only for a speed reply that never comes.
     private const uint FlexReceiverWriteTimeoutMilliseconds = 2000;
-    private const uint FlexReceiverReadTimeoutMilliseconds = 100;
+    private const uint FlexReceiverReadTimeoutMilliseconds = 300;
 
     private WinUsbPipePolicy(uint writeTimeoutMilliseconds, uint readTimeoutMilliseconds, bool readsWholeReply) {
         WriteTimeoutMilliseconds = writeTimeoutMilliseconds;
@@ -42,7 +47,7 @@ internal sealed class WinUsbPipePolicy {
     public static WinUsbPipePolicy PumpMcu { get; } =
         new WinUsbPipePolicy(PumpWriteTimeoutMilliseconds, PumpReadTimeoutMilliseconds, readsWholeReply: false);
 
-    /// <summary>A FLEX or P28 V2 chain's USB receiver: 2000 ms per write, 100 ms for its one reply packet.</summary>
+    /// <summary>A FLEX or P28 V2 chain's USB receiver: 2000 ms per write, 300 ms for its one reply packet.</summary>
     public static WinUsbPipePolicy FlexReceiver { get; } =
         new WinUsbPipePolicy(FlexReceiverWriteTimeoutMilliseconds, FlexReceiverReadTimeoutMilliseconds, readsWholeReply: false);
 

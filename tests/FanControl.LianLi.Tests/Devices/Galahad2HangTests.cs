@@ -37,7 +37,7 @@ public sealed class Galahad2HangTests : IDisposable {
         HidTransport transport = HidTransport.Open(
             new HidInterface(0x0416, VisionProductId, Path, new HidCapabilities(0xFF1B, 64, 1024, 33)), _hid, _log, gate, new FakeTransferDelay(), CancellationToken.None);
         _controller = new Galahad2Controller(0, transport, VisionProductId, _clock, _log, _handoff);
-        _loop = new ControllerLoop(0, _controller, _log, 1000);
+        _loop = new ControllerLoop(0, _controller, _log, 1000, _clock);
         _hid.OnCall = call => {
             if (call.StartsWith("WriteFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();

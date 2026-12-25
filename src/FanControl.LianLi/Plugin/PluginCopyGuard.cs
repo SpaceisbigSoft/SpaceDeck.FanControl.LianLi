@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
 
 namespace FanControl.LianLi.Plugin;
@@ -57,6 +59,13 @@ internal sealed class PluginCopyGuard {
     // The plugin instance this copy's claim is held for, or null when this copy holds none.
     private object? _owner;
 
+    // Whether the claim was taken with another copy loaded beside this one (DrivesBesideAnotherCopy).
+    private bool _beside;
+
+    // Whether this copy drives without the claim, which another program holds (see TryActivate):
+    // each activation tries to take it again, so the claim is held as soon as it is free.
+    private bool _unclaimed;
+
     // The last decision logged: why this copy is idle, or why it drives while a newer copy is
     // loaded; null when it drives with nothing to say. Each is logged once while it stands, rather
     // than on every refresh, and going back to driving plainly is logged too.
@@ -73,6 +82,39 @@ internal sealed class PluginCopyGuard {
     // (the same build loaded from a second path) would otherwise ask on every pass.
     private bool _refreshForGoneFile;
     private bool _askedForGoneFile;
+
+    // The instance whose last activation found the claim held by another copy, with nothing else
+    // keeping it idle (no copy without the guard running): it takes the fans once the claim frees
+    // (TakeOverDue). Null otherwise.
+    private object? _waiting;
+
+    // When an instance waiting for the claim last looked at it, and last asked FanControl for the
+    // refresh that hands it the fans, and whether that ask has been logged since this copy last
+    // took over (TakeOverDue). Kept here, process-wide, because FanControl makes a new plugin object
+    // on every refresh: kept on the object, each refresh would look and ask again at once and log
+    // the ask again, with nothing to bound how often.
+    private DateTime _lastClaimLookUtc = DateTime.MinValue;
+    private DateTime? _takeOverAskedUtc;
+    private bool _takeOverLogged;
+
+    // A look at the claim that threw: the failures logged, each text once for the life of the
+    // process, how many looks in a row have failed, and whether this run's failure was logged, so
+    // its end is too. A failure's text is its exception's type and message, few in number; past
+    // MaximumLookFailuresLogged of them no new one is logged.
+    private readonly HashSet<string> _lookFailuresLogged = new HashSet<string>(StringComparer.Ordinal);
+    private int _failedLooks;
+    private bool _lookFailureLogged;
+
+    // Often enough that the fans are without a driver for a few seconds at most; the claim is a
+    // named semaphore, so a look costs a kernel call.
+    internal static readonly TimeSpan ClaimLookInterval = TimeSpan.FromSeconds(5);
+
+    // Longer than a refresh takes, so a refresh already on its way is not asked for again.
+    internal static readonly TimeSpan TakeOverAskInterval = TimeSpan.FromSeconds(30);
+
+    // Far more texts than the semaphore's creation throws, so a bug giving each failure a text of
+    // its own still writes only this many lines.
+    internal const int MaximumLookFailuresLogged = 16;
 
     // The winners this copy has already driven beside. Beside one a second time, the winner has had
     // its chance to remove this copy and has not: it is disabled, or the rename was refused.
@@ -147,7 +189,8 @@ internal sealed class PluginCopyGuard {
             }
 
             if (Claim(owner)) {
-                Watch(own, others.Count > 0);
+                _beside = others.Count > 0;
+                Watch(own, _beside);
                 return Active(
                     own,
                     ownWins
@@ -161,11 +204,30 @@ internal sealed class PluginCopyGuard {
                     log);
             }
 
+            // The claim is held with no other copy loaded, and no copy in this process has ever
+            // tried to take it: another program created the name first. Staying idle would leave
+            // the fans undriven until FanControl restarts, so this copy drives without it, as a
+            // lone copy that cannot check for another drives.
+            if (others.Count == 0 && !_claim.MayBeHeldByACopy()) {
+                _owner = owner;
+                _unclaimed = true;
+                _beside = false;
+                Watch(own, beside: false);
+                return Active(
+                    own,
+                    "this copy of the plugin (" + own.ToString() + ") drives the fans: the name it claims to keep a second copy idle is held by another program, "
+                        + "not a copy of the plugin, and no other copy is loaded",
+                    log);
+            }
+
             // Another copy holds the claim. One whose file is still there after the renames could
             // not be removed, and starts first on every refresh, so it keeps the fans.
             PluginCopy? driving = ownWins ? StillThere(others) : null;
 
-            return Idle(
+            // Idle only while the claim is held: a copy still closing (its loops inside a device
+            // call keep it until they return) lets it go with nothing to refresh FanControl, so the
+            // newest copy watches for that (TakeOverDue).
+            bool idle = Idle(
                 others.Count == 0
                     ? "this copy of the plugin (" + own.ToString() + ") stays idle: another copy in this FanControl process is already driving the fans. "
                         + "Keep only one Lian Li plugin DLL in FanControl's Plugins folder"
@@ -177,7 +239,96 @@ internal sealed class PluginCopyGuard {
                                 + "It takes over at FanControl's next refresh, or straight away if FanControl is restarted"
                             : loser,
                 log);
+            // The newest copy waits for the claim; a loser leaves the fans to the newer copy holding it.
+            _waiting = ownWins ? owner : null;
+            return idle;
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="owner"/> is idle only because another copy holds the claim, so it
+    /// watches for the claim to free (<see cref="TakeOverDue"/>).
+    /// </summary>
+    public bool WaitsForClaim(object owner) {
+        lock (_sync) {
+            return ReferenceEquals(_waiting, owner);
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="owner"/>, idle because another copy held the claim, should ask
+    /// FanControl now for the refresh that hands it the fans: true once the claim is free, looked at
+    /// no more than every <see cref="ClaimLookInterval"/> and asked for no more than every
+    /// <see cref="TakeOverAskInterval"/>, by any instance of this copy. The first ask since this copy
+    /// last took over is logged. The look takes the claim and gives it straight back inside the
+    /// guard's lock, so no copy of this assembly can take it in between. False for an instance not
+    /// waiting for it (one that drives, or is idle for another reason), and once another instance of
+    /// this copy has activated since.
+    /// </summary>
+    public bool TakeOverDue(object owner, DateTime now, ILog log) {
+        if (log is null) {
+            throw new ArgumentNullException(nameof(log));
+        }
+
+        lock (_sync) {
+            if (!ReferenceEquals(_waiting, owner)
+                || (_takeOverAskedUtc is DateTime asked && ClockSpan.Since(now, asked) < TakeOverAskInterval)
+                || ClockSpan.Since(now, _lastClaimLookUtc) < ClaimLookInterval) {
+                return false;
+            }
+
+            _lastClaimLookUtc = now;
+            if (!ClaimFree(log)) {
+                return false;
+            }
+
+            if (!_takeOverLogged) {
+                _takeOverLogged = true;
+                log.Write("requesting a FanControl refresh: the other copy of the plugin has let the fans go, so this copy takes them over");
+            }
+
+            _takeOverAskedUtc = now;
+            return true;
+        }
+    }
+
+    // Whether the claim is free. While an instance waits, no instance of this copy holds the claim:
+    // one that took it since would have ended the wait (Active), so a take here never takes this
+    // copy's own claim. A look that fails counts as the claim not free, and the instance keeps
+    // waiting: FanControl stops a plugin after five exceptions from Update, looked up by its name,
+    // which a copy of the same build driving the fans shares.
+    private bool ClaimFree(ILog log) {
+        bool free;
+        try {
+            free = _claim.TryTake();
+            if (free) {
+                _claim.Release();
+            }
+        }
+#pragma warning disable CA1031 // host boundary: the look runs on FanControl's Update thread; a failure is logged and the instance keeps waiting
+        catch (Exception ex) {
+#pragma warning restore CA1031
+            _failedLooks++;
+            string text = ex.GetType().FullName + ": " + ex.Message;
+            if (_lookFailuresLogged.Count < MaximumLookFailuresLogged && _lookFailuresLogged.Add(text)) {
+                _lookFailureLogged = true;
+                log.Write("could not look whether the other copy of the plugin has let the fans go, so this copy keeps waiting: " + ex.ToString());
+            }
+
+            return false;
+        }
+
+        if (_failedLooks > 0) {
+            if (_lookFailureLogged) {
+                log.Write("looking whether the other copy of the plugin has let the fans go works again, after "
+                    + _failedLooks.ToString(CultureInfo.InvariantCulture) + " failed looks");
+            }
+
+            _failedLooks = 0;
+            _lookFailureLogged = false;
+        }
+
+        return free;
     }
 
     /// <summary>
@@ -212,6 +363,19 @@ internal sealed class PluginCopyGuard {
         }
     }
 
+    /// <summary>
+    /// Whether <paramref name="owner"/> holds the claim with another copy of the plugin loaded beside
+    /// this one. Such an instance must register at least one sensor: FanControl closes only an
+    /// instance that registered one, and hears its refresh only then, so one that registered nothing
+    /// would hold the claim for good once the other copy had renamed its file away, and that copy
+    /// would stay idle until FanControl was restarted.
+    /// </summary>
+    public bool DrivesBesideAnotherCopy(object owner) {
+        lock (_sync) {
+            return _beside && ReferenceEquals(_owner, owner);
+        }
+    }
+
     // The claim lives as long as the process, as this guard does: it holds a handle only while this
     // copy is active, and Release (from the plugin's Close) closes it, so nothing disposes it.
     private static PluginCopyGuard ForCurrentProcess() {
@@ -224,11 +388,12 @@ internal sealed class PluginCopyGuard {
     // Another instance of this copy taking over from the one that holds the claim keeps it: it is
     // the same copy, and FanControl may initialise the new instance before it closes the old.
     private bool Claim(object owner) {
-        if (_owner is null && !_claim.TryTake()) {
+        if ((_owner is null || _unclaimed) && !_claim.TryTake()) {
             return false;
         }
 
         _owner = owner;
+        _unclaimed = false;
         return true;
     }
 
@@ -239,9 +404,13 @@ internal sealed class PluginCopyGuard {
 
         _claim.Release();
         _owner = null;
+        _beside = false;
+        _unclaimed = false;
     }
 
     private bool Active(PluginCopy own, string? note, ILog log) {
+        _waiting = null;
+        _takeOverLogged = false;
         if (!string.Equals(note, _reported, StringComparison.Ordinal)) {
             log.Write(note ?? "this copy of the plugin (" + own.ToString() + ") now drives the fans");
             _reported = note;
@@ -252,6 +421,7 @@ internal sealed class PluginCopyGuard {
 
     private bool Idle(string reason, ILog log) {
         Unclaim();
+        _waiting = null;
         _watchedFile = null;
         _refreshForGoneFile = false;
         if (!string.Equals(reason, _reported, StringComparison.Ordinal)) {

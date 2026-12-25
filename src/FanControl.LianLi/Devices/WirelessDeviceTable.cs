@@ -16,9 +16,11 @@ namespace FanControl.LianLi.Devices;
 /// <item>a device heard for the first time is appended; if it names this master it is taken as bound,
 /// its receiver slot remembered and its targets started from what it reports;</item>
 /// <item>a device's countdown restarts whenever it is heard, and counts down on every read for
-/// every device but a Lancool 217, bound or not; every one whose countdown has run out is dropped
-/// from the table before the read goes out, so a device that comes back is appended as new and
-/// numbered last, as L-Connect numbers it;</item>
+/// every device, bound or not, but a Lancool 217, a V150 and a device in sync mode
+/// (<see cref="WirelessDevice.IsSync"/>: last heard on the receiver slot
+/// <see cref="WirelessProtocol.SyncReceiverType"/>, or saved in sync mode on the locked list); every one whose countdown has run out is dropped from the table before the read
+/// goes out, so a device that comes back is appended as new and numbered last, as L-Connect
+/// numbers it;</item>
 /// <item>a bound device that shares its receiver slot with another of this master's devices more than
 /// four reads running is either a ghost - an address that differs from the other's only in a first
 /// byte of 1, which L-Connect removes and never re-adds - or a conflict L-Connect would resolve by unbinding.</item>
@@ -41,6 +43,10 @@ internal sealed class WirelessDeviceTable {
     // RefreshList unbinds a newly heard device once twelve are bound, counting it.
     private const int MaximumBound = 12;
 
+    // The subject the refusal line's budget is kept under: one for the whole table, not one per
+    // address, since each refused address is a new one.
+    private const string RefusedSubject = "any device";
+
     // RefreshList acts on a receiver slot conflict once ConflictCnt is past 4.
     private const int ConflictsTolerated = 4;
 
@@ -61,10 +67,25 @@ internal sealed class WirelessDeviceTable {
     private readonly int _index;
     private readonly ILog _log;
 
-    /// <summary>An empty table for controller <paramref name="index"/>.</summary>
-    public WirelessDeviceTable(int index, ILog log) {
+    // Whether a line about a device's comings and goings is written: given the device's address and
+    // which line, true for its first three of that line in an hour, so a device on a weak link that is
+    // dropped and heard again all day writes them a few times an hour, not every time.
+    private readonly Func<string, string, bool> _isLogged;
+
+    /// <summary>An empty table for controller <paramref name="index"/>, writing every line.</summary>
+    public WirelessDeviceTable(int index, ILog log)
+        : this(index, log, (address, line) => true) {
+    }
+
+    /// <summary>
+    /// An empty table for controller <paramref name="index"/>, writing a device's lost, dropped,
+    /// heard-again and bound lines when <paramref name="isLogged"/>, given its address and the line,
+    /// says so (the controller's hourly budget for them).
+    /// </summary>
+    public WirelessDeviceTable(int index, ILog log, Func<string, string, bool> isLogged) {
         _index = index;
         _log = log ?? throw new ArgumentNullException(nameof(log));
+        _isLogged = isLogged ?? throw new ArgumentNullException(nameof(isLogged));
     }
 
     /// <summary>Every device on the table, in first-heard order.</summary>
@@ -90,8 +111,14 @@ internal sealed class WirelessDeviceTable {
 
         _devices.Clear();
         foreach (WirelessLockedDevice saved in locked) {
-            var device = new WirelessDevice(saved.Record);
+            var device = new WirelessDevice(saved.Record) { IsSync = saved.IsSync };
             device.TakeAsBound(saved.TargetReceiverType, saved.TargetPwm);
+
+            // L-Connect saves a device's target as it holds it, which is not always a slot: 254 for one
+            // it never bound itself (2.2.1 also saves the devices the ARGB sync box holds), 0 for one it
+            // was unbinding. SyncControlInfo replaces such a target before it sends one; the plugin
+            // takes the slot the device reports instead, since it never re-slots a device.
+            device.IsTargetReceiverTypeUnset = !WirelessProtocol.IsAssignedReceiverType(saved.TargetReceiverType);
             _devices.Add(device);
         }
 
@@ -99,8 +126,9 @@ internal sealed class WirelessDeviceTable {
     }
 
     /// <summary>
-    /// Stop keeping the locked list, as L-Connect does once none of its devices names this master
-    /// any more (<c>RFController.LockDevice(false)</c>); from the next read the table works as usual.
+    /// Stop keeping the locked list, as L-Connect does once none of its devices names this master or
+    /// the sync box any more (<c>RFController.LockDevice(false)</c>); from the next read the table
+    /// works as usual.
     /// </summary>
     public void Unlock() => IsLocked = false;
 
@@ -156,10 +184,13 @@ internal sealed class WirelessDeviceTable {
         }
 
         // RefreshList counts the read down before it is even sent, for every device but a Lancool
-        // 217 (RecType[0] != LC217), and drops whatever has run out before the request goes out, so a
-        // read that then fails still drops. A locked list drops nothing.
+        // 217, a V150 and a device in sync mode (2.2.1: RecType[0] != LC217 && != V150 && !IsSync;
+        // 2.1.29 counted the V150 down too), and drops whatever has run out before the request goes
+        // out, so a read that then fails still drops. A locked list drops nothing. Both removal
+        // passes also skip a device in sync mode, which never counts down and is at its full
+        // countdown whenever it was heard, so the countdown alone keeps it.
         foreach (WirelessDevice device in _devices) {
-            if (device.Kind != WirelessDeviceKind.CaseFans) {
+            if (CountsDown(device)) {
                 device.Live--;
             }
 
@@ -212,7 +243,7 @@ internal sealed class WirelessDeviceTable {
 
                 device = new WirelessDevice(record);
                 _devices.Add(device);
-                if (_droppedWhileBound.Remove(record.MacText)) {
+                if (_droppedWhileBound.Remove(record.MacText) && _isLogged(device.MacText, "heard again")) {
                     // Back after being dropped: a fresh entry, tried as any device first heard is;
                     // only the log tells it from a new one.
                     _log.Write(string.Format(CultureInfo.InvariantCulture, "W{0}:{1} heard again", _index, device.MacText));
@@ -225,6 +256,10 @@ internal sealed class WirelessDeviceTable {
             device.EverHeard = true;
             if (record.IsBoundTo(masterMac) && !device.IsBound) {
                 TakeAsBound(device, first);
+            }
+
+            if (device.IsTargetReceiverTypeUnset && record.IsBoundTo(masterMac)) {
+                TakeReportedSlot(device);
             }
 
             // RefreshList checks receiver slots only while the list is not locked.
@@ -246,6 +281,11 @@ internal sealed class WirelessDeviceTable {
 
         return conflict;
     }
+
+    private static bool CountsDown(WirelessDevice device)
+        => device.Kind != WirelessDeviceKind.CaseFans
+            && device.Kind != WirelessDeviceKind.V150
+            && !device.IsSync;
 
     private void HearMaster(WirelessDeviceRecord record) {
         foreach (WirelessMaster master in _masters) {
@@ -269,10 +309,16 @@ internal sealed class WirelessDeviceTable {
 
         // A refused device is looked at again on every read that carries it: a bound device can be
         // dropped (its countdown runs even while bound), and then there is room for it. The refusal
-        // is logged once, not on every read.
+        // is logged once, not on every read, and only within one budget for every address: the
+        // radio protocol is not authenticated, so a receiver or a neighbour reporting a stream of
+        // new addresses naming this master would otherwise write a line for each.
         if (bound >= MaximumBound) {
             if (!device.IsRefused) {
                 device.IsRefused = true;
+                if (!_isLogged(RefusedSubject, "refused")) {
+                    return;
+                }
+
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "W{0}:{1} names this master but {2} devices already do; L-Connect would unbind it, so it is not driven",
@@ -289,6 +335,10 @@ internal sealed class WirelessDeviceTable {
             : first ? string.Empty : " (first heard unbound; L-Connect would unbind it, the plugin drives it)";
         device.IsRefused = false;
         device.TakeAsBound();
+        if (!_isLogged(device.MacText, "bound")) {
+            return;
+        }
+
         _log.Write(string.Format(
             CultureInfo.InvariantCulture,
             "W{0}:{1} bound to this master{2}: type {3}, {4} fan(s), receiver slot {5}, channel {6}",
@@ -299,6 +349,20 @@ internal sealed class WirelessDeviceTable {
             device.Record.FanCount,
             device.Record.ReceiverType,
             device.Record.Channel));
+    }
+
+    // A device restored from the locked list with a target that was never a slot, now naming this
+    // master: its target is the slot it reports, as a device first heard is taken on the slot it reports.
+    private void TakeReportedSlot(WirelessDevice device) {
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            "W{0}:{1} was saved on L-Connect's locked list with receiver slot {2}, which is not a slot; it is kept on slot {3}, the one it reports",
+            _index,
+            device.MacText,
+            device.TargetReceiverType,
+            device.Record.ReceiverType));
+        device.TargetReceiverType = device.Record.ReceiverType;
+        device.IsTargetReceiverTypeUnset = false;
     }
 
     // True when the device shares its receiver slot with another of this master's devices.
@@ -346,7 +410,7 @@ internal sealed class WirelessDeviceTable {
                 if (device.IsLost) {
                     device.IsLost = false;
                     device.ReapplySavedLook();
-                    Report(device, "heard again");
+                    Report(device, "heard again", "heard again");
                 }
 
                 continue;
@@ -354,7 +418,7 @@ internal sealed class WirelessDeviceTable {
 
             if (++device.MissedReads == WirelessDevice.MaximumMissedReads) {
                 device.IsLost = true;
-                Report(device, string.Format(
+                Report(device, "lost", string.Format(
                     CultureInfo.InvariantCulture, "not heard for {0} list reads; reading no speed until it is", WirelessDevice.MaximumMissedReads));
             }
         }
@@ -374,7 +438,7 @@ internal sealed class WirelessDeviceTable {
                 _droppedWhileBound.Add(device.MacText);
             }
 
-            Report(device, string.Format(
+            Report(device, "dropped", string.Format(
                 CultureInfo.InvariantCulture,
                 "not heard for {0} list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
                 WirelessDevice.MaximumMissedReads));
@@ -404,8 +468,8 @@ internal sealed class WirelessDeviceTable {
         }
     }
 
-    private void Report(WirelessDevice device, string what) {
-        if (device.IsBound) {
+    private void Report(WirelessDevice device, string line, string what) {
+        if (device.IsBound && _isLogged(device.MacText, line)) {
             _log.Write(string.Format(CultureInfo.InvariantCulture, "W{0}:{1} {2}", _index, device.MacText, what));
         }
     }

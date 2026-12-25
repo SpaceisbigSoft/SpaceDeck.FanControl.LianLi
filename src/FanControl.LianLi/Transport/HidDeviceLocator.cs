@@ -83,6 +83,17 @@ internal sealed class HidDeviceLocator {
                 continue;
             }
 
+            // The original Uni Hub also has a HID interface, which refuses every report; the hub is
+            // driven over its WinUSB interface, found by WinUsbDeviceLocator, so this one is never
+            // opened.
+            if (WinUsbDeviceLocator.IsWinUsbDevice(pathVendorId, pathProductId)) {
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "  HID interface {0} belongs to a device driven over WinUSB; passed over",
+                    path));
+                continue;
+            }
+
             LocatedDevice? device = ReadCandidate(path, vendorIds, productIds, token);
             if (device != null) {
                 located.Add(device);
@@ -96,7 +107,9 @@ internal sealed class HidDeviceLocator {
     /// Read the capabilities of a HID interface that is not already known - one remembered from an
     /// earlier run, or one whose capabilities the scan could not read - to open a transport on it.
     /// Throws <see cref="IOException"/>, saying why, when the interface is not there or will not say;
-    /// <see cref="OperationCanceledException"/> once <paramref name="token"/> is cancelled.
+    /// <see cref="OperationCanceledException"/> once <paramref name="token"/> is cancelled, including
+    /// for a native call the cancel itself cut short, so a retried open does not log that cancel as a
+    /// failure of the device each time.
     /// </summary>
     public HidInterface ReadInterface(LocatedDevice located, CancellationToken token) {
         if (located is null) {
@@ -104,14 +117,19 @@ internal sealed class HidDeviceLocator {
         }
 
         token.ThrowIfCancellationRequested();
-        using SafeHandle handle = _hid.OpenQueryHandle(located.DevicePath, out int error)
-            ?? throw new IOException(error == ErrorFileNotFound || error == ErrorPathNotFound
+        SafeHandle? opened = _hid.OpenQueryHandle(located.DevicePath, out int error);
+        if (opened is null) {
+            token.ThrowIfCancellationRequested();
+            throw new IOException(error == ErrorFileNotFound || error == ErrorPathNotFound
                 ? "No HID device is present at " + located.DevicePath
                 : string.Format(
                     CultureInfo.InvariantCulture, "Failed to open HID device at {0} (error {1}).", located.DevicePath, error));
+        }
 
+        using SafeHandle handle = opened;
         token.ThrowIfCancellationRequested();
         if (!ReadCapabilities(_hid, handle, out HidCapabilities capabilities, out error, token)) {
+            token.ThrowIfCancellationRequested();
             throw new IOException(string.Format(
                 CultureInfo.InvariantCulture,
                 "Report capabilities of {0} could not be read (error {1}).",

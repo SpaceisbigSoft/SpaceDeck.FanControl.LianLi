@@ -13,20 +13,28 @@ namespace FanControl.LianLi.Devices;
 /// command-packet controllers (Uni Fan TL, Galahad II Trinity) have no <c>IFanProtocol</c>
 /// and are identified by <see cref="Classify"/> instead, as are the L-Wireless dongles in
 /// <see cref="WirelessProductIds"/>, the HydroShift II OLED Curve's pump MCU in
-/// <see cref="HydroShiftCurveProductIds"/> and the FLEX receivers in
-/// <see cref="FlexReceiverProductIds"/>. The Strimer Plus (0xA200) is a
+/// <see cref="HydroShiftCurveProductIds"/>, the FLEX receivers in
+/// <see cref="FlexReceiverProductIds"/> and the original Uni Hub (0x0CF2:0x7750), a WinUSB device
+/// driven with vendor control transfers, in <see cref="LegacyUniHubProductIds"/>. The Strimer Plus (0xA200) is a
 /// lighting-only device listed in <see cref="LightingProductIds"/>. Unknown ids classify as
 /// <see cref="DeviceKind.Unknown"/> and produce no controller and no writes.
 /// </summary>
 internal sealed class DeviceCatalog {
     // The two USB vendors. The Uni family is one vendor; the command-packet family another.
-    private const int UniVendorId = 0x0CF2;
+    internal const int UniVendorId = 0x0CF2;
     private const int CommandPacketVendorId = 0x0416;
 
+    // Uni product ids the plugin also names outside this table: the SL-Infinity and SL-Infinity N
+    // share a lighting encoder, the N is numbered after every other controller, and the Strimer Plus
+    // is lighting-only.
+    internal const int SlInfinityProductId = 0xA102;
+    internal const int SlInfinityNProductId = 0x5254;
+    internal const int StrimerPlusProductId = 0xA200;
+
     // 0x0416 product ids. The Galahad ships in two SKUs (performance / regular) on distinct pids.
-    private const int TlFanProductId = 0x7372;
-    private const int Galahad2PerformanceProductId = 0x7371;
-    private const int Galahad2RegularProductId = 0x7373;
+    internal const int TlFanProductId = 0x7372;
+    internal const int Galahad2PerformanceProductId = 0x7371;
+    internal const int Galahad2RegularProductId = 0x7373;
 
     // Galahad II Vision (0x7391/0x7395) and HydroShift LCD (0x7398/0x7399/0x739A) are AIOs that speak
     // the SAME 64-byte command packet as the Galahad II Trinity: handshake 0x81, SetPump 0x8A, SetFan
@@ -55,10 +63,10 @@ internal sealed class DeviceCatalog {
 
         _byProductId = new Dictionary<int, IFanProtocol>
         {
-            { 0x7750, sl },         // Uni Hub (legacy)
             { 0xA100, sl },         // Uni SL
             { 0xA101, al },         // Uni AL
-            { 0xA102, slInfinity }, // Uni SL-Infinity
+            { SlInfinityProductId, slInfinity }, // Uni SL-Infinity
+            { SlInfinityNProductId, slInfinity }, // Uni SL-Infinity N - L-Connect drives it as an SL-Infinity, firmware upgrade aside
             { 0xA103, slV2 },       // Uni SL v2
             { 0xA104, alV2 },       // Uni AL v2
             { 0xA105, slV2 },       // Uni SL v2 (alternate pid)
@@ -73,7 +81,7 @@ internal sealed class DeviceCatalog {
         CommandPacketProductIds = new[] { TlFanProductId }.Concat(Galahad2ProductIds).ToArray();
 
         // Lighting-only products (no fan protocol) the Lighting build still locates to drive RGB.
-        LightingProductIds = new[] { 0xA200 }; // Strimer Plus
+        LightingProductIds = new[] { StrimerPlusProductId };
 
         // The L-Wireless dongles: a transmitter and a receiver, each its own USB (WinUSB) device,
         // built together into one wireless controller.
@@ -87,6 +95,10 @@ internal sealed class DeviceCatalog {
         // The HydroShift II OLED Curve's pump rides on its lighting MCU, a WinUSB device like the
         // dongles; its screen and display-mode devices are not listed, as the plugin leaves them alone.
         HydroShiftCurveProductIds = new[] { HydroShiftCurveProtocol.ProductId };
+
+        // The original Uni Hub takes no HID reports; it is a WinUSB device driven with vendor control
+        // transfers, built as its own kind.
+        LegacyUniHubProductIds = new[] { LegacyUniHubProtocol.ProductId };
 
         // The USB receivers of the FLEX chains L-Connect drives over USB, and the P28 V2's:
         // WinUSB devices like the dongles. The plain SL-INF FLEX, SL FLEX and CL FLEX receivers are
@@ -124,6 +136,9 @@ internal sealed class DeviceCatalog {
     /// <summary>The HydroShift II OLED Curve's pump MCU product id, a 0x0416 WinUSB device built as a pump controller.</summary>
     public IReadOnlyList<int> HydroShiftCurveProductIds { get; }
 
+    /// <summary>The original Uni Hub's product id, a WinUSB device built as a <see cref="DeviceKind.LegacyUniHub"/>.</summary>
+    public IReadOnlyList<int> LegacyUniHubProductIds { get; }
+
     /// <summary>
     /// The 0x43A8 USB receiver product ids the plugin drives (TL FLEX, TL FLEX LCD, SL-INF FLEX
     /// LCD, P28 V2), WinUSB devices built as one controller each.
@@ -137,6 +152,10 @@ internal sealed class DeviceCatalog {
     /// </summary>
     public DeviceKind Classify(int vendorId, int productId) {
         if (vendorId == UniVendorId) {
+            if (productId == LegacyUniHubProtocol.ProductId) {
+                return DeviceKind.LegacyUniHub;
+            }
+
             if (_byProductId.ContainsKey(productId)) {
                 return DeviceKind.UniFan;
             }

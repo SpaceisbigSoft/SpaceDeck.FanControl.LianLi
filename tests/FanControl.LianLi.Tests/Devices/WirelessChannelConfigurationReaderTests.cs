@@ -20,9 +20,7 @@ public sealed class WirelessChannelConfigReaderTests : IDisposable {
     }
 
     public void Dispose() {
-        if (Directory.Exists(_dir)) {
-            Directory.Delete(_dir, recursive: true);
-        }
+        TempDirectory.Delete(_dir);
     }
 
     private void Save(string master, string text) => File.WriteAllText(Path.Combine(_dir, master + ".config"), text);
@@ -77,6 +75,21 @@ public sealed class WirelessChannelConfigReaderTests : IDisposable {
 
         Save(Master, "256");
         Assert.Throws<OverflowException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
+    }
+
+    // The file is in a folder any local account can write, and the caller logs the message: on .NET
+    // 8 and later byte.Parse quoted the whole text, so a 900 KB file grew the log by 900 KB and a line
+    // break in it forged a log line. The message is the reader's own on every runtime.
+    [Fact]
+    public void Read_NeverQuotesTheFileInItsMessage() {
+        Save(Master, "x\r\n2026-12-12 03:00:00.000  FORGED " + new string('A', 900 * 1024));
+        FormatException notANumber = Assert.Throws<FormatException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
+
+        Save(Master, "-1");
+        OverflowException outOfRange = Assert.Throws<OverflowException>(() => WirelessChannelConfigurationReader.Read(_dir, Master, _documents));
+
+        Assert.Equal("L-Connect file " + Master + ".config does not hold a channel number.", notANumber.Message);
+        Assert.Equal("L-Connect file " + Master + ".config holds a channel outside 0 to 255.", outOfRange.Message);
     }
 
     [Fact]

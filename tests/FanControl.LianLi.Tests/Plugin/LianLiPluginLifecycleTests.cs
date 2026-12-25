@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using FanControl.LianLi.Devices;
@@ -23,14 +25,9 @@ public sealed class LianLiPluginLifecycleTests {
     private static LocatedDevice Sli(string path) => new LocatedDevice(0x0CF2, 0xA102, path, null);
 
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator, PluginRuntime runtime, FakeLogger? logger = null, IClock? clock = null)
-        => new LianLiPlugin(enumerator, new DeviceCatalog(), clock ?? new FakeClock(), new FakeDelay(), logger ?? new FakeLogger(), LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
+        => PluginFixture.NewPlugin(enumerator, runtime, logger, clock);
 
-    private static FakeSensorsContainer Load(LianLiPlugin plugin) {
-        plugin.Initialize();
-        var container = new FakeSensorsContainer();
-        plugin.Load(container);
-        return container;
-    }
+    private static FakeSensorsContainer Load(LianLiPlugin plugin) => PluginFixture.Load(plugin);
 
     private static string[] ControlIds(FakeSensorsContainer container)
         => container.ControlSensors.Select(sensor => sensor.Id).ToArray();
@@ -52,6 +49,91 @@ public sealed class LianLiPluginLifecycleTests {
         second.Close();
     }
 
+    // The instance running the controllers saves once more as FanControl closes it, so the file says
+    // when the plugin last ran, not when it last scanned; an instance running nothing saves nothing.
+    [Fact]
+    public void Close_OfTheInstanceRunningTheControllers_SavesWhenItLastRan() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store);
+        using LianLiPlugin running = NewPlugin(new FakeEnumerator(Sli("a")), runtime, clock: clock);
+        Load(running);
+        int saves = store.Saves;
+        clock.Advance(TimeSpan.FromHours(9));
+
+        running.Close();
+        Assert.Equal(saves + 1, store.Saves);
+        Assert.Equal(clock.UtcNow, store.SavedUtc);
+        Assert.Equal("a", Assert.Single(store.Snapshot()).Key);
+
+        running.Close();
+        using LianLiPlugin idle = NewPlugin(new FakeEnumerator(Sli("a")), runtime, clock: clock);
+        idle.Close();
+        Assert.Equal(saves + 1, store.Saves);
+    }
+
+    // FanControl may end without closing the plugin (Windows shutting it down, a crash), so the
+    // instance running the controllers also saves every quarter of an hour from its update: the file
+    // then says when the plugin last ran to within that however the session ends. No other instance
+    // saves, and the update in between writes nothing.
+    [Fact]
+    public void Update_OfTheInstanceRunningTheControllers_SavesEveryQuarterOfAnHour() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store);
+        var log = new FakeLogger();
+        using LianLiPlugin running = NewPlugin(new FakeEnumerator(Sli("a")), runtime, log, clock);
+        Load(running);
+        using LianLiPlugin idle = NewPlugin(new FakeEnumerator(Sli("a")), runtime, clock: clock);
+        int saves = store.Saves;
+        int lines = log.Messages.Count;
+
+        Assert.Equal(TimeSpan.FromMinutes(15), PluginRuntime.SaveWhileRunningInterval);
+        clock.Advance(TimeSpan.FromMinutes(14));
+        running.Update();
+        Assert.Equal(saves, store.Saves);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        idle.Update();
+        Assert.Equal(saves, store.Saves);
+        running.Update();
+        running.Update();
+        Assert.Equal(saves + 1, store.Saves);
+        Assert.Equal(clock.UtcNow, store.SavedUtc);
+
+        clock.Advance(TimeSpan.FromMinutes(15));
+        running.Update();
+        Assert.Equal(saves + 2, store.Saves);
+
+        // Only SpaceDeck's line for each gap between two updates, which the clock made here.
+        Assert.All(log.Messages.Skip(lines), m => Assert.StartsWith("FanControl did not update the plugin", m, StringComparison.Ordinal));
+    }
+
+    // A FanControl left running for longer than the thirty days: a controller's time was only set
+    // when a scan built it, so at the next refresh or start every healthy controller was let go. The
+    // saves made while it runs mark the controller the worker drives, which answers, as seen, with
+    // every sensor it reported.
+    [Fact]
+    public void Update_OfTheInstanceRunningAnAnsweringController_KeepsItSeen_ForLongerThanTheWindow() {
+        var clock = new FakeClock();
+        var store = new FakeRememberedControllerStore();
+        var runtime = new PluginRuntime(clock, store) { TicksByHandOnly = true };
+        using LianLiPlugin running = NewPlugin(new FakeEnumerator(Sli("a")), runtime, clock: clock);
+        Load(running);
+
+        for (int day = 0; day < 40; day++) {
+            clock.Advance(TimeSpan.FromDays(1));
+            runtime.Tick();
+            running.Update();
+        }
+
+        StoredController saved = Assert.Single(store.Snapshot());
+        Assert.Equal(clock.UtcNow, saved.LastSeenUtc);
+        Assert.NotEmpty(saved.Controller.Ids);
+        Assert.All(saved.Controller.Ids, id => Assert.Equal(clock.UtcNow, saved.Controller.LastSeenUtc(id)));
+        running.Close();
+    }
+
     // A stand-in has measured nothing, so its fans read nothing rather than a stopped fan, which
     // with a Start % set FanControl would try to start by raising the command.
     [Fact]
@@ -62,7 +144,10 @@ public sealed class LianLiPluginLifecycleTests {
         Load(first);
         first.Close();
 
+        // The device will not open either, so the stand-in's background rebuild cannot replace it
+        // with a controller that has read its fans before they are read here.
         enumerator.FailLocate = true;
+        enumerator.FailOpen = true;
         using LianLiPlugin second = NewPlugin(enumerator, runtime);
         FakeSensorsContainer container = Load(second);
         foreach (IPluginSensor fan in container.FanSensors) {
@@ -169,7 +254,7 @@ public sealed class LianLiPluginLifecycleTests {
         gate.Set();
 
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m == "  a finished opening after the scan; its stand-in took it"), TimeSpan.FromSeconds(10)));
+            () => logger.Messages.Any(m => m == "  a finished opening after the scan; its stand-in took it"), TestWait.Eventually));
         Assert.False(Assert.Single(enumerator.Opened).IsDisposed);
         Assert.False(runtime.TryTakeRefresh(second, out _));
         second.Close();
@@ -196,7 +281,10 @@ public sealed class LianLiPluginLifecycleTests {
 
         gate.Set();
 
-        Assert.True(SpinWait.SpinUntil(() => Assert.Single(enumerator.Opened).IsDisposed, TimeSpan.FromSeconds(5)));
+        // On a loaded machine the build may not have reached the open yet, so the open is waited for
+        // as well as its close.
+        Assert.True(SpinWait.SpinUntil(() => enumerator.Opened.Count == 1 && enumerator.Opened[0].IsDisposed, TestWait.Eventually));
+        Assert.Single(enumerator.Opened);
         Assert.DoesNotContain(logger.Messages, m => m.Contains("refresh wanted"));
     }
 
@@ -210,9 +298,9 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Empty(Load(first).ControlSensors);
 
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("a") != null, TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(first, out _), TimeSpan.FromSeconds(5)));
-        Assert.True(SpinWait.SpinUntil(() => enumerator.Opened[0].IsDisposed, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("a") != null, TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(first, out _), TestWait.Eventually));
+        Assert.True(SpinWait.SpinUntil(() => enumerator.Opened[0].IsDisposed, TestWait.Eventually));
         first.Close();
 
         // The refresh's scan finds it slow again: it is stood in for, and no second refresh is asked.
@@ -222,7 +310,7 @@ public sealed class LianLiPluginLifecycleTests {
         second.BuildDeadlineMilliseconds = 50;
         Assert.Equal(4, Load(second).ControlSensors.Count);
         secondGate.Set();
-        Assert.True(SpinWait.SpinUntil(() => again.Opened.Count(t => !t.IsDisposed) == 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => again.Opened.Count(t => !t.IsDisposed) == 1, TestWait.Eventually));
         Assert.False(runtime.TryTakeRefresh(second, out _));
         second.Close();
     }
@@ -244,8 +332,7 @@ public sealed class LianLiPluginLifecycleTests {
         gate.Set();
 
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m.Contains("a: the build that ran past the deadline failed: wedged open")),
-            TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m.Contains("a: the build that ran past the deadline failed: wedged open")), TestWait.Eventually));
         plugin.Close();
     }
 
@@ -290,13 +377,13 @@ public sealed class LianLiPluginLifecycleTests {
         using LianLiPlugin plugin = NewPlugin(enumerator, runtime);
         IPluginControlSensor control = Load(plugin).ControlSensors[0];
         FakeDeviceTransport transport = enumerator.Opened[0];
-        Assert.True(SpinWait.SpinUntil(() => transport.ReadCount > 0, TimeSpan.FromSeconds(5))); // first tick ran
+        Assert.True(SpinWait.SpinUntil(() => transport.ReadCount > 0, TestWait.Eventually)); // first tick ran
         int featuresBefore = transport.SnapshotTransfers().Length;
 
         control.Set(70);
 
         Assert.True(
-            SpinWait.SpinUntil(() => transport.SnapshotTransfers().Length > featuresBefore, TimeSpan.FromSeconds(10)),
+            SpinWait.SpinUntil(() => transport.SnapshotTransfers().Length > featuresBefore, TestWait.Eventually),
             "the new target was not written until the worker's next tick");
         plugin.Close();
     }
@@ -547,13 +634,13 @@ public sealed class LianLiPluginLifecycleTests {
 
         // The worker logs the request after making it, so the line is what is waited for.
         runtime.WirelessState.RecordBoundDevices(RadioOwner, new[] { "a00000000001" });
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"), TestWait.Eventually));
         Assert.True(runtime.TryTakeRefresh(plugin, out _));
         Assert.Contains(logger.Messages, m => m.Contains("F0:a00000000001 is now bound to the L-Wireless controller's master"));
 
         clock.Advance(TimeSpan.FromMinutes(1));
         runtime.WirelessState.ForgetBoundDevices(RadioOwner);
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Any(m => m.Contains("F0:a00000000001 is no longer bound to the L-Wireless controller's master")), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Any(m => m.Contains("F0:a00000000001 is no longer bound to the L-Wireless controller's master")), TestWait.Eventually));
         Thread.Sleep(100);
         Assert.False(runtime.TryTakeRefresh(plugin, out _));
         Assert.DoesNotContain(logger.Messages, m => m.Contains("refresh wanted: a FLEX chain on a USB receiver is driven over USB"));
@@ -578,11 +665,11 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.False(runtime.TryTakeRefresh(plugin, out _));
 
         FlexChain(2)(FlexReceiver(), enumerator.TransportFor("fake/flex"));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         Assert.Equal(3, runtime.Recall("fake/flex")!.Ids.Count());
 
         runtime.WirelessState.RecordBoundDevices(RadioOwner, new[] { "a00000000001" });
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Any(m => m.Contains("F0:a00000000001 is now bound to the L-Wireless controller's master")), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Any(m => m.Contains("F0:a00000000001 is now bound to the L-Wireless controller's master")), TestWait.Eventually));
         Thread.Sleep(100);
         Assert.DoesNotContain(logger.Messages, m => m.Contains("refresh wanted: a FLEX chain on a USB receiver is now the L-Wireless controller's"));
         plugin.Close();
@@ -681,7 +768,7 @@ public sealed class LianLiPluginLifecycleTests {
 
         Volatile.Write(ref heard, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => { plugin.Update(); return refreshes == 1; }, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => { plugin.Update(); return refreshes == 1; }, TestWait.Eventually));
         plugin.Close();
     }
 
@@ -733,13 +820,13 @@ public sealed class LianLiPluginLifecycleTests {
             Assert.Equal(2, sensors.FanSensors.Count); // the pair's two readings: it registered first
             Volatile.Write(ref heard, 1);
             clock.Advance(TimeSpan.FromSeconds(2));
-            Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(addedId) == tx.DevicePath, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => runtime.OwnerOf(addedId) == tx.DevicePath, TestWait.Eventually));
         };
         plugin.Load(sensors);
 
         Assert.DoesNotContain(sensors.ControlSensors, sensor => sensor.Id == addedId);
         Assert.Equal(tx.DevicePath, runtime.OwnerOf(addedId));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         Assert.Contains("refresh wanted: a controller reported sensors while they were being registered", log.Messages);
         plugin.Close();
     }
@@ -775,7 +862,7 @@ public sealed class LianLiPluginLifecycleTests {
         opening.BuildDeadlineMilliseconds = 50;
         Assert.Single(Load(opening).TempSensors);
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("fake/wireless/tx") != null, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("fake/wireless/tx") != null, TestWait.Eventually));
         opening.Close();
 
         // Remembered with nothing heard, and now not opening: stood in for, still waiting.
@@ -799,7 +886,7 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Empty(container.ControlSensors);
         Assert.Equal("LianLi/waiting", Assert.Single(container.TempSensors).Id);
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         plugin.Close();
     }
 
@@ -833,7 +920,7 @@ public sealed class LianLiPluginLifecycleTests {
         plugin.Initialize();
         Assert.False(runtime.IsNew("fake/wireless/tx"));
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("  fake/wireless/tx finished opening after the scan; its stand-in took it"), TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => logger.Messages.Contains("  fake/wireless/tx finished opening after the scan; its stand-in took it"), TestWait.Eventually));
         Assert.Equal(new[] { FlexControl }, runtime.Recall("fake/wireless/tx")!.Channels.Select(c => c.ControlId));
         Assert.False(runtime.TryTakeRefresh(plugin, out _));
 
@@ -872,7 +959,7 @@ public sealed class LianLiPluginLifecycleTests {
         // The group checks in, and the worker's poll hears it - all before FanControl gets around to Load.
         Volatile.Write(ref heard, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("fake/wireless/tx")!.Channels.Count == 1, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("fake/wireless/tx")?.Channels.Count == 1, TestWait.Eventually));
         var container = new FakeSensorsContainer();
         plugin.Load(container);
 
@@ -880,7 +967,7 @@ public sealed class LianLiPluginLifecycleTests {
         FakeDeviceTransport receiver = enumerator.TransportFor("fake/wireless/rx");
         int reads = receiver.InterruptReadCount;
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => receiver.InterruptReadCount > reads, TimeSpan.FromSeconds(10))); // a further poll
+        Assert.True(SpinWait.SpinUntil(() => receiver.InterruptReadCount > reads, TestWait.Eventually)); // a further poll
         Assert.False(runtime.TryTakeRefresh(plugin, out _));
         plugin.Close();
     }
@@ -899,8 +986,7 @@ public sealed class LianLiPluginLifecycleTests {
         clock.Advance(TimeSpan.FromSeconds(2));
         // The worker remembers the group and then saves it, so wait for the save itself.
         Assert.True(SpinWait.SpinUntil(
-            () => store.Snapshot().Any(stored => stored.Key == "fake/wireless/tx" && stored.Controller.Channels.Count == 1),
-            TimeSpan.FromSeconds(10)));
+            () => store.Snapshot().Any(stored => stored.Key == "fake/wireless/tx" && stored.Controller.Channels.Count == 1), TestWait.Eventually));
 
         var container = new FakeSensorsContainer();
         plugin.Load(container);
@@ -1066,7 +1152,7 @@ public sealed class LianLiPluginLifecycleTests {
         gate.Set();
 
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m.Contains("finished opening after the scan; its stand-in took it")), TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m.Contains("finished opening after the scan; its stand-in took it")), TestWait.Eventually));
         Assert.Single(runtime.Recall("fake/wireless/tx")!.Channels);
         Assert.True(runtime.TryTakeRefresh(second, out _));
         second.Close();
@@ -1086,7 +1172,7 @@ public sealed class LianLiPluginLifecycleTests {
 
         Volatile.Write(ref heard, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         plugin.Close();
 
         Assert.Single(Assert.Single(store.Stored).Controller.Channels);
@@ -1120,7 +1206,7 @@ public sealed class LianLiPluginLifecycleTests {
             _ = Load(third);
             third.Close();
             return runtime.Recall("a") is null;
-        }, TimeSpan.FromSeconds(5)));
+        }, TestWait.Eventually));
         Assert.Contains("  a not built for 30 days; no longer stood in for", logger.Messages);
         using LianLiPlugin after = NewPlugin(new FakeEnumerator { FailOpen = true }, runtime);
         Assert.Empty(Load(after).ControlSensors);
@@ -1145,7 +1231,7 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.NotEmpty(Load(second).ControlSensors);
         Assert.Equal(1, runtime.Recall("current")!.Index);
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("old") != null, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("old") != null, TestWait.Eventually));
         Assert.Equal(0, runtime.Recall("old")!.Index);
         second.Close();
 
@@ -1183,7 +1269,7 @@ public sealed class LianLiPluginLifecycleTests {
         second.Initialize();
         gate.Set();
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m.Contains("finished opening after the scan; its stand-in took it")), TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m.Contains("finished opening after the scan; its stand-in took it")), TestWait.Eventually));
         Assert.False(runtime.TryTakeRefresh(second, out _));
 
         second.Load(new FakeSensorsContainer());
@@ -1271,6 +1357,33 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Equal(opened, unreadEnumerator.Opened.Count);
     }
 
+    // A stand-in retries a missing controller every thirty seconds for as long as it is remembered,
+    // through this instance's Rebuild. The device is opened before anything is read for it, so a
+    // retry that fails at the open writes nothing: the stand-in's own gated line is the only one.
+    [Fact]
+    public void AStandInsRebuildOfAMissingUniController_WritesNoLineOnEachAttempt() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+        using (LianLiPlugin first = NewPlugin(new FakeEnumerator(Sli("a")), runtime)) {
+            _ = Load(first);
+            first.Close();
+        }
+
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(Sli("a")) { FailOpen = true };
+        using LianLiPlugin second = NewPlugin(enumerator, runtime, logger);
+        _ = Load(second);
+        Assert.True(SpinWait.SpinUntil(
+            () => logger.Messages.Any(m => m.Contains("reconnect attempt 1 failed")), TestWait.Eventually));
+        int before = logger.Messages.Count;
+
+        for (int attempt = 0; attempt < 20; attempt++) {
+            _ = Assert.Throws<System.IO.IOException>(() => second.Rebuild(new ControllerPlan(DeviceKind.UniFan, Sli("a")), 0));
+        }
+
+        Assert.Equal(before, logger.Messages.Count);
+        second.Close();
+    }
+
     // While the scan's own build of a remembered controller is still running, the stand-in
     // registered for it does not open the device a second time: one owner at a time.
     [Fact]
@@ -1288,11 +1401,11 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Equal(4, Load(second).ControlSensors.Count);
 
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m.Contains("a is still being opened by another build")), TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m.Contains("a is still being opened by another build")), TestWait.Eventually));
         Assert.Single(enumerator.Opened);
         gate.Set();
         Assert.True(SpinWait.SpinUntil(
-            () => logger.Messages.Any(m => m == "  a finished opening after the scan; its stand-in took it"), TimeSpan.FromSeconds(5)));
+            () => logger.Messages.Any(m => m == "  a finished opening after the scan; its stand-in took it"), TestWait.Eventually));
         Assert.False(Assert.Single(enumerator.Opened).IsDisposed);
         second.Close();
     }
@@ -1316,7 +1429,7 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Empty(again.Opened);
         Assert.Contains("  a is still being opened by an earlier build; not opened again", logger.Messages);
         gate.Set();
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("a") != null, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall("a") != null, TestWait.Eventually));
         second.Close();
     }
 
@@ -1338,7 +1451,7 @@ public sealed class LianLiPluginLifecycleTests {
         plugin.Initialize();
         Volatile.Write(ref heard, 1);
         clock.Advance(TimeSpan.FromSeconds(2));
-        Assert.True(SpinWait.SpinUntil(() => runtime.Recall(plan.Key)!.Channels.Count == 2, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => runtime.Recall(plan.Key)?.Channels.Count == 2, TestWait.Eventually));
 
         var container = new FakeSensorsContainer();
         plugin.Load(container);
@@ -1455,14 +1568,14 @@ public sealed class LianLiPluginLifecycleTests {
         using var plugin = new LianLiPlugin(new SingleEnumerator(transport), new DeviceCatalog(), clock, new FakeDelay(), log, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
         try {
             plugin.Initialize();
-            Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.True(pollEntered.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
             var container = new FakeSensorsContainer();
             plugin.Load(container);
             Assert.Single(container.ControlSensors);
 
             allowLateReply.Set();
 
-            Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
             Assert.Equal(2, runtime.Recall("fake/tl")!.Channels.Count);
         } finally {
             allowLateReply.Set();
@@ -1482,7 +1595,7 @@ public sealed class LianLiPluginLifecycleTests {
         using var plugin = new LianLiPlugin(new SingleEnumerator(transport), new DeviceCatalog(), clock, new FakeDelay(), new FakeLogger(), LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
         try {
             plugin.Initialize();
-            Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.True(pollEntered.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
             var container = new FakeSensorsContainer();
             plugin.Load(container);
 
@@ -1490,7 +1603,7 @@ public sealed class LianLiPluginLifecycleTests {
             Assert.Contains(container.TempSensors, sensor => sensor.Id == "LianLi/waiting");
 
             allowLateReply.Set();
-            Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => runtime.TryTakeRefresh(plugin, out _), TestWait.Eventually));
         } finally {
             allowLateReply.Set();
             plugin.Close();
@@ -1550,13 +1663,13 @@ public sealed class LianLiPluginLifecycleTests {
         using LianLiPlugin read = NewPlugin(new FakeEnumerator(Sli("a"), Sli("b")) { FailOpen = true }, runtime, logger);
         try {
             _ = Load(unread);
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.True(entered.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
             unread.Close();
             _ = Load(read);
             read.Close();
 
             release.Set();
-            Assert.True(SpinWait.SpinUntil(() => slow.Opened.Count == 1 && slow.Opened[0].IsDisposed, TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => slow.Opened.Count == 1 && slow.Opened[0].IsDisposed, TestWait.Eventually));
             Assert.Contains("  b finished opening after the scan, numbered before the saved controllers were read; built again by the next scan", logger.Messages);
 
             using LianLiPlugin next = NewPlugin(new FakeEnumerator(Sli("a"), Sli("b")) { FailOpen = laterOpensFail }, runtime);
@@ -1675,11 +1788,140 @@ public sealed class LianLiPluginLifecycleTests {
             }
 
             _entered.Set();
-            Assert.True(_allow.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.True(_allow.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
             return CommandPacket.Build(0xA1, 0x80, 0x03, 0xE8, 0x81, 0x04, 0x4C);
         }
 
+        public void VendorWrite(byte request, ushort index, byte[] data) => throw new NotSupportedException();
+
+        public byte[] VendorRead(byte request, ushort index, int length) => throw new NotSupportedException();
+
         public void Dispose() {
         }
+    }
+
+    // FanControl runs the plugin in its app (the user's account) or its service (SYSTEM), each with
+    // its own remembered-controllers.json, against one FanControl configuration. A controller's
+    // sensor ids carry its index, so the two must go on numbering each controller alike however long
+    // one of them is not run: the time it was not running counts for nothing.
+    [Fact]
+    public void TheAppAndTheService_GoOnNumberingAControllerAlike_WhileOneIsNotRunForWeeks() {
+        var clock = new FakeClock();
+        var serviceStore = new FakeRememberedControllerStore();
+        var appStore = new FakeRememberedControllerStore();
+        var service = new PluginRuntime(clock, serviceStore);
+
+        // Two hubs, seen by both; then a third whose path sorts first, also seen by both.
+        Scan(service, clock, "b", "c");
+        Scan(new PluginRuntime(clock, appStore), clock, "b", "c");
+        clock.Advance(TimeSpan.FromDays(1));
+        Scan(service, clock, "a", "b", "c");
+        var appThen = new PluginRuntime(clock, appStore);
+        Scan(appThen, clock, "a", "b", "c");
+        Assert.Equal(service.Recall("a")!.Index, appThen.Recall("a")!.Index);
+
+        // The service runs on; the app's window is not opened for forty days.
+        clock.Advance(TimeSpan.FromDays(20));
+        Scan(service, clock, "a", "b", "c");
+        clock.Advance(TimeSpan.FromDays(20));
+        Scan(service, clock, "a", "b", "c");
+        var appNow = new PluginRuntime(clock, appStore);
+        Scan(appNow, clock, "a", "b", "c");
+
+        string Numbering(PluginRuntime runtime) => string.Join(",", new[] { "a", "b", "c" }.Select(path => path + "=" + runtime.Recall(path)!.Index));
+        Assert.Equal("a=2,b=0,c=1", Numbering(service));
+        Assert.Equal(Numbering(service), Numbering(appNow));
+    }
+
+    private static void Scan(PluginRuntime runtime, IClock clock, params string[] paths) {
+        using LianLiPlugin plugin = NewPlugin(new FakeEnumerator(paths.Select(Sli).ToArray()), runtime, null, clock);
+        _ = Load(plugin);
+        plugin.Close();
+    }
+
+    // A sensor id remembered under two controllers - a file this did not write, or one read only
+    // after a scan had remembered without it - is left with one when it is read, so the pass that
+    // registers it does not find it under the other and ask FanControl to refresh every time.
+    [Fact]
+    public void ASensorIdRememberedUnderTwoControllers_DoesNotKeepFanControlRefreshing() {
+        string directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "lianli-shared-sensor-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(directory);
+        try {
+            var clock = new FakeClock();
+            DateTime seen = clock.UtcNow;
+            var channels = new[] { new ChannelDescriptor("shared/control", "Shared", "shared/fan", "Shared fan") };
+            var speeds = new[] { new FanSpeedDescriptor("shared/fan", "Shared fan") };
+            var none = Array.Empty<TemperatureDescriptor>();
+            RememberedController a = RememberedFixture.Of(new ControllerPlan(DeviceKind.UniFan, Sli("a")), 0, channels, speeds, none, seen);
+            RememberedController b = RememberedFixture.Of(new ControllerPlan(DeviceKind.UniFan, Sli("b")), 1, channels, speeds, none, seen);
+            System.IO.File.WriteAllText(
+                System.IO.Path.Combine(directory, "remembered-controllers.json"),
+                RememberedControllerFile.Format(new[] { new StoredController("a", a, seen), new StoredController("b", b, seen) }, seen));
+            var runtime = new PluginRuntime(clock, new RememberedControllerFile(directory)) { WorkerTickIntervalMilliseconds = 3_600_000 };
+            var logger = new FakeLogger();
+            int refreshes = 0;
+
+            for (int pass = 0; pass < 6; pass++) {
+                using LianLiPlugin plugin = NewPlugin(new FakeEnumerator { FailOpen = true }, runtime, logger, clock);
+                plugin.RefreshRequested += () => refreshes++;
+                _ = Load(plugin);
+                clock.Advance(TimeSpan.FromSeconds(31));
+                plugin.Update();
+                plugin.Close();
+            }
+
+            Assert.InRange(refreshes, 0, 1);
+            Assert.Equal("a", runtime.OwnerOf("shared/control"));
+        } finally {
+            TempDirectory.Delete(directory);
+        }
+    }
+
+    // FanControl refreshing every 30 s for an hour, every device healthy: each refresh is a new plugin
+    // object scanning and building every controller again. The first scan is written in full; a scan
+    // that finds what the last one did writes one line for its first three in the hour and nothing
+    // after, and a controller's first speeds are written for its first three builds in the hour, not
+    // the twenty-odd lines of a scan every 30 s.
+    [Fact]
+    public void LogVolume_AnHourOfRefreshesEveryThirtySeconds_WritesTheScanOnce_ThenThreeLinesAnHour() {
+        var clock = new FakeClock();
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { TicksByHandOnly = true };
+        var enumerator = new FakeEnumerator(Sli("a"), Sli("b"));
+        var logger = new FakeLogger();
+        LConnectLocations lConnect = LConnectDirectory.Absent; // one machine: the same folders at every refresh
+        var afterEachScan = new List<int>();
+        var speedsAfterEachRefresh = new List<int>();
+        for (int refresh = 0; refresh < 120; refresh++) {
+            using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, lConnect, runtime, CopyGuardFixture.Alone());
+            FakeSensorsContainer container = Load(plugin);
+            afterEachScan.Add(logger.Messages.Count(m => !m.StartsWith("Set C", StringComparison.Ordinal)));
+
+            // FanControl sets every control after each refresh, so every build sends its first speeds.
+            Assert.Equal(8, container.ControlSensors.Count);
+            foreach (IPluginControlSensor control in container.ControlSensors) {
+                control.Set(50);
+            }
+
+            runtime.Tick();
+            clock.Advance(TimeSpan.FromSeconds(30));
+            plugin.Update();
+            plugin.Close();
+            speedsAfterEachRefresh.Add(logger.Messages.Count(m => m.StartsWith("Set C", StringComparison.Ordinal)));
+        }
+
+        IReadOnlyList<string> lines = logger.Messages;
+        List<string> scans = lines.Where(m => !m.StartsWith("Set C", StringComparison.Ordinal)).ToList();
+        int registration = scans.Count(m => m.StartsWith("registered ", StringComparison.Ordinal)); // written once, by the first load
+        Assert.Equal(2, registration);
+        int firstScan = afterEachScan[0] - registration;
+        Assert.StartsWith("Initialize: ", scans[0], StringComparison.Ordinal);
+        Assert.Equal(
+            Enumerable.Repeat("Initialize: the scan found what the last one did; its " + firstScan.ToString(CultureInfo.InvariantCulture) + " line(s) are not written again", 3),
+            scans.Skip(afterEachScan[0]));
+        Assert.Equal(afterEachScan[0] + 3, afterEachScan[^1]);
+
+        // Each of the eight channels' first speed, written for the first three builds and not after.
+        Assert.Equal(new[] { 8, 16, 24, 24 }, speedsAfterEachRefresh.Take(4));
+        Assert.Equal(3 * 8, speedsAfterEachRefresh[^1]);
     }
 }

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -50,11 +49,6 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     // the handle's I/O is cancelled instead, which waits for nothing.
     private const int AbortTimeoutMilliseconds = 500;
 
-    // See HidTransport: a reopen or close on a device that came back from sleep wedged never
-    // returns, and either can run on a thread the host waits for.
-    private const int ReopenTimeoutMilliseconds = 2000;
-    private const int CloseTimeoutMilliseconds = 2000;
-
     // L-Connect waits 300 ms after a failed write before it closes the dongle for the next call to
     // reopen (WinUsb.RfSend: Thread.Sleep(300) then CloseRFUsb), giving a dongle that has just
     // re-enumerated time to settle before it is opened again. The same pause precedes the fault here.
@@ -71,8 +65,8 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     private readonly DeviceCallGate _calls;
     private readonly ITransferDelay _delay;
 
-    // Replaced by Reopen() after a fault; worker-thread only, like HidTransport's handles.
-    private OpenedInterface _opened;
+    // The interface, its fault latch and its reopen, shared with WinUsbControlTransport.
+    private readonly WinUsbConnection _connection;
 
     // Whether the last write's flush failed, and whether the last read drained packets beyond the
     // length asked for, so a run of either is logged once, not per transfer. Worker-thread
@@ -80,33 +74,20 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     private bool _flushFailing;
     private bool _draining;
 
-    // Whether the last close failed or timed out, so a run of them is logged once as well.
-    private bool _closeFailing;
-
-    private volatile bool _faulted;
-    private readonly ReopenSchedule _reopens;
-
-    // Each operation's name on this device, built once (see Describe).
-    private readonly Dictionary<string, string> _described = new Dictionary<string, string>(StringComparer.Ordinal);
-    private int _generation;
-    private int _disposed;
-
     private WinUsbTransport(
-        OpenedInterface opened,
-        string devicePath,
+        WinUsbConnection connection,
         WinUsbPipePolicy policy,
         ILog log,
         IWinUsbApi api,
         DeviceCallGate calls,
         ITransferDelay delay) {
-        _opened = opened;
-        _devicePath = devicePath;
+        _connection = connection;
+        _devicePath = connection.DevicePath;
         _policy = policy;
         _log = log;
         _api = api;
         _calls = calls;
         _delay = delay;
-        _reopens = new ReopenSchedule(devicePath, calls.Clock, log);
     }
 
     /// <summary>
@@ -147,27 +128,35 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             throw new ArgumentNullException(nameof(delay));
         }
 
-        return new WinUsbTransport(OpenInterface(api, devicePath, policy, token), devicePath, policy, log, api, calls, delay);
+        WinUsbConnection connection = WinUsbConnection.Open(
+            devicePath,
+            api,
+            calls,
+            log,
+            (setupApi, usbInterface, setupToken) => SetPipeTimeouts(setupApi, usbInterface, devicePath, policy, setupToken),
+            null,
+            token);
+        return new WinUsbTransport(connection, policy, log, api, calls, delay);
     }
 
     public bool CanWrite => true;
 
-    public int Generation => _generation;
+    public int Generation => _connection.Generation;
 
-    public bool IsFaulted => _faulted;
+    public bool IsFaulted => _connection.IsFaulted;
 
-    public DeviceCondition Condition => _reopens.Condition;
+    public DeviceCondition Condition => _connection.Condition;
 
-    public void RetrySoon() => _reopens.RetrySoon();
+    public void RetrySoon() => _connection.RetrySoon();
 
     public void Write(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));
         }
 
-        EnsureOpen("WinUsb_WritePipe");
+        _connection.EnsureOpen("WinUsb_WritePipe");
 
-        OpenedInterface opened = _opened;
+        WinUsbConnection.Handles opened = _connection.Current;
         int timeout = Math.Max(
             MinimumWriteCallTimeoutMilliseconds, (int)_policy.WriteTimeoutMilliseconds + CallMarginMilliseconds);
         bool flushed = false;
@@ -178,7 +167,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         string cancelOutcome = string.Empty;
         bool completed = _calls.TryRun(
             _devicePath,
-            Describe("WinUsb_WritePipe"),
+            _connection.Describe("WinUsb_WritePipe"),
             token => {
                 // A write starts a new request/reply exchange, so first drop whatever WinUSB is still
                 // holding from the IN pipe. The flush reaches only what WinUSB has already taken from
@@ -216,7 +205,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
                 CultureInfo.InvariantCulture, "WinUsb_WritePipe wrote {0} of {1} bytes", transferred, report.Length));
         }
 
-        _reopens.Succeeded(answered: false);
+        _connection.Succeeded(answered: false);
     }
 
     // A flush that fails leaves whatever WinUSB still held in front of the next reply. The reply
@@ -255,18 +244,24 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds)
         => throw new NotSupportedException("A WinUSB dongle's reads take the pipe's own timeout.");
 
+    public void VendorWrite(byte request, ushort index, byte[] data)
+        => throw new NotSupportedException("A WinUSB device driven over its pipes takes no vendor control transfers.");
+
+    public byte[] VendorRead(byte request, ushort index, int length)
+        => throw new NotSupportedException("A WinUSB device driven over its pipes takes no vendor control transfers.");
+
     public byte[] Read(int length) {
         if (length <= 0) {
             throw new ArgumentOutOfRangeException(nameof(length), "A read asks for at least one byte.");
         }
 
-        EnsureOpen("WinUsb_ReadPipe");
+        _connection.EnsureOpen("WinUsb_ReadPipe");
 
         // Gather 64-byte packets, keeping the first length bytes: until the device stops sending (an
         // IN transfer times out) where the policy reads the whole reply, otherwise the packets asked
         // for and no more. A reply shorter than requested is returned zero-padded, as the HID stream
         // read does; one longer is drained and the surplus discarded, as ReadAll does.
-        OpenedInterface opened = _opened;
+        WinUsbConnection.Handles opened = _connection.Current;
         byte[] buffer = new byte[length];
         int packets = (length + WirelessProtocol.PacketLength - 1) / WirelessProtocol.PacketLength;
         int limit = _policy.ReadsWholeReply ? packets + DrainPacketLimit : packets;
@@ -276,13 +271,13 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         string cancelOutcome = string.Empty;
         bool completed = _calls.TryRun(
             _devicePath,
-            Describe("WinUsb_ReadPipe"),
+            _connection.Describe("WinUsb_ReadPipe"),
             token => total = GatherPackets(opened, buffer, limit, token, out error),
             timeout,
             () => cancelOutcome = CancelPendingTransfers(opened));
 
         if (!completed) {
-            throw Fault(DeviceFaultReason.ReadTimeout, string.Format(
+            throw _connection.Fault(DeviceFaultReason.ReadTimeout, string.Format(
                 CultureInfo.InvariantCulture,
                 "WinUsb_ReadPipe timed out after {0} ms; {1}; device unresponsive, handle faulted.",
                 timeout,
@@ -290,7 +285,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
         }
 
         if (error != 0) {
-            throw Fault(DeviceFaultReason.TransferFailed, string.Format(
+            throw _connection.Fault(DeviceFaultReason.TransferFailed, string.Format(
                 CultureInfo.InvariantCulture, "WinUsb_ReadPipe failed (error {0}); handle faulted.", error));
         }
 
@@ -303,7 +298,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             throw new DeviceReplyMissingException("WinUSB interrupt-IN read returned no data.");
         }
 
-        _reopens.Succeeded(answered: true);
+        _connection.Succeeded(answered: true);
         RecordDrain(total - (packets * WirelessProtocol.PacketLength), packets);
         return buffer;
     }
@@ -336,7 +331,7 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     // returning how many bytes arrived in all. error is 0 unless a transfer failed for a reason other
     // than the end of the reply. Each packet is its own native call, so the token is checked before
     // each: a read given up on stops instead of going on to a transfer the abort has already passed.
-    private int GatherPackets(OpenedInterface opened, byte[] buffer, int limit, CancellationToken token, out int error) {
+    private int GatherPackets(WinUsbConnection.Handles opened, byte[] buffer, int limit, CancellationToken token, out int error) {
         error = 0;
         byte[] packet = new byte[WirelessProtocol.PacketLength];
         int total = 0;
@@ -368,33 +363,19 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     // fault so the next transfer reopens the dongle, and report the failure with the device.
     private IOException FailedWrite(DeviceFaultReason reason, string failure) {
         _delay.Wait(FailedWriteSettleMilliseconds);
-        return Fault(reason, failure + "; handle faulted.");
-    }
-
-    // The handle no longer reaches the device: latch the fault and move the generation on, as
-    // HidTransport does and for the same reason - the next transfer reopens the device inside its
-    // own call, and the controller above must see the loss before that transfer goes out. One that was
-    // reopened and has failed again is closed at once, as there too. Returns the failure to throw.
-    private IOException Fault(DeviceFaultReason reason, string failure) {
-        _faulted = true;
-        _generation++;
-        if (_reopens.Faulted(reason, failure)) {
-            Close(_opened);
-        }
-
-        return new IOException(failure);
+        return _connection.Fault(reason, failure + "; handle faulted.");
     }
 
     // Cancel a transfer that ran out its bound, and say how, for the fault line. Both pipes are
     // aborted because a write's call also flushes the IN pipe, so either may be the one stuck. The
     // abort runs bounded on its own; if it fails or stalls, the handle's pending I/O is cancelled
     // at once, which never waits - and an abort given up on does not go on to the second pipe.
-    private string CancelPendingTransfers(OpenedInterface opened) {
+    private string CancelPendingTransfers(WinUsbConnection.Handles opened) {
         bool aborted = false;
         int abortError = 0;
         bool abortReturned = _calls.TryRunCleanup(
             _devicePath,
-            Describe("WinUsb_AbortPipe"),
+            _connection.Describe("WinUsb_AbortPipe"),
             token => {
                 token.ThrowIfCancellationRequested();
                 aborted = _api.AbortPipe(opened.Interface, OutPipe, out abortError);
@@ -422,109 +403,19 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             CultureInfo.InvariantCulture, "{0}, cancel of pending I/O failed (error {1})", abortOutcome, cancelError);
     }
 
-    // Gate every transfer as HidTransport does: a healthy handle passes, a faulted one
-    // is reopened now or refused fast, and the refusal is an IOException the worker isolates.
-    private void EnsureOpen(string operation) {
-        if (!_faulted) {
-            return;
-        }
-
-        if (!_reopens.ShouldAttempt()) {
-            throw new DeviceReopenPendingException(string.Format(
-                CultureInfo.InvariantCulture, "{0} skipped: WinUSB handle faulted, reopen pending.", operation));
-        }
-
-        Reopen(operation);
-    }
-
-    // Close the stale interface and open a fresh one on the same path, both under the reopen bound
-    // and returned through OpenHandoff, for the same reasons HidTransport.Reopen gives.
-    private void Reopen(string operation) {
-        OpenedInterface stale = _opened;
-        var handoff = new OpenHandoff<OpenedInterface>();
-        try {
-            // The bound's own verdict is not needed: the handoff holds the reopened interface if and
-            // only if the open finished, even in the moment after the deadline.
-            _ = _calls.TryRun(
-                _devicePath,
-                Describe("reopen"),
-                token => {
-                    stale.Dispose();
-                    handoff.Complete(OpenInterface(_api, _devicePath, _policy, token));
-                },
-                ReopenTimeoutMilliseconds,
-                () => { });
-        } catch (IOException ex) {
-            _reopens.OpenFailed(
-                ex is DeviceNotFoundException ? DeviceFaultReason.NotFound : DeviceFaultReason.OpenFailed, ex.Message);
-            throw new IOException(string.Format(
-                CultureInfo.InvariantCulture,
-                "{0} skipped: reopen of {1} failed: {2}",
-                operation,
-                _devicePath,
-                ex.Message), ex);
-        }
-
-        OpenedInterface? reopened = handoff.Take();
-        if (reopened is null) {
-            _reopens.OpenFailed(
-                DeviceFaultReason.OpenFailed,
-                string.Format(CultureInfo.InvariantCulture, "reopen timed out after {0} ms", ReopenTimeoutMilliseconds));
-            throw new IOException(string.Format(
-                CultureInfo.InvariantCulture,
-                "{0} skipped: reopen of {1} timed out after {2} ms; device not answering Windows, handle still faulted.",
-                operation,
-                _devicePath,
-                ReopenTimeoutMilliseconds));
-        }
-
-        _opened = reopened;
-        _faulted = false;
-        _reopens.Opened();
-    }
-
-    // Open the device through its USB device interface and bind WinUSB to it, then set the per-pipe
-    // transfer timeouts from the policy. Anything opened is released if a later step fails, or if the
-    // bounded call running this has been given up on before the next step.
-    private static OpenedInterface OpenInterface(
-        IWinUsbApi api, string devicePath, WinUsbPipePolicy policy, CancellationToken token) {
+    // Set the per-pipe transfer timeouts from the policy on a freshly bound interface. A pipe read
+    // relies on them to end a reply, so a timeout Windows refuses fails the open.
+    private static void SetPipeTimeouts(
+        IWinUsbApi api, SafeHandle usbInterface, string devicePath, WinUsbPipePolicy policy, CancellationToken token) {
         token.ThrowIfCancellationRequested();
-        SafeHandle device = api.OpenDevice(devicePath, out int error)
-            ?? throw DeviceNotFoundException.ForOpen(error, string.Format(
-                CultureInfo.InvariantCulture, "Failed to open WinUSB device at {0} (error {1}).", devicePath, error));
-
-        SafeHandle? usbInterface;
-        try {
-            token.ThrowIfCancellationRequested();
-            usbInterface = api.Initialize(device, out error);
-        } catch {
-            device.Dispose();
-            throw;
+        if (!api.SetPipeTransferTimeout(usbInterface, OutPipe, policy.WriteTimeoutMilliseconds, out int error)) {
+            throw PipePolicyFailure(OutPipe, devicePath, error);
         }
 
-        if (usbInterface is null) {
-            device.Dispose();
-            throw new IOException(string.Format(
-                CultureInfo.InvariantCulture, "WinUsb_Initialize failed for {0} (error {1}).", devicePath, error));
+        token.ThrowIfCancellationRequested();
+        if (!api.SetPipeTransferTimeout(usbInterface, InPipe, policy.ReadTimeoutMilliseconds, out error)) {
+            throw PipePolicyFailure(InPipe, devicePath, error);
         }
-
-        var opened = new OpenedInterface(device, usbInterface);
-        try {
-            token.ThrowIfCancellationRequested();
-            if (!api.SetPipeTransferTimeout(usbInterface, OutPipe, policy.WriteTimeoutMilliseconds, out error)) {
-                throw PipePolicyFailure(OutPipe, devicePath, error);
-            }
-
-            token.ThrowIfCancellationRequested();
-            if (!api.SetPipeTransferTimeout(usbInterface, InPipe, policy.ReadTimeoutMilliseconds, out error)) {
-                throw PipePolicyFailure(InPipe, devicePath, error);
-            }
-        } catch {
-            opened.Dispose();
-            throw;
-        }
-
-        return opened;
     }
 
     private static IOException PipePolicyFailure(byte pipe, string devicePath, int error) {
@@ -536,93 +427,5 @@ internal sealed class WinUsbTransport : IDeviceTransport {
             error));
     }
 
-    // The name of a call on this device, for the bound's log lines. Built once per operation, not on
-    // every transfer: a few transfers a second each built the same string for a log line that is
-    // almost never written.
-    private string Describe(string operation) {
-        lock (_described) {
-            if (!_described.TryGetValue(operation, out string? described)) {
-                described = operation + " on " + _devicePath;
-                _described.Add(operation, described);
-            }
-
-            return described;
-        }
-    }
-
-    // Bounded, and never throwing, like HidTransport.Dispose and for the same reasons: it runs on the
-    // host's refresh thread and on the plugin's own threads, a close can block on a wedged device, and
-    // it does not stop for the token, since a handle left for its finalizer would block the host's
-    // finalizer thread instead.
-    public void Dispose() {
-        if (Interlocked.Exchange(ref _disposed, 1) == 1) {
-            return;
-        }
-
-        Close(_opened);
-    }
-
-    // The bounded close Dispose and a failed trial share; see Dispose. A device that stays wedged is
-    // closed after every failed trial, so a close that keeps failing is logged once until one works.
-    private void Close(OpenedInterface opened) {
-        bool closed;
-        try {
-            closed = _calls.TryRunCleanup(
-                _devicePath, Describe("close"), _ => opened.Dispose(), CloseTimeoutMilliseconds, () => { });
-        }
-#pragma warning disable CA1031 // host boundary: a close runs on plugin-owned threads, where an exception ends the FanControl service; the failure is logged
-        catch (Exception ex) {
-            LogCloseFailure(string.Format(
-                CultureInfo.InvariantCulture,
-                "  close of {0} failed: {1}: {2}; handles left for Windows to reclaim",
-                _devicePath,
-                ex.GetType().Name,
-                ex.Message));
-            return;
-        }
-#pragma warning restore CA1031
-
-        if (!closed) {
-            LogCloseFailure(string.Format(
-                CultureInfo.InvariantCulture,
-                "  close of {0} timed out after {1} ms; handles left for Windows to reclaim",
-                _devicePath,
-                CloseTimeoutMilliseconds));
-            return;
-        }
-
-        _closeFailing = false;
-    }
-
-    private void LogCloseFailure(string line) {
-        if (!_closeFailing) {
-            _closeFailing = true;
-            _log.Write(line);
-        }
-    }
-
-    // The device handle and the WinUSB interface handle bound to it, released together, the
-    // interface first (it holds the device handle open until it is freed). Handed from the bounded
-    // open thread to the worker, or disposed on that thread when the worker gave up waiting. Both are
-    // SafeHandles, so a second dispose is a no-op.
-    private sealed class OpenedInterface : IDisposable {
-        public OpenedInterface(SafeHandle device, SafeHandle usbInterface) {
-            Device = device;
-            Interface = usbInterface;
-        }
-
-        public SafeHandle Device { get; }
-
-        public SafeHandle Interface { get; }
-
-        // The device handle is released even when freeing the interface throws, so one failure never
-        // leaves the other for its finalizer.
-        public void Dispose() {
-            try {
-                Interface.Dispose();
-            } finally {
-                Device.Dispose();
-            }
-        }
-    }
+    public void Dispose() => _connection.Dispose();
 }

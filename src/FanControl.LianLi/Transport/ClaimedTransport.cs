@@ -42,6 +42,10 @@ internal sealed class ClaimedTransport : IDeviceTransport {
 
     public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds) => _inner.ReadIfAnswered(length, timeoutMilliseconds);
 
+    public void VendorWrite(byte request, ushort index, byte[] data) => _inner.VendorWrite(request, index, data);
+
+    public byte[] VendorRead(byte request, ushort index, int length) => _inner.VendorRead(request, index, length);
+
     // The transports' Dispose never throws; the claim is released after it either way.
     public void Dispose() {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) {

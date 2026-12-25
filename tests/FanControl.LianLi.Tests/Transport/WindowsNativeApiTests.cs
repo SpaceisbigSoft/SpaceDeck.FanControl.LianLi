@@ -31,6 +31,7 @@ public class WindowsNativeApiTests {
     // CR_NO_SUCH_DEVNODE and ERROR_OPERATION_ABORTED.
     private const int CrNoSuchDeviceNode = 13;
     private const int ErrorOperationAborted = 995;
+    private const int ErrorNotFound = 1168;
 
     private static readonly WindowsHidApi Hid = WindowsHidApi.Instance;
     private static readonly WindowsConfigurationManagerApi ConfigurationManager = WindowsConfigurationManagerApi.Instance;
@@ -131,8 +132,17 @@ public class WindowsNativeApiTests {
                 continue;
             }
 
-            Assert.True(transfer.Cancel(out int cancelError), path + " cancel error " + cancelError);
-            Assert.True(transfer.Wait(1000), path);
+            if (!transfer.Cancel(out int cancelError)) {
+                // The device answered between the wait and the cancel, so there was nothing left to
+                // cancel (ERROR_NOT_FOUND): the read completed, as in the branch above.
+                Assert.Equal(ErrorNotFound, cancelError);
+                Assert.True(transfer.Wait(TestWait.EventuallyMilliseconds), path);
+                Assert.True(transfer.GetResult(out int completed, out int completedError) || completedError != 0, path);
+                Assert.InRange(completed, 0, buffer.Length);
+                continue;
+            }
+
+            Assert.True(transfer.Wait(TestWait.EventuallyMilliseconds), path);
             Assert.False(transfer.GetResult(out _, out int error));
             Assert.Equal(ErrorOperationAborted, error);
         }
@@ -252,6 +262,21 @@ public class WindowsNativeApiTests {
         Assert.Contains(error, NotThere);
     }
 
+    // The original Uni Hub's control transfer, over the real call and the real setup packet's
+    // marshalling: WinUSB refuses an interface handle that is not one with ERROR_INVALID_HANDLE.
+    [WindowsFact]
+    public void WinUsbApi_AControlTransferOnAHandleThatIsNotAnInterface_FailsWithInvalidHandle() {
+        using var notAnInterface = new Microsoft.Win32.SafeHandles.SafeFileHandle(IntPtr.Zero, ownsHandle: false);
+        byte[] buffer = new byte[5];
+
+        bool succeeded = WindowsWinUsbApi.Instance.ControlTransfer(
+            notAnInterface, 0xC0, 0x81, 0, 0xB500, buffer, out int transferred, out int error);
+
+        Assert.False(succeeded);
+        Assert.Equal(0, transferred);
+        Assert.Equal(6, error); // ERROR_INVALID_HANDLE
+    }
+
     [WindowsFact]
     public void ThreadCanceller_CancelsASynchronousReadBlockedOnAPipe_ByThread() {
         // An anonymous pipe nothing writes to blocks a synchronous ReadFile indefinitely: the shape of a
@@ -272,7 +297,7 @@ public class WindowsNativeApiTests {
                 returned.Set);
 
             Assert.False(completed);
-            Assert.True(returned.Wait(5000, TestContext.Current.CancellationToken));
+            Assert.True(returned.Wait(TestWait.EventuallyMilliseconds, TestContext.Current.CancellationToken));
             if (!running.IsSet) {
                 return false;
             }

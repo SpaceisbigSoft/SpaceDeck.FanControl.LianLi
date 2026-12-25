@@ -5,7 +5,7 @@ namespace FanControl.LianLi.Devices;
 /// <summary>
 /// One physical controllable device the worker drives: a fan/pump controller with a
 /// fixed set of channels. The FanControl-thread methods (<see cref="SetTarget"/>,
-/// <see cref="ReleaseChannel"/>, <see cref="GetRpm"/>) only mutates in-memory state;
+/// <see cref="ReleaseChannel"/>, <see cref="GetRpm"/>) only mutate in-memory state;
 /// every USB transfer happens on the worker-thread methods (<see cref="ApplyPending"/>,
 /// <see cref="PollRpm"/>). This is the interface the worker and the plugin's sensor wiring
 /// depend on, so a device family (the Uni 0x0CF2 controllers, the 0x0416 command-packet
@@ -64,7 +64,8 @@ internal interface IFanDevice : IDisposable {
     /// Register work to replay whenever the transport has reopened the device after losing its
     /// handle (its <c>Generation</c> moved on at the fault, and its <c>IsFaulted</c> is false
     /// again). A re-enumerated device may have been power-cycled and lost its volatile state, so
-    /// the Lighting build registers its saved-look replay here; the device's own setup writes are
+    /// the Lighting build registers its saved-look replay here, and the ARGB build the original Uni
+    /// Hub's lighting handover; the device's own setup writes are
     /// replayed regardless. Runs on the worker thread, in the same order Initialize used, before
     /// the next duty write, and only once the device is back. The replay returns whether it was
     /// done: one that returns false stays owed and is run again (see <see cref="ReconnectReplay"/>),

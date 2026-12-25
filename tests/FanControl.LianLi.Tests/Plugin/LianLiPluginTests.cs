@@ -27,7 +27,10 @@ public class LianLiPluginTests {
 #endif
 
     private static LianLiPlugin NewPlugin(FakeEnumerator enumerator)
-        => new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), new FakeLogger(), LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+        => PluginFixture.NewPlugin(enumerator);
+
+    private static LianLiPlugin NewPlugin(FakeEnumerator enumerator, FakeLogger logger)
+        => PluginFixture.NewPlugin(enumerator, logger: logger);
 
     private static LocatedDevice Sli(int index)
         => new LocatedDevice(0x0CF2, 0xA102, "fake/" + index, null);
@@ -84,7 +87,7 @@ public class LianLiPluginTests {
         var container = new FakeSensorsContainer();
         plugin.Load(container);
         IPluginSensor fan = container.FanSensors.Single(sensor => sensor.Id == "LianLi/0/ch0/fan");
-        Assert.True(SpinWait.SpinUntil(() => { fan.Update(); return fan.Value > 0; }, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => { fan.Update(); return fan.Value > 0; }, TestWait.Eventually));
         plugin.Close();
         return fan.Value == 1000f ? "aaa" : "zzz";
     }
@@ -192,6 +195,35 @@ public class LianLiPluginTests {
         Assert.Contains(logger.Messages, m => m.Contains("open failed for fake/wireless/tx: startup wait broke"));
     }
 
+    // The pair's saved settings are read only once both dongles are open, so a stand-in retrying a
+    // missing pair every thirty seconds does not write the settings' lines on every attempt.
+    [Fact]
+    public void ARebuildOfAMissingWirelessPair_ReadsNoSettings_UntilBothDonglesOpen() {
+        using var lConnect = new LConnectDirectory();
+        string pumpFile = lConnect.Locations.WirelessPumpSettingPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(pumpFile)!);
+        File.WriteAllText(pumpFile, "not gzip");
+        var enumerator = new FakeEnumerator(WirelessTransmitter(), WirelessReceiver()) {
+            ConfigureTransport = SeedWirelessDongles,
+            FailOpenWhen = info => info.ProductId == 0x8041,
+        };
+        var logger = new FakeLogger();
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, lConnect.Locations, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
+        plugin.Initialize();
+        var plan = new ControllerPlan(DeviceKind.WirelessTransmitter, WirelessTransmitter(), WirelessReceiver());
+
+        for (int attempt = 0; attempt < 20; attempt++) {
+            _ = Assert.Throws<IOException>(() => plugin.Rebuild(plan, 0));
+        }
+
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("saved pump settings unusable"));
+        Assert.All(enumerator.Opened, transmitter => Assert.True(transmitter.IsDisposed));
+        enumerator.FailOpenWhen = null;
+        using IFanDevice controller = plugin.Rebuild(plan, 0);
+        Assert.Single(logger.Messages, m => m.Contains("saved pump settings unusable"));
+        plugin.Close();
+    }
+
     [Fact]
     public void Initialize_SkipsAWirelessDongleWithoutItsPartner() {
         var logger = new FakeLogger();
@@ -214,16 +246,16 @@ public class LianLiPluginTests {
     [Fact]
     public void PublicConstructor_ComposesWithHostLogger() {
         // Exercises the production composition root (real enumerator/clock/loggers)
-        // without enumerating hardware, since Initialize is not called.
+        // without enumerating hardware, since Initialize is not called. Its log and the process's
+        // remembered controllers are in the test run's folder (TestDataFolder), never the machine's.
         var host = new FakePluginLogger();
         using var plugin = new LianLiPlugin(host);
         Assert.Equal(ExpectedName, plugin.Name);
 
         // FanControl's log is told only where the plugin's own log is.
-        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count > 0, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => host.Messages.Count > 0, TestWait.Eventually));
         string line = Assert.Single(host.Messages);
-        Assert.StartsWith("Lian Li plugin log: ", line, StringComparison.Ordinal);
-        Assert.EndsWith("plugin.log", line, StringComparison.Ordinal);
+        Assert.Equal("Lian Li plugin log: " + Path.Combine(TestDataFolder.Path, "plugin.log"), line);
     }
 
     [Fact]
@@ -250,7 +282,7 @@ public class LianLiPluginTests {
     public void InitializeThenLoad_SkipsChannelsWithNoFanAttached() {
         // The controller's startup probe reads a spinning fan on ch0 and ch2 only; the two empty
         // channels are not shown, so a controller with two fans registers two controls and two
-        // rpm sensors , not four. FanControl greys out (and later re-links) any saved binding
+        // rpm sensors, not four. FanControl greys out (and later re-links) any saved binding
         // to a hidden channel instead of rejecting the whole config, so hiding an empty slot never
         // orphans the user's other curves.
         var rpm = new byte[65];
@@ -324,8 +356,8 @@ public class LianLiPluginTests {
     [Fact]
     public void InitializeThenLoad_RegistersThePumpAndCoolantTemperatureForAHydroShiftCurve() {
         // The 0x8051 pump MCU is a WinUSB device the plugin builds as a pump controller: one control
-        // with its rpm, and the liquid temperature as a curve source. Its first write takes the
-        // pump off the motherboard header.
+        // with its rpm, and the liquid temperature as a curve source. With no speed from FanControl
+        // the pump is left on the motherboard header: L-Connect takes it off only with a speed.
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(HydroShiftCurve());
         using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
@@ -342,9 +374,507 @@ public class LianLiPluginTests {
 
         // Close before reading the transport: the worker polls it until the plugin stops.
         plugin.Close();
-        Assert.Equal(new byte[] { 0x64, 1, 0, 0, 0, 0, 0, 0 }, enumerator.Opened[0].Writes[0]);
+        Assert.DoesNotContain(enumerator.Opened[0].Writes, write => write[0] == 0x64);
         Assert.Contains(logger.Messages, m => m.Contains("kind=HydroShiftCurve pump and liquid temperature path=fake/hydroshift-curve"));
     }
+
+    // The original Uni Hub at its WinUSB interface's path, as the configuration manager spells it.
+    private const string UniHubPath = @"\\?\USB#VID_0CF2&PID_7750&MI_00#8&59c9463&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
+
+    private static LocatedDevice UniHub() => new LocatedDevice(0x0CF2, 0x7750, UniHubPath, null);
+
+    // A hub answering its version, with fans spinning on channels 0 and 2.
+    private static void SeedUniHub(LocatedDevice info, FakeDeviceTransport transport)
+        => transport.VendorReplyFor = (index, length) =>
+            index == 0xB500 ? new byte[] { 0xE0, 0x50, 0x16, 0x01, 0x03 }
+            : index == 0xE800 ? new byte[] { 0x57, 0x03 }
+            : index == 0xE804 ? new byte[] { 0x48, 0x03 }
+            : null;
+
+    [Fact]
+    public void InitializeThenLoad_RegistersTheOriginalUniHub_WithOnlyItsSpinningChannels() {
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Equal(new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch2/ctl" }, container.ControlSensors.Select(sensor => sensor.Id));
+        Assert.Equal("Lian Li Uni Hub #1 Ch 1", container.ControlSensors[0].Name);
+        Assert.Contains("  controller pid=0x7750 kind=LegacyUniHub firmware=e0.50.16.1.3 populated=ch0,ch2 path=" + UniHubPath, logger.Messages);
+
+        // Nothing goes over HID: no feature or output reports at all.
+        FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+        Assert.Empty(transport.Features);
+        Assert.Empty(transport.Writes);
+    }
+
+    [Fact]
+    public void Initialize_AHubWhosePopulationProbeFails_ShowsEveryChannel() {
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(UniHub()) {
+            ConfigureTransport = (info, transport) => transport.VendorReplyFor = (index, length) =>
+                index == 0xB500 ? new byte[] { 0xE0, 0x50, 0x16, 0x01, 0x03 } : throw new IOException("probe refused"),
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Equal(4, container.ControlSensors.Count);
+        Assert.Contains("  population probe failed for " + UniHubPath + ": probe refused; showing all channels", logger.Messages);
+    }
+
+    [Fact]
+    public void Initialize_SkipsTheOriginalUniHub_WhenItDoesNotAnswer_AndClosesIt() {
+        var enumerator = new FakeEnumerator(UniHub()) {
+            ConfigureTransport = (info, transport) => transport.FailVendor = true,
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Empty(container.ControlSensors);
+        Assert.True(enumerator.Opened[0].IsDisposed);
+    }
+
+    [Fact]
+    public void Initialize_SkipsTheOriginalUniHub_WhenItsVersionIsNotTheHubs_AndClosesIt() {
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(UniHub()) {
+            ConfigureTransport = (info, transport) => transport.VendorReplyFor = (index, length) => new byte[] { 0x00, 0x00, 0x00, 0x00, 0x00 },
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Empty(container.ControlSensors);
+        Assert.True(enumerator.Opened[0].IsDisposed);
+        Assert.Contains(logger.Messages, m => m.Contains("is not an original Uni Hub's", StringComparison.Ordinal));
+    }
+
+    // With nothing remembered, the hub is numbered where its HID interface's path used to sort: after
+    // a TL hub (0x0416), before a Uni SL-Infinity (pid 0xA102), as earlier versions numbered them,
+    // although its WinUSB path sorts before both.
+    [Fact]
+    public void Initialize_WithNothingRemembered_NumbersTheHubWhereItsHidInterfaceSorted() {
+        var tl = new LocatedDevice(0x0416, 0x7372, @"\\?\hid#vid_0416&pid_7372#6&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var sli = new LocatedDevice(0x0CF2, 0xA102, @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var enumerator = new FakeEnumerator(UniHub(), sli, tl) {
+            ConfigureTransport = (info, transport) => {
+                if (info.ProductId == 0x7372) {
+                    SeedTlHandshake(info, transport);
+                } else {
+                    SeedUniHub(info, transport);
+                }
+            },
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Contains("LianLi/0/p0f0/ctl", container.ControlSensors.Select(sensor => sensor.Id));
+        Assert.Contains(container.ControlSensors, sensor => sensor.Id == "LianLi/1/ch0/ctl" && sensor.Name.StartsWith("Lian Li Uni Hub #2", StringComparison.Ordinal));
+        Assert.Contains(container.ControlSensors, sensor => sensor.Id == "LianLi/2/ch0/ctl" && sensor.Name.StartsWith("Lian Li Uni #3", StringComparison.Ordinal));
+    }
+
+    // The SL-Infinity N was never located before, and its path (pid 0x5254) sorts before every other
+    // Uni controller's: with nothing remembered it is numbered after all of them, the wireless pair
+    // included, so the TL hub, the SL-Infinity and the pair keep the numbers earlier versions gave
+    // them and their curves stay on their fans.
+    [Fact]
+    public void Initialize_WithNothingRemembered_NumbersTheSlInfinityNAfterEveryOtherController() {
+        var tl = new LocatedDevice(0x0416, 0x7372, @"\\?\hid#vid_0416&pid_7372#6&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var sli = new LocatedDevice(0x0CF2, 0xA102, @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var n = new LocatedDevice(0x0CF2, 0x5254, @"\\?\hid#vid_0cf2&pid_5254&mi_01#7&1b2c3d4&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var enumerator = new FakeEnumerator(n, sli, tl, WirelessTransmitter(), WirelessReceiver()) {
+            ConfigureTransport = (info, transport) => {
+                if (info.ProductId == 0x7372) {
+                    SeedTlHandshake(info, transport);
+                } else if (info.VendorId == 0x0416 && info.ProductId >= 0x8040) {
+                    SeedWirelessDongles(info, transport);
+                }
+            },
+        };
+        var store = new FakeRememberedControllerStore();
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), new FakeLogger(), LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), store), CopyGuardFixture.Alone());
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Contains("LianLi/0/p0f0/ctl", container.ControlSensors.Select(sensor => sensor.Id));
+        Assert.Equal(1, store.Stored.Single(stored => stored.Key.Contains("pid_a102", StringComparison.Ordinal)).Controller.Index);
+        Assert.Equal(2, store.Stored.Single(stored => stored.Key.Contains("wireless", StringComparison.Ordinal)).Controller.Index);
+        Assert.Equal(3, store.Stored.Single(stored => stored.Key.Contains("pid_5254", StringComparison.Ordinal)).Controller.Index);
+    }
+
+    // A hub present but whose WinUSB interface the scan could not resolve is still located, under
+    // its instance id, so it keeps its number with nothing remembered: the controllers after it do
+    // not move down by one, and their curves stay on their fans. Its open fails with its own line.
+    [Fact]
+    public void Initialize_AHubWhoseInterfaceCouldNotBeResolved_StillTakesItsNumber() {
+        var logger = new FakeLogger();
+        var tl = new LocatedDevice(0x0416, 0x7372, @"\\?\hid#vid_0416&pid_7372#6&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var unresolved = new LocatedDevice(0x0CF2, 0x7750, @"USB\VID_0CF2&PID_7750&MI_00\8&59c9463&0&0000", null);
+        var sli = new LocatedDevice(0x0CF2, 0xA102, @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", null);
+        var enumerator = new FakeEnumerator(unresolved, sli, tl) {
+            ConfigureTransport = (info, transport) => {
+                if (info.ProductId == 0x7372) {
+                    SeedTlHandshake(info, transport);
+                }
+            },
+            FailOpenWhen = info => info.ProductId == 0x7750,
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Contains("LianLi/0/p0f0/ctl", container.ControlSensors.Select(sensor => sensor.Id));
+        Assert.DoesNotContain(container.ControlSensors, sensor => sensor.Id.StartsWith("LianLi/1/", StringComparison.Ordinal));
+        Assert.Contains(container.ControlSensors, sensor => sensor.Id == "LianLi/2/ch0/ctl" && sensor.Name.StartsWith("Lian Li Uni #3", StringComparison.Ordinal));
+        Assert.Contains(logger.Messages, m => m.StartsWith("  open failed for " + unresolved.DevicePath, StringComparison.Ordinal));
+    }
+
+    // Two remembered hubs, one found where it was and the other found without its interface: only
+    // the placeholder is dropped, and the other hub's stand-in opens it at its interface.
+    [Fact]
+    public void Initialize_TwoRememberedHubs_OneUnresolved_DropsOnlyThePlaceholder() {
+        const string SecondPath = @"\\?\USB#VID_0CF2&PID_7750&MI_00#9&1234567&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
+        const string SecondInstanceId = @"USB\VID_0CF2&PID_7750&MI_00\9&1234567&0&0000";
+        var clock = new FakeClock();
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore());
+        var logger = new FakeLogger();
+        var first = new FakeEnumerator(UniHub(), new LocatedDevice(0x0CF2, 0x7750, SecondPath, null)) { ConfigureTransport = SeedUniHub };
+        using (var plugin = new LianLiPlugin(first, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone())) {
+            plugin.Initialize();
+            plugin.Load(new FakeSensorsContainer());
+            plugin.Close();
+        }
+
+        var second = new FakeEnumerator(UniHub(), new LocatedDevice(0x0CF2, 0x7750, SecondInstanceId, null)) {
+            ConfigureTransport = SeedUniHub,
+            FailOpenWhen = info => info.DevicePath == SecondInstanceId,
+        };
+        using (var plugin = new LianLiPlugin(second, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone())) {
+            plugin.Initialize();
+            plugin.Load(new FakeSensorsContainer());
+
+            Assert.True(SpinWait.SpinUntil(() => second.OpenedPaths.Contains(SecondPath), TestWait.Eventually));
+            Assert.Contains(UniHubPath, second.OpenedPaths);
+            Assert.DoesNotContain(SecondInstanceId, second.OpenedPaths);
+            Assert.Equal(new[] { UniHubPath, SecondPath }, runtime.Remembered().Select(entry => entry.Key).OrderBy(key => key, StringComparer.Ordinal));
+            plugin.Close();
+        }
+    }
+
+    // A remembered hub missing from a scan that found something else: there is no placeholder to
+    // drop, and the hub is stood in for as any remembered controller is.
+    [Fact]
+    public void Initialize_AHubRememberedButMissing_WithNoPlaceholder_IsStoodInFor() {
+        var clock = new FakeClock();
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore());
+        var logger = new FakeLogger();
+        var first = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
+        using (var plugin = new LianLiPlugin(first, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone())) {
+            plugin.Initialize();
+            plugin.Load(new FakeSensorsContainer());
+            plugin.Close();
+        }
+
+        var second = new FakeEnumerator(Sli(0)) { FailOpenWhen = info => info.ProductId == 0x7750 };
+        using (var plugin = new LianLiPlugin(second, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone())) {
+            plugin.Initialize();
+            var container = new FakeSensorsContainer();
+            plugin.Load(container);
+            plugin.Close();
+
+            Assert.Contains("LianLi/0/ch0/ctl", container.ControlSensors.Select(sensor => sensor.Id));
+            Assert.Contains("LianLi/1/ch0/ctl", container.ControlSensors.Select(sensor => sensor.Id));
+            Assert.DoesNotContain(logger.Messages, m => m.Contains("has no WinUSB interface yet", StringComparison.Ordinal));
+        }
+    }
+
+    // A hub that worked on an earlier scan, then a scan that finds it before Windows has brought its
+    // interface up: the placeholder under its instance id does not take the remembered entry over,
+    // so the stand-in for the remembered hub opens it at its interface path, the moment Windows
+    // lets it, and the remembered entry stays where it was.
+    [Fact]
+    public void Initialize_AHubRememberedAtItsInterface_ThenFoundUnresolved_IsReopenedAtItsInterface() {
+        var clock = new FakeClock();
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore());
+        var logger = new FakeLogger();
+        var first = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
+        using (var plugin = new LianLiPlugin(first, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone())) {
+            plugin.Initialize();
+            plugin.Load(new FakeSensorsContainer());
+            plugin.Close();
+        }
+
+        const string InstanceId = @"USB\VID_0CF2&PID_7750&MI_00\8&59c9463&0&0000";
+        var second = new FakeEnumerator(new LocatedDevice(0x0CF2, 0x7750, InstanceId, null)) {
+            ConfigureTransport = SeedUniHub,
+            FailOpenWhen = info => info.DevicePath == InstanceId,
+        };
+        using (var plugin = new LianLiPlugin(second, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone())) {
+            plugin.Initialize();
+            var container = new FakeSensorsContainer();
+            plugin.Load(container);
+
+            Assert.True(SpinWait.SpinUntil(() => second.OpenedPaths.Contains(UniHubPath), TestWait.Eventually));
+            Assert.DoesNotContain(InstanceId, second.OpenedPaths);
+            Assert.Equal(new[] { UniHubPath }, runtime.Remembered().Select(entry => entry.Key));
+            Assert.Equal(new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch2/ctl" }, container.ControlSensors.Select(sensor => sensor.Id));
+            Assert.Contains(
+                "  " + InstanceId + " has no WinUSB interface yet; the remembered Uni Hub keeps its controller number and is opened at its interface once Windows lists it",
+                logger.Messages);
+            plugin.Close();
+        }
+    }
+
+    // An earlier version remembered the hub by its HID interface, as a Uni fan controller, at index 0
+    // beside an SL-Infinity at index 1. Read through the real file, that entry is dropped with its
+    // own line, the hub found over WinUSB takes the free index 0 under its own kind, and the
+    // SL-Infinity keeps index 1: no stand-in for the old entry, and nothing renumbered.
+    [Fact]
+    public void Initialize_MigratesAHubRememberedByItsHidInterface_ThroughTheRealFile() {
+        string directory = Path.Combine(Path.GetTempPath(), "lianli-migration-" + Guid.NewGuid().ToString("N"));
+        try {
+            var clock = new FakeClock();
+            const string HidHubPath = @"\\?\hid#vid_0cf2&pid_7750&mi_01#8&59c9463&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+            const string SliPath = @"\\?\hid#vid_0cf2&pid_a102&mi_01#7&9c2f7a3&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+            StoredController Stored(DeviceKind kind, int productId, string path, int index, string name)
+                => new StoredController(
+                    path,
+                    RememberedFixture.Of(
+                        new ControllerPlan(kind, new LocatedDevice(0x0CF2, productId, path, null)),
+                        index,
+                        Enumerable.Range(0, 4).Select(ch => new ChannelDescriptor(
+                            $"LianLi/{index}/ch{ch}/ctl", $"{name} Ch {ch + 1}", $"LianLi/{index}/ch{ch}/fan", $"{name} Ch {ch + 1} RPM")).ToArray(),
+                        Enumerable.Range(0, 4).Select(ch => new FanSpeedDescriptor($"LianLi/{index}/ch{ch}/fan", $"{name} Ch {ch + 1} RPM")).ToArray(),
+                        Array.Empty<TemperatureDescriptor>(),
+                        clock.UtcNow),
+                    clock.UtcNow);
+            new RememberedControllerFile(directory).Save(
+                new[] {
+                    Stored(DeviceKind.UniFan, 0x7750, HidHubPath, 0, "Lian Li Uni #1"),
+                    Stored(DeviceKind.UniFan, 0xA102, SliPath, 1, "Lian Li Uni #2"),
+                },
+                clock.UtcNow,
+                new FakeLogger());
+
+            var logger = new FakeLogger();
+            var sli = new LocatedDevice(0x0CF2, 0xA102, SliPath, null);
+            var enumerator = new FakeEnumerator(UniHub(), sli) { ConfigureTransport = SeedUniHub };
+            var runtime = new PluginRuntime(clock, new RememberedControllerFile(directory));
+            using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
+
+            plugin.Initialize();
+            var container = new FakeSensorsContainer();
+            plugin.Load(container);
+            plugin.Close();
+
+            Assert.Contains(
+                "remembered controller 0 dropped: the original Uni Hub at " + HidHubPath + ", remembered by its HID interface, is driven over its WinUSB interface now",
+                logger.Messages);
+            Assert.Contains(container.ControlSensors, sensor => sensor.Id == "LianLi/0/ch0/ctl" && sensor.Name == "Lian Li Uni Hub #1 Ch 1");
+            Assert.Contains(container.ControlSensors, sensor => sensor.Id == "LianLi/1/ch0/ctl" && sensor.Name.StartsWith("Lian Li Uni #2", StringComparison.Ordinal));
+            Assert.DoesNotContain(logger.Messages, m => m.Contains(HidHubPath + " not found by this scan", StringComparison.Ordinal));
+            Assert.Equal(new[] { UniHubPath, SliPath }, enumerator.OpenedPaths.OrderBy(path => path, StringComparer.Ordinal));
+        } finally {
+            TempDirectory.Delete(directory);
+        }
+    }
+
+    // Two hubs, numbered between themselves by their own paths.
+    [Fact]
+    public void Initialize_TwoHubs_AreEachDriven_UnderTheirOwnNumbers() {
+        const string SecondPath = @"\\?\USB#VID_0CF2&PID_7750&MI_00#9&1234567&0&0000#{6987b675-8cbc-4bd3-a557-c627cea223dc}";
+        var enumerator = new FakeEnumerator(new LocatedDevice(0x0CF2, 0x7750, SecondPath, null), UniHub()) { ConfigureTransport = SeedUniHub };
+        using LianLiPlugin plugin = NewPlugin(enumerator);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Equal(
+            new[] { "LianLi/0/ch0/ctl", "LianLi/0/ch2/ctl", "LianLi/1/ch0/ctl", "LianLi/1/ch2/ctl" },
+            container.ControlSensors.Select(sensor => sensor.Id).OrderBy(id => id, StringComparer.Ordinal));
+        Assert.Equal(2, enumerator.Opened.Count);
+    }
+
+    // FanControl's first pass after Load sets each bound control in turn, and each Set wakes the
+    // worker, which ticks between them: the hub waits until the pass is in, so the channel set second
+    // is never handed to the motherboard header first.
+    [Fact]
+    public void TheFirstPassOfSetsAfterLoad_ReachesTheHub_WithNoSetChannelHandedToTheHeaderFirst() {
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
+        var clock = new FakeClock();
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { TicksByHandOnly = true };
+        using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+
+        plugin.Update();
+        container.ControlSensors[0].Set(50);
+        runtime.Tick();
+        container.ControlSensors[1].Set(60);
+        runtime.Tick();
+        for (int second = 0; second < 3; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            plugin.Update();
+            runtime.Tick();
+        }
+
+        Assert.Contains("Set U0:0 = 50% (1350 rpm target)", logger.Messages);
+        Assert.Contains("Set U0:2 = 60% (1460 rpm target)", logger.Messages);
+        Assert.Equal(
+            new[] {
+                "U0:1 has no speed from FanControl; handed to the motherboard header",
+                "U0:3 has no speed from FanControl; handed to the motherboard header",
+            },
+            logger.Messages.Where(line => line.Contains("handed to the motherboard header", StringComparison.Ordinal)));
+    }
+
+#if ENABLE_ARGB
+    private static readonly byte[] LightingToMotherboard = { 0x30, 0x01 };
+
+    private static int Handovers(FakeDeviceTransport transport)
+        => transport.VendorWritesSnapshot().Count(w => w.Value.SequenceEqual(LightingToMotherboard));
+
+    // A plugin whose worker never ticks on its own, so the test drives every tick on the fake clock.
+    private static (LianLiPlugin Plugin, PluginRuntime Runtime, FakeClock Clock) NewDrivenPlugin(FakeEnumerator enumerator, FakeLogger logger) {
+        var clock = new FakeClock();
+        var runtime = new PluginRuntime(clock, new FakeRememberedControllerStore()) { TicksByHandOnly = true };
+        var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), clock, new FakeDelay(), logger, LConnectDirectory.Absent, runtime, CopyGuardFixture.Alone());
+        return (plugin, runtime, clock);
+    }
+
+    [Fact]
+    public void Initialize_ArgbBuild_HandsTheHubsLightingToTheMotherboard_AndAgainAfterAReconnect() {
+        var enumerator = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
+        var (plugin, runtime, clock) = NewDrivenPlugin(enumerator, new FakeLogger());
+        using (plugin) {
+            plugin.Initialize();
+            FakeDeviceTransport transport = Assert.Single(enumerator.Opened);
+            KeyValuePair<ushort, byte[]>[] setup = transport.VendorWritesSnapshot();
+            Assert.Equal(new ushort[] { 0xE021, 0xE02F }, setup.Select(w => w.Key).Take(2));
+            Assert.Equal(LightingToMotherboard, setup[0].Value);
+
+            transport.Generation = 1;
+            clock.Advance(TimeSpan.FromSeconds(1));
+            runtime.Tick();
+
+            Assert.Equal(2, Handovers(transport));
+        }
+    }
+
+    [Fact]
+    public void Initialize_ArgbBuild_ARejectedLightingHandover_IsLogged_AndTheHubIsStillDriven() {
+        var logger = new FakeLogger();
+        var enumerator = new FakeEnumerator(UniHub()) {
+            ConfigureTransport = (info, transport) => {
+                SeedUniHub(info, transport);
+                transport.FailVendorWriteWhen = register => register == 0xE021;
+            },
+        };
+        using LianLiPlugin plugin = NewPlugin(enumerator, logger);
+
+        plugin.Initialize();
+        var container = new FakeSensorsContainer();
+        plugin.Load(container);
+        plugin.Close();
+
+        Assert.Equal(2, container.ControlSensors.Count);
+        Assert.Contains(
+            "  lighting handover to the motherboard failed for " + UniHubPath + ", fan control continues and it is tried again: simulated vendor write failure",
+            logger.Messages);
+    }
+
+    // A handover the hub refuses at setup, with no fault, is owed and retried on the keepalive
+    // interval: a day of refusals, one run however long, writes the first one only, with the duty
+    // moving, the refresh going out and FanControl's update summing up all the while, and the
+    // handover that ends it says how many attempts failed.
+    [Fact]
+    public void LogVolume_ArgbBuild_AHandoverRefusedForADay_LogsTheFirstRefusal_AndTheHandoverThatEndsIt() {
+        var logger = new FakeLogger();
+        bool refuse = true;
+        var enumerator = new FakeEnumerator(UniHub()) {
+            ConfigureTransport = (info, transport) => {
+                SeedUniHub(info, transport);
+                transport.FailVendorWriteOf = (register, data) => refuse && data.SequenceEqual(LightingToMotherboard);
+            },
+        };
+        var (plugin, runtime, clock) = NewDrivenPlugin(enumerator, logger);
+        using (plugin) {
+            plugin.Initialize();
+            var container = new FakeSensorsContainer();
+            plugin.Load(container);
+            IPluginControlSensor control = container.ControlSensors[0];
+            control.Set(50);
+
+            runtime.Tick();
+            clock.Advance(LegacyUniHubController.EngageGrace);
+            runtime.Tick();
+            int startup = logger.Messages.Count;
+
+            for (int tick = 0; tick < LongRun.Day; tick++) {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                if (LongRun.MovingDuty(tick) is int duty) {
+                    control.Set(duty);
+                }
+
+                runtime.Tick();
+                plugin.Update();
+            }
+
+            LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(logger, startup));
+            refuse = false;
+            clock.Advance(ChannelWriteDecision.RefreshInterval);
+            runtime.Tick();
+
+            LongRun.AssertLines(
+                new[] { "  lighting handed to the motherboard for " + UniHubPath + " after 5762 failed attempt(s)" },
+                LongRun.Since(logger, startup));
+            Assert.Contains(
+                "  lighting handover to the motherboard failed for " + UniHubPath + ", fan control continues and it is tried again: simulated vendor write failure",
+                logger.Messages.Take(startup));
+        }
+    }
+
+#else
+    [Fact]
+    public void Initialize_WritesNothingToTheHub_UntilACurveSetsASpeed() {
+        var enumerator = new FakeEnumerator(UniHub()) { ConfigureTransport = SeedUniHub };
+        using LianLiPlugin plugin = NewPlugin(enumerator);
+
+        plugin.Initialize();
+        plugin.Close();
+
+        Assert.Empty(Assert.Single(enumerator.Opened).VendorWritesSnapshot());
+    }
+#endif
 
     [Fact]
     public void InitializeThenLoad_RegistersAFlexChainOnItsUsbReceiver_UnderTheWirelessIds() {
@@ -369,7 +899,7 @@ public class LianLiPluginTests {
 
         control.Set(50);
         FakeDeviceTransport transport = enumerator.Opened[0];
-        Assert.True(SpinWait.SpinUntil(() => transport.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => transport.SnapshotTransfers().Any(t => t.Value[0] == 0x13), TestWait.Eventually));
         plugin.Close();
         Assert.Equal(new byte[] { 0x13, 128, 128, 0 }, transport.Writes.First(w => w[0] == 0x13).Take(4));
         Assert.Contains(logger.Messages, m => m.Contains("kind=FlexReceiver address=a1b2c3d4e5f6 fans=2 path=fake/flex"));
@@ -406,8 +936,8 @@ public class LianLiPluginTests {
         var release = new Thread(() => {
             // The master is held: the receiver has been asked its status by now, but has not
             // decided whose its chain is.
-            masterHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/wireless/tx") && enumerator.TransportFor("fake/wireless/tx").InterruptReadCount >= 1, TimeSpan.FromSeconds(5));
-            identifiedWhileHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/flex") && enumerator.TransportFor("fake/flex").InterruptReadCount >= 1, TimeSpan.FromSeconds(5));
+            masterHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/wireless/tx") && enumerator.TransportFor("fake/wireless/tx").InterruptReadCount >= 1, TestWait.Eventually);
+            identifiedWhileHeld = SpinWait.SpinUntil(() => enumerator.OpenedPaths.Contains("fake/flex") && enumerator.TransportFor("fake/flex").InterruptReadCount >= 1, TestWait.Eventually);
             Thread.Sleep(100);
             settledWhileHeld = logger.Messages.Any(m => m.Contains("left to the radio"));
             slowMaster.Set();
@@ -466,14 +996,14 @@ public class LianLiPluginTests {
         plugin.Load(container);
 
         Assert.Empty(container.ControlSensors);
-        Assert.Contains(logger.Messages, m => m.Contains("open failed for fake/flex: the receiver answered the status request with 00, not its status"));
+        Assert.Contains(logger.Messages, m => m.Contains("open failed for fake/flex: the receiver answered the status request with no address, not its status"));
         Assert.True(Assert.Single(enumerator.Opened).IsDisposed);
     }
 
     [Fact]
-    public void AHydroShiftCurveWhoseSetupWriteIsRejected_StaysRegistered_AndLogsIt() {
-        // The MCU opens but rejects the software-control write. The pump must stay registered - the
-        // worker re-asserts it after a reconnect and when the pump reports it follows the header.
+    public void AHydroShiftCurveThatRejectsWrites_StaysRegistered_SinceItsBuildWritesNothing() {
+        // The MCU opens but rejects every write. The build writes nothing to it, so the pump stays
+        // registered, and software control goes out with its first speed instead.
         var logger = new FakeLogger();
         var enumerator = new FakeEnumerator(HydroShiftCurve()) { FailWrites = true };
         using var plugin = new LianLiPlugin(enumerator, new DeviceCatalog(), new FakeClock(), new FakeDelay(), logger, LConnectDirectory.Absent, new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore()), CopyGuardFixture.Alone());
@@ -486,7 +1016,7 @@ public class LianLiPluginTests {
         Assert.Single(container.TempSensors);
 
         plugin.Close();
-        Assert.Contains(logger.Messages, m => m.Contains("software-control assert failed for fake/hydroshift-curve"));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("software-control"));
         Assert.All(enumerator.Opened, transport => Assert.True(transport.IsDisposed));
     }
 
@@ -641,7 +1171,7 @@ public class LianLiPluginTests {
 
         // What the stand-in then does with that registration - rebuilding on the backoff, matching
         // the channels back up - is ReconnectingFanDeviceTests' business, and is asserted there
-        // against a clock the test drives , not the live keepalive loop.
+        // against a clock the test drives, not the live keepalive loop.
     }
 
     [Fact]

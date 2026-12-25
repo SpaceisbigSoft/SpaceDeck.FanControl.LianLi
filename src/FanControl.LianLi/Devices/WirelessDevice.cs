@@ -24,6 +24,7 @@ internal sealed class WirelessDevice {
     public WirelessDevice(WirelessDeviceRecord record) {
         Record = record ?? throw new ArgumentNullException(nameof(record));
         Live = MaximumMissedReads;
+        IsSync = record.ReceiverType == WirelessProtocol.SyncReceiverType;
     }
 
     /// <summary>The latest record the receiver reported for the device.</summary>
@@ -44,6 +45,15 @@ internal sealed class WirelessDevice {
     /// </summary>
     public bool IsBound { get; set; }
 
+    /// <summary>
+    /// L-Connect 2.2.1's <c>IsSync</c>: whether an ARGB sync box holds the device. Set from every
+    /// record the receiver reports (<c>RfDevice.rx_type</c>'s setter: the receiver slot is
+    /// <see cref="WirelessProtocol.SyncReceiverType"/>), and, for a device restored from the locked
+    /// list, from what was saved with it until it is heard, since <c>ApplyWiredlessRxType</c> may have
+    /// saved such a device on another slot. A device in sync mode never counts down.
+    /// </summary>
+    public bool IsSync { get; set; }
+
     /// <summary>Whether this master already had its limit of bound devices when this one appeared (see <see cref="WirelessDeviceTable"/>).</summary>
     public bool IsRefused { get; set; }
 
@@ -52,6 +62,14 @@ internal sealed class WirelessDevice {
     /// bound. Every command restates it at payload byte 14.
     /// </summary>
     public byte TargetReceiverType { get; set; }
+
+    /// <summary>
+    /// Whether <see cref="TargetReceiverType"/> came from L-Connect's locked list as a value that was
+    /// never a slot (<see cref="WirelessProtocol.IsAssignedReceiverType"/>: the 254 <c>RfDevice</c>
+    /// starts with, or the 0 <c>unBind</c> leaves): it is not sent, and the first record naming this
+    /// master gives the device its target, as a device first heard is given it.
+    /// </summary>
+    public bool IsTargetReceiverTypeUnset { get; set; }
 
     /// <summary>L-Connect's <c>target_fans_pwm</c>: the four slot PWMs the device should be running, starting from what it reported when taken as bound.</summary>
     public byte[] TargetPwm { get; } = new byte[WirelessProtocol.SlotsPerGroup];
@@ -290,6 +308,9 @@ internal sealed class WirelessDevice {
     /// <summary>The target last sent, to tell a resend from a new speed in the log.</summary>
     public byte[]? LastSentTarget { get; set; }
 
+    /// <summary>How many times the current target has gone out again since it was first sent.</summary>
+    public int Resends { get; set; }
+
     /// <summary>Whether the current run of resends has been logged.</summary>
     public bool ResendLogged { get; set; }
 
@@ -297,6 +318,7 @@ internal sealed class WirelessDevice {
     public void Update(WirelessDeviceRecord record) {
         Record = record ?? throw new ArgumentNullException(nameof(record));
         Live = MaximumMissedReads;
+        IsSync = record.ReceiverType == WirelessProtocol.SyncReceiverType;
     }
 
     /// <summary>

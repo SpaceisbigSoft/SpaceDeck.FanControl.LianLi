@@ -257,7 +257,7 @@ public sealed class OpenRgbLookFileTests : IDisposable {
     [Fact]
     public void Machine_IsBesideThePluginLog()
         => Assert.Equal(
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi", "openrgb-looks.json"),
+            Path.Combine(FanControl.LianLi.Logging.PluginDataFolder.Current, "openrgb-looks.json"),
             OpenRgbLookFile.Machine.FilePath);
 
     [Fact]

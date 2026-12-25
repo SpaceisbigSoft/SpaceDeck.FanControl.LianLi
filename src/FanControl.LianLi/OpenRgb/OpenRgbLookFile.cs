@@ -64,7 +64,7 @@ internal sealed class OpenRgbLookFile {
 
     /// <summary>The file beside the plugin's log, under the local application data of the account that runs FanControl.</summary>
     public static OpenRgbLookFile Machine => new OpenRgbLookFile(
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi"),
+        PluginDataFolder.Current,
         StopwatchDeviceCallClock.Instance);
 
     /// <summary>The file the looks are kept in.</summary>

@@ -42,7 +42,7 @@ internal sealed class LConnectLocations {
         => new LConnectLocations(
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Lian-Li", "L-Connect 3"),
             WindowsFileOwnerApi.Instance,
-            DeviceCallGate.ForProcess(new BoundedDeviceCallRunner(log), StopwatchDeviceCallClock.Instance, log));
+            DeviceCallGate.ForProcess(new BoundedDeviceCallRunner(log, StopwatchDeviceCallClock.Instance), StopwatchDeviceCallClock.Instance, log));
 
     /// <summary>The per-device settings: the wired controllers' saved looks and the wireless pump and fan screen settings.</summary>
     public string DeviceDirectory => Path.Combine(DataDirectory, "device");

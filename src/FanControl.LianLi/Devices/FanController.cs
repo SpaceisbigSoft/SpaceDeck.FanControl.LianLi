@@ -33,28 +33,40 @@ internal sealed class FanController : IFanDevice {
 
     private readonly object _lock = new object();
     private long _polls;                       // polls made so far, the age of a reading (PolledReading); guarded by _lock
-    private readonly int[] _target = { -1, -1, -1, -1 };         // commanded duty %, -1 = unassigned
-    private readonly int[] _lastWritten = { -2, -2, -2, -2 };    // last duty written
+    private readonly int[] _target =                             // commanded duty %
+    {
+        ChannelWriteDecision.Unassigned, ChannelWriteDecision.Unassigned, ChannelWriteDecision.Unassigned, ChannelWriteDecision.Unassigned,
+    };
+    private readonly int[] _lastWritten =                        // last duty written
+    {
+        ChannelWriteDecision.NotWritten, ChannelWriteDecision.NotWritten, ChannelWriteDecision.NotWritten, ChannelWriteDecision.NotWritten,
+    };
     private readonly DateTime[] _lastWriteUtc =
     {
         DateTime.MinValue, DateTime.MinValue, DateTime.MinValue, DateTime.MinValue,
     };
-    private readonly PolledReading[] _rpm = new PolledReading[4];  // last measured RPM and the poll that took it, nothing until one is read
-    private readonly bool[] _rpmImplausible = { false, false, false, false }; // last read rejected as garbage
+    private readonly RpmReading[] _rpm = new RpmReading[Channels];  // last measured RPM, nothing until one is read
 
     // Which channels have a fan attached. Defaults to all-shown; DetectPopulation() narrows it once
     // during setup. Set-once before Load reads it via IsChannelPopulated, so no synchronization is
     // needed - the host thread only reads it after the composition root has run detection.
     private bool[] _populated = { true, true, true, true };
 
-    // The transport generation this controller last set the device up under. A newer one means
-    // the transport lost its handle to the device after that, and a re-enumerated device may have
-    // been power-cycled (hibernate does this) and lost manual mode, the ARGB sync, and its saved
-    // look - all volatile. So once the transport has reopened it, the setup is replayed and every
-    // duty re-sent before the next write. Worker-thread only, like the transport it mirrors; the
-    // replay is registered before the worker starts.
-    private int _setUpGeneration;
-    private readonly ReconnectReplay _reconnectReplay;
+    // A re-enumerated device may have been power-cycled (hibernate does this) and lost manual mode,
+    // the ARGB sync, and its saved look - all volatile. So once the transport has reopened it, the
+    // setup is replayed and every duty re-sent before the next write, the speeds logged for the first
+    // three reconnects in an hour. Worker-thread only, like the transport it mirrors; the replay is
+    // registered before the worker starts.
+    private readonly ReconnectSetup _reconnect;
+
+    // Whether the first speeds of this build go unlogged: a build past the third of this controller
+    // in an hour, which only a FanControl refreshing again and again makes. A logged reconnect logs
+    // its speeds again. Worker-thread only after the constructor.
+    private bool _firstSpeedsQuiet;
+
+    // Each channel's runs of implausible readings, which a device that keeps coming back can start
+    // on every reconnect: the first three in an hour in full, then summed up (RunLog).
+    private readonly RunLog _runs;
 
     public FanController(
         int index,
@@ -62,7 +74,8 @@ internal sealed class FanController : IFanDevice {
         IFanProtocol protocol,
         bool[] startStopEnabled,
         IClock clock,
-        ILog log) {
+        ILog log,
+        LogBudgets? budgets = null) {
         _index = index;
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _protocol = protocol ?? throw new ArgumentNullException(nameof(protocol));
@@ -79,8 +92,14 @@ internal sealed class FanController : IFanDevice {
         _startStopEnabled = (bool[])startStopEnabled.Clone();
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        _setUpGeneration = _transport.Generation;
-        _reconnectReplay = new ReconnectReplay(_clock);
+        string owner = "C" + index.ToString(CultureInfo.InvariantCulture);
+        _reconnect = new ReconnectSetup(_transport, _clock, LogBudgets.WindowOf(budgets, owner + " reconnects", _clock));
+        for (int ch = 0; ch < Channels; ch++) {
+            _rpm[ch] = new RpmReading(string.Format(CultureInfo.InvariantCulture, "C{0}:{1}", index, ch));
+        }
+
+        _runs = new RunLog(owner, _log, _clock, budgets);
+        _firstSpeedsQuiet = !LogBudgets.WindowOf(budgets, owner + " builds", _clock).IsLogged();
     }
 
     /// <summary>The Uni controllers expose four fan channels.</summary>
@@ -163,7 +182,7 @@ internal sealed class FanController : IFanDevice {
     }
 
     /// <inheritdoc />
-    public void ReplayOnReconnect(Func<bool> replay) => _reconnectReplay.Register(replay);
+    public void ReplayOnReconnect(Func<bool> replay) => _reconnect.Register(replay);
 
     // ---------- FanControl-thread methods (no I/O) ----------
 
@@ -177,7 +196,7 @@ internal sealed class FanController : IFanDevice {
     /// <summary>Release a channel so the keepalive stops asserting it (used by Reset).</summary>
     public void ReleaseChannel(int channel) {
         lock (_lock) {
-            _target[channel] = -1;
+            _target[channel] = ChannelWriteDecision.Unassigned;
         }
     }
 
@@ -220,7 +239,7 @@ internal sealed class FanController : IFanDevice {
             // Only the first speed after the controller is set up (at start or after a reconnect) is
             // logged, to show it is being driven. Each later change and the 15-second keepalive
             // re-send are not: a curve moves the speed hundreds of times a day.
-            if (lastWritten < 0) {
+            if (lastWritten < 0 && !_firstSpeedsQuiet) {
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "Set C{0}:{1} = {2}%",
@@ -235,13 +254,14 @@ internal sealed class FanController : IFanDevice {
     public void ForgetReadings() {
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _rpm[ch] = default;
+                _rpm[ch].Forget();
             }
         }
     }
 
     /// <summary>Read every channel's RPM into the cache, ignoring implausible (garbage) readings.</summary>
     public PollOutcome PollRpm() {
+        _runs.SumUpIfDue();
         lock (_lock) {
             _polls++;
         }
@@ -250,30 +270,20 @@ internal sealed class FanController : IFanDevice {
 
         // Decode and validate under the lock; collect any state-transition messages and write them
         // to the file log AFTER releasing the lock, so log I/O never runs while the lock is held.
-        List<string>? transitions = null;
+        List<(string Key, string? Failure, string Line)>? transitions = null;
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                float rpm = _protocol.DecodeRpm(buffer, ch);
-                if (ChannelReadDecision.IsPlausible(rpm)) {
-                    _rpm[ch] = new PolledReading(rpm, _polls);
-                    if (_rpmImplausible[ch]) {
-                        _rpmImplausible[ch] = false;
-                        (transitions ??= new List<string>()).Add(string.Format(
-                            CultureInfo.InvariantCulture, "C{0}:{1} rpm recovered ({2})", _index, ch, rpm));
-                    }
-                } else if (!_rpmImplausible[ch]) {
-                    // Idle/garbage read (e.g. ~50000 after hibernate): keep the last good value and
-                    // log the onset once, so a persistent garbage read is visible without spamming.
-                    _rpmImplausible[ch] = true;
-                    (transitions ??= new List<string>()).Add(string.Format(
-                        CultureInfo.InvariantCulture, "C{0}:{1} implausible rpm {2} ignored, keeping {3}", _index, ch, rpm, ChannelReadDecision.Describe(_rpm[ch].Last)));
+                // An idle/garbage read (e.g. ~50000 after hibernate) keeps the last good value, and
+                // the onset is logged once, so a persistent garbage read is visible without spamming.
+                if (_rpm[ch].Take(_protocol.DecodeRpm(buffer, ch), _polls) is (var failure, var line)) {
+                    (transitions ??= new List<(string, string?, string)>()).Add((RpmKey(ch), failure, line));
                 }
             }
         }
 
         if (transitions != null) {
-            foreach (string line in transitions) {
-                _log.Write(line);
+            foreach ((string key, string? failure, string line) in transitions) {
+                _runs.Record(key, failure, line);
             }
         }
 
@@ -281,43 +291,41 @@ internal sealed class FanController : IFanDevice {
     }
 
     public void Dispose() {
+        _runs.Flush();
         _transport.Dispose();
     }
 
-    // A reopened transport means the device was re-enumerated and may have come back reset. Nothing
-    // is replayed while the handle is still faulted: the device is off the bus, and a transfer of
-    // the loop below is what reopens it, on the backoff. Once it is back, redo what Initialize did
-    // for it, in the same order - the saved look first, then manual mode - and forget every
-    // last-written duty so the loop that follows re-sends each channel now instead of at its next
-    // refresh. A throw leaves the generation unrecorded, so the replay is retried on the next tick
-    // and the worker isolates the fault as usual; a look that reports failure stays owed on its
+    private static string RpmKey(int channel) => "rpm " + channel.ToString(CultureInfo.InvariantCulture);
+
+    // A reopened transport means the device was re-enumerated and may have come back reset (see
+    // ReconnectSetup; a transfer of the loop below is what reopens it). Once it is back, redo what
+    // Initialize did for it, in the same order - the saved look first, then manual mode - and forget
+    // every last-written duty so the loop that follows re-sends each channel now instead of at its
+    // next refresh. A throw leaves the reconnect uncompleted, so the replay is retried on the next
+    // tick and the worker isolates the fault as usual; a look that reports failure stays owed on its
     // own and is tried again, without holding up fan control.
     private void ReplaySetupIfReconnected() {
-        if (_transport.IsFaulted) {
+        if (_reconnect.Pending() is not int generation) {
             return;
         }
 
-        int generation = _transport.Generation;
-        if (generation == _setUpGeneration) {
-            _reconnectReplay.Apply();
-            return;
-        }
-
-        _reconnectReplay.Owe();
-        _reconnectReplay.Apply();
+        _reconnect.Replay(generation);
         AssertManualMode();
+        bool logged = _reconnect.Complete(generation);
+        _firstSpeedsQuiet &= !logged;
         lock (_lock) {
             for (int ch = 0; ch < Channels; ch++) {
-                _lastWritten[ch] = -2;
+                _lastWritten[ch] = ChannelWriteDecision.LastWrittenAfterReconnect(logged, _target[ch]);
             }
         }
 
-        _setUpGeneration = generation;
-        _log.Write(string.Format(
-            CultureInfo.InvariantCulture,
-            "C{0} reconnected: setup replayed (transport generation {1})",
-            _index,
-            generation));
+        if (logged) {
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "C{0} reconnected: setup replayed (transport generation {1})",
+                _index,
+                generation));
+        }
     }
 
     // Prime the device, then pull the RPM input report. The Uni controllers are request-response:

@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
 
 namespace FanControl.LianLi.Logging;
 
@@ -13,8 +14,12 @@ namespace FanControl.LianLi.Logging;
 /// is guarded so that logging can never throw into the caller. The file is kept to
 /// a bounded size: once it passes the limit it becomes <c>plugin.log.1</c>
 /// (replacing the one before) and a fresh file starts, so a machine that runs for
-/// months holds at most two files' worth. The few lines that say a device stopped answering, or is back,
-/// also go to <c>plugin-faults.log</c> beside it, rotated the same way at a size of its own, so what
+/// months holds at most two files' worth. A rotation that cannot be made (a reader
+/// holding the file without delete sharing, a previous file that cannot be replaced)
+/// leaves both files as they were, and the current one grows to twice the limit at
+/// most: there it is emptied in place, or, if even that is refused, written no more
+/// until a rotation succeeds. The few lines that say a device stopped answering, or is back, also
+/// go to <c>plugin-faults.log</c> beside it, rotated the same way at a size of its own, so what
 /// started a fault can still be read however much has been logged since.
 /// </summary>
 internal sealed class FileLogger : ILog {
@@ -30,6 +35,15 @@ internal sealed class FileLogger : ILog {
     // A fault writes a few hundred bytes, so this is years of them.
     private const long FaultMaximumBytes = 256 * 1024;
 
+    // The most of one message a line carries. A real line is a few hundred characters and an
+    // exception with its stack a few thousand; text from a file in L-Connect's folder, which any
+    // local account can write, can be anything.
+    internal const int MaximumMessageLength = 8 * 1024;
+
+    // What a line break inside a message becomes: a break and this indent, so every line of the
+    // file that starts at its first column is one this logger started, with its timestamp.
+    private const string ContinuationIndent = "    ";
+
     private readonly string _filePath;
     private readonly string _faultFilePath;
     private readonly long _maximumBytes;
@@ -40,7 +54,7 @@ internal sealed class FileLogger : ILog {
 
     public FileLogger()
         : this(
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FanControl.LianLi"),
+            PluginDataFolder.Current,
             DefaultMaximumBytes,
             FallbackDirectory(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -116,23 +130,38 @@ internal sealed class FileLogger : ILog {
     private static void Append(string path, long maximumBytes, ref bool rotationFailed, string message) {
         try {
             string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
-                + "  " + message + Environment.NewLine;
+                + "  " + Contained(message) + Environment.NewLine;
             lock (Gate) {
-                // A rotation that fails (the old file held open without sharing, say) must not cost
-                // the line: it is written to the current file, which keeps growing until a later
-                // write's rotation succeeds, and the failure is noted in it once.
+                // A rotation that fails (the file held open without delete sharing, say) must not
+                // cost the line: it is written to the current file, which keeps growing until a later
+                // write's rotation succeeds, and the failure is noted in it once. The growth is
+                // capped all the same: at twice the limit the file is emptied in place and says so,
+                // and when even that is refused the line is dropped rather than grow the file further.
                 try {
                     RotateIfFull(path, maximumBytes);
                     rotationFailed = false;
                 } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+                    string? note = null;
                     if (!rotationFailed) {
                         rotationFailed = true;
+                        note = "log rotation failed, this file keeps growing to twice its limit until it succeeds: " + ex.Message;
+                    }
+
+                    // A failed rotation may have left no current file (its put-back refused, or another
+                    // copy of the plugin rotating at once): the line then starts a new one.
+                    if (LengthOf(path) >= maximumBytes * 2) {
+                        new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete).Dispose();
+
+                        note = "log rotation failed and this file reached twice its limit, so it was emptied: " + ex.Message;
+                    }
+
+                    if (note != null) {
                         line = line + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture)
-                            + "  log rotation failed, this file keeps growing until it succeeds: " + ex.Message + Environment.NewLine;
+                            + "  " + note + Environment.NewLine;
                     }
                 }
 
-                File.AppendAllText(path, line);
+                AppendLine(path, line);
             }
         }
 #pragma warning disable CA1031 // logging must never throw
@@ -142,18 +171,81 @@ internal sealed class FileLogger : ILog {
 #pragma warning restore CA1031
     }
 
-    // Caller holds Gate. Throws when the old file cannot be moved aside; Write keeps the line.
+    // The message as one entry of the log: cut at MaximumMessageLength with a note of how much was
+    // cut, each line break in it followed by an indent, and every other control character but a tab
+    // written as its code, so nothing a message carries can pass for a line of its own.
+    internal static string Contained(string message) {
+        int length = Math.Min(message.Length, MaximumMessageLength);
+        var contained = new StringBuilder(length + 64);
+        for (int i = 0; i < length; i++) {
+            char c = message[i];
+            if (c == '\r' && i + 1 < length && message[i + 1] == '\n') {
+                continue;
+            }
+
+            if (c == '\r' || c == '\n') {
+                contained.Append(Environment.NewLine).Append(ContinuationIndent);
+            } else if (char.IsControl(c) && c != '\t') {
+                contained.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+            } else {
+                contained.Append(c);
+            }
+        }
+
+        if (message.Length > MaximumMessageLength) {
+            contained.Append(string.Format(
+                CultureInfo.InvariantCulture, " ... ({0} more characters cut)", message.Length - MaximumMessageLength));
+        }
+
+        return contained.ToString();
+    }
+
+    // Where the full file waits while the previous one is replaced.
+    internal string RotatingFilePath => RotatingPathOf(_filePath);
+
+    private static string RotatingPathOf(string path) => path + ".rotating";
+
+    // Caller holds Gate. Throws when the full file cannot be moved aside; Write keeps the line. The
+    // full file is moved aside first, since that is the step a reader holding it open refuses, and
+    // the previous file is removed only once it has been, so a failure at either step leaves both
+    // files as they were (a full file the step after cannot place is put back).
     private static void RotateIfFull(string path, long maximumBytes) {
-        var file = new FileInfo(path);
-        if (!file.Exists || file.Length < maximumBytes) {
+        if (LengthOf(path) < maximumBytes) {
             return;
         }
 
+        string rotating = RotatingPathOf(path);
         string previous = path + ".1";
-        if (File.Exists(previous)) {
-            File.Delete(previous);
+
+        // Left by a rotation that ended with the process; it has nowhere to go.
+        if (File.Exists(rotating)) {
+            File.Delete(rotating);
         }
 
-        File.Move(path, previous);
+        File.Move(path, rotating);
+        try {
+            if (File.Exists(previous)) {
+                File.Delete(previous);
+            }
+
+            File.Move(rotating, previous);
+        } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+            File.Move(rotating, path);
+            throw;
+        }
+    }
+
+    // The length of the file at path, or 0 when there is none.
+    internal static long LengthOf(string path) {
+        var file = new FileInfo(path);
+        return file.Exists ? file.Length : 0;
+    }
+
+    // Shared for reading, writing and deleting, so a reader following the file, or another copy of
+    // the plugin appending to it, neither blocks a rotation nor costs this line a sharing violation.
+    private static void AppendLine(string path, string line) {
+        byte[] bytes = Encoding.UTF8.GetBytes(line);
+        using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        stream.Write(bytes, 0, bytes.Length);
     }
 }

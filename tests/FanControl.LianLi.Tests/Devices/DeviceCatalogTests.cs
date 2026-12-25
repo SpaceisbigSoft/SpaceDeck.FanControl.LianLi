@@ -9,7 +9,6 @@ public class DeviceCatalogTests {
     // The expected family is passed as its name (a public string) because the
     // DeviceFamily enum is internal and cannot appear in a public test signature.
     [Theory]
-    [InlineData(0x7750, "Sl")]
     [InlineData(0xA100, "Sl")]
     [InlineData(0xA101, "Al")]
     [InlineData(0xA102, "SlInfinity")]
@@ -17,6 +16,7 @@ public class DeviceCatalogTests {
     [InlineData(0xA104, "AlV2")]
     [InlineData(0xA105, "SlV2")]
     [InlineData(0xA106, "Sl")] // Uni SL (Redragon OEM variant)
+    [InlineData(0x5254, "SlInfinity")] // Uni SL-Infinity N: L-Connect drives it as an SL-Infinity
     public void ProtocolFor_MapsKnownPidsToFamily(int pid, string expectedFamily)
         => Assert.Equal(expectedFamily, new DeviceCatalog().ProtocolFor(pid).Family.ToString());
 
@@ -25,6 +25,7 @@ public class DeviceCatalogTests {
     [InlineData(0xA200)] // Strimer L Connect - not a fan controller
     [InlineData(0x8050)] // Universal Screen LED - not a fan controller
     [InlineData(0x7373)] // Galahad II Trinity - different VID, not a fan controller
+    [InlineData(0x7750)] // the original Uni Hub - driven over WinUSB, no IFanProtocol
     public void ProtocolFor_RejectsUnknownAndOutOfScopePids(int pid)
         => Assert.Throws<ArgumentException>(() => new DeviceCatalog().ProtocolFor(pid));
 
@@ -59,12 +60,13 @@ public class DeviceCatalogTests {
     [Fact]
     public void ProductIds_ContainEverySupportedPid() {
         var catalog = new DeviceCatalog();
-        foreach (int pid in new[] { 0x7750, 0xA100, 0xA101, 0xA102, 0xA103, 0xA104, 0xA105, 0xA106 }) {
+        foreach (int pid in new[] { 0xA100, 0xA101, 0xA102, 0xA103, 0xA104, 0xA105, 0xA106, 0x5254 }) {
             Assert.Contains(pid, catalog.ProductIds);
         }
 
         Assert.DoesNotContain(0xA200, catalog.ProductIds);
         Assert.DoesNotContain(0x8050, catalog.ProductIds);
+        Assert.DoesNotContain(0x7750, catalog.ProductIds); // the original Uni Hub is its own WinUSB kind
         // The 0x0416 ids are located separately - they have no IFanProtocol.
         Assert.DoesNotContain(0x7372, catalog.ProductIds);
     }
@@ -82,6 +84,7 @@ public class DeviceCatalogTests {
     [Theory]
     [InlineData(0x0CF2, 0xA102, "UniFan")]   // SL-Infinity fan controller
     [InlineData(0x0CF2, 0xA106, "UniFan")]   // Redragon OEM SL
+    [InlineData(0x0CF2, 0x5254, "UniFan")]   // SL-Infinity N fan controller
     [InlineData(0x0CF2, 0xA200, "LightingOnly")] // Strimer Plus
     [InlineData(0x0416, 0x7372, "TlFan")]    // Uni Fan TL
     [InlineData(0x0416, 0x7371, "Galahad2")] // Galahad II Trinity (performance)
@@ -110,5 +113,14 @@ public class DeviceCatalogTests {
     public void Classify_MapsVendorAndPidToKind(int vendorId, int productId, string expectedKind) {
         var catalog = new DeviceCatalog();
         Assert.Equal(expectedKind, catalog.Classify(vendorId, productId).ToString());
+    }
+
+    [Fact]
+    public void Classify_TheOriginalUniHub_AsItsOwnWinUsbKind() {
+        var catalog = new DeviceCatalog();
+
+        Assert.Equal(DeviceKind.LegacyUniHub, catalog.Classify(0x0CF2, 0x7750));
+        Assert.Equal(new[] { 0x7750 }, catalog.LegacyUniHubProductIds);
+        Assert.Equal(DeviceKind.UniFan, catalog.Classify(0x0CF2, 0xA100));
     }
 }

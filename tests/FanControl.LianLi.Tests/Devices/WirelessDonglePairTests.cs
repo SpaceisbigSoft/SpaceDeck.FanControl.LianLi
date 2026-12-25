@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using FanControl.LianLi.Devices;
@@ -310,7 +311,7 @@ public sealed class WirelessDonglePairTests {
             Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
         }
 
-        Assert.Equal("W0: transmitter failed 5 writes in a row; the reset through the receiver waits until the receiver is reopened (logged once until a reset is tried or the transmitter answers): simulated refused write", Assert.Single(logger.Messages));
+        Assert.Equal("W0: transmitter failed 5 writes in a row; the reset through the receiver waits until the receiver is reopened (logged once until the transmitter works again): simulated refused write", Assert.Single(logger.Messages));
         Assert.Equal(0, transmitter.RetrySoonCount);
         receiver.ReopenPending = false;
         Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
@@ -324,9 +325,9 @@ public sealed class WirelessDonglePairTests {
     }
 
     // A refused reset is asked for again at every failure while the partner waits for its reopen;
-    // it is logged once, and again only after a reset was tried or the dongle answered.
+    // it is logged once, and again only once the dongle has worked again.
     [Fact]
-    public void AResetThePartnerRefuses_IsLoggedOnce_UntilAResetIsTriedOrTheDongleAnswers() {
+    public void AResetThePartnerRefuses_IsLoggedOnce_UntilTheDongleWorksAgain() {
         var logger = new FakeLogger();
         bool failing = true;
         var transmitter = new FakeWirelessDongle { FailWrite = _ => failing };
@@ -355,7 +356,7 @@ public sealed class WirelessDonglePairTests {
             Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
         }
 
-        Assert.Equal(3, logger.Messages.Count(m => m.Contains("waits until the receiver is reopened", StringComparison.Ordinal)));
+        Assert.Equal(2, logger.Messages.Count(m => m.Contains("waits until the receiver is reopened", StringComparison.Ordinal)));
     }
 
     // Reads: the same once-only line, which an answered read lets be logged again.
@@ -418,6 +419,87 @@ public sealed class WirelessDonglePairTests {
 
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(null!, dongle, 0, new FakeLogger()));
         Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, null!, 0, new FakeLogger()));
-        Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, null!));
+        Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, (FanControl.LianLi.Logging.ILog)null!));
+        Assert.Throws<ArgumentNullException>(() => new WirelessDonglePair(dongle, dongle, 0, (RunLog)null!));
+    }
+
+    // A dongle gone for a long time is reset every five failures for as long as it is gone; only the
+    // first reset of the run is logged, failed or not, and the success that ends it says how many.
+    [Fact]
+    public void LogVolume_ARunOfResets_LogsItsFirstReset_AndTheRecovery_ForWritesAndForReads() {
+        var logger = new FakeLogger();
+        bool transmitterFails = true;
+        bool receiverFails = true;
+        bool silent = true;
+        var transmitter = new FakeWirelessDongle { FailWrite = _ => transmitterFails, Responder = _ => silent ? null : new byte[] { 7 } };
+        var receiver = new FakeWirelessDongle { FailWrite = _ => receiverFails };
+        using var pair = new WirelessDonglePair(transmitter, receiver, 1, logger);
+
+        for (int i = 0; i < 1000; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+            _ = pair.ReadTransmitter(2);
+        }
+
+        receiverFails = false; // the resets through the receiver now go out, still unlogged
+        for (int i = 0; i < 100; i++) {
+            Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+            _ = pair.ReadTransmitter(2);
+        }
+
+        transmitterFails = false;
+        silent = false;
+        pair.WriteTransmitter(Packet);
+        _ = pair.ReadTransmitter(2);
+
+        LongRun.AssertLines(
+            new[] {
+                "W1: transmitter failed 5 writes in a row; resetting it through the receiver failed too: simulated write failure",
+                "W1: transmitter read nothing for the 5th time in a row across both dongles; resetting it through the receiver failed too: simulated write failure",
+                // The resets themselves are writes to the receiver, and fail there too, so it is reset in turn.
+                "W1: receiver failed 5 writes in a row; resetting it through the transmitter failed too: simulated write failure",
+                "W1: receiver takes writes again after 83 reset(s)",
+                "W1: transmitter takes writes again after 236 reset(s)",
+                "W1: transmitter answered again after 220 reset(s) of the transmitter and 0 of the receiver for reading nothing",
+            },
+            logger.Messages);
+    }
+
+    // A pair that drops off the bus for five seconds in every ten, all day: each outage is a run of
+    // resets for the transmitter's writes and one for the reads. Each key's first three runs in an
+    // hour are logged in full, the rest summed up by the controller's log once an hour, not two to
+    // four lines an outage.
+    [Fact]
+    public void LogVolume_APairThatDropsOffAndComesBackAllDay_LogsThreeRunsAnHour_ThenOneLineAnHour() {
+        var logger = new FakeLogger();
+        var clock = new FakeClock();
+        bool gone = false;
+        var transmitter = new FakeWirelessDongle { FailWrite = _ => gone, Responder = _ => gone ? null : new byte[] { 7 } };
+        var receiver = new FakeWirelessDongle();
+        var runs = new RunLog("W0", logger, clock);
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, runs);
+
+        for (int second = 0; second < LongRun.Day; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            gone = second % 10 < 5;
+            runs.SumUpIfDue();
+            for (int write = 0; write < 2; write++) {
+                if (gone) {
+                    Assert.Throws<IOException>(() => pair.WriteTransmitter(Packet));
+                } else {
+                    pair.WriteTransmitter(Packet);
+                }
+            }
+
+            _ = pair.ReadTransmitter(2);
+        }
+
+        IReadOnlyList<string> lines = logger.Messages;
+        Assert.Equal(3, lines.Count(m => m == "W0: transmitter failed 5 writes in a row; reset it through the receiver"));
+        Assert.Equal(3, lines.Count(m => m.StartsWith("W0: transmitter takes writes again after", StringComparison.Ordinal)));
+        Assert.Equal(3, lines.Count(m => m == "W0: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver"));
+        Assert.Equal(3, lines.Count(m => m.StartsWith("W0: transmitter answered again after", StringComparison.Ordinal)));
+        int summaries = lines.Count(m => m.StartsWith("W0 is failing on and off: ", StringComparison.Ordinal));
+        Assert.InRange(summaries, 23, 24);
+        Assert.Equal(12 + summaries, lines.Count);
     }
 }

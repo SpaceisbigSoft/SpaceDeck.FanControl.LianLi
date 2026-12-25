@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
 using Xunit;
@@ -264,5 +266,70 @@ public class ReopenScheduleTests {
         Assert.Equal(DeviceHealth.Recovering, _schedule.Condition.Health);
         Assert.Equal(0, _schedule.Condition.Seconds);
         Assert.Empty(_log.Faults);
+    }
+
+    // The generation is moved on by the worker thread and read by others too: a stand-in's rebuild
+    // thread raising its adoption asks a FLEX receiver which sensors it drives, which reads it. Like
+    // the fault flag, it is volatile, so such a reader sees the worker's latest write. A field's
+    // volatility cannot be raced into a failing test, so its declaration is what is checked.
+    [Fact]
+    public void Declaration_TheGenerationAndTheFaultFlagAreDeclaredVolatile() {
+        foreach (string name in new[] { "_generation", "_faulted" }) {
+            FieldInfo? field = typeof(ReopenSchedule).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(field);
+            Assert.Contains(typeof(IsVolatile), field.GetRequiredCustomModifiers());
+        }
+    }
+
+    [Fact]
+    public void AFault_LatchesAndMovesTheGeneration_AndAReopenUnlatches() {
+        var schedule = new ReopenSchedule("dev", _clock, _log);
+        Assert.False(schedule.IsFaulted);
+
+        schedule.Faulted(DeviceFaultReason.WriteTimeout, "lost");
+        Assert.True(schedule.IsFaulted);
+        Assert.Equal(1, schedule.Generation);
+
+        Assert.True(schedule.ShouldAttempt());
+        schedule.Opened();
+        Assert.False(schedule.IsFaulted);
+        Assert.Equal(1, schedule.Generation);
+    }
+
+    // The process keeps each device's logs (DeviceCallGate), so the transport a refresh opens again on
+    // the device carries on the count: a fourth outage in the hour writes nothing, and the next one
+    // logged says how many did not.
+    [Fact]
+    public void AFourthOutageInAnHour_IsNotLogged_ThoughARefreshMadeANewSchedule_AndALaterOneSaysHowMany() {
+        var gate = new DeviceCallGate(new FakeDeviceCallRunner(), _clock, _log);
+        void Outage() {
+            var schedule = new ReopenSchedule("dev", _clock, _log, gate.ReopenLogOf("dev"), gate.SilenceLogOf("dev"));
+            schedule.Faulted(DeviceFaultReason.WriteTimeout, "lost");
+            for (int second = 0; second < 40; second++) {
+                _clock.NowMilliseconds += 1000;
+                if (schedule.ShouldAttempt()) {
+                    schedule.OpenFailed(DeviceFaultReason.OpenFailed, "refused");
+                }
+            }
+
+            _clock.NowMilliseconds += 30000;
+            Assert.True(schedule.ShouldAttempt());
+            schedule.Opened();
+            _clock.NowMilliseconds += ReopenSchedule.HealthyAfterMilliseconds;
+            schedule.Succeeded(answered: true);
+            Assert.Same(DeviceCondition.Ok, schedule.Condition);
+        }
+
+        for (int refresh = 0; refresh < 5; refresh++) {
+            Outage();
+        }
+
+        Assert.Equal(ReopenSchedule.LoggedPerHour * 2, _log.Faults.Count); // not answering, and back
+        Assert.Equal(ReopenSchedule.LoggedPerHour * 3, _log.Messages.Count);
+
+        _clock.NowMilliseconds += ReopenSchedule.RepeatWindowMilliseconds;
+        Outage();
+        Assert.EndsWith("; 2 such outage(s) since the last one logged", _log.Faults[6]);
+        Assert.Contains(_log.Messages, m => m.EndsWith("; 2 reopen(s) since the last one logged", StringComparison.Ordinal));
     }
 }

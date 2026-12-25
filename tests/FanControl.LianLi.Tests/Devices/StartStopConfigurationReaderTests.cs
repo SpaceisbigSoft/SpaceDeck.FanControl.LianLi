@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Text;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Tests.Fakes;
@@ -22,9 +23,7 @@ public sealed class StartStopConfigReaderTests : IDisposable {
     }
 
     public void Dispose() {
-        if (Directory.Exists(_dir)) {
-            Directory.Delete(_dir, recursive: true);
-        }
+        TempDirectory.Delete(_dir);
     }
 
     private void WriteProfile(string json) {
@@ -34,6 +33,20 @@ public sealed class StartStopConfigReaderTests : IDisposable {
         using var gzip = new GZipStream(file, CompressionMode.Compress);
         byte[] payload = Encoding.UTF8.GetBytes(json);
         gzip.Write(payload, 0, payload.Length);
+    }
+
+    // The profile is named for the MD5 of the device path, which any local account can work out, in
+    // a folder any of them can write. A 36 KB one that expanded to 8 MiB of bare zeros made the read
+    // allocate 411 MB on a controller's build thread; it is now refused for its size, cheaply.
+    [Fact]
+    public void Read_AProfileExpandingPastTheCap_IsRefused_WithoutAllocatingHundredsOfMegabytes() {
+        WriteProfile("{\"SubProfiles\":[" + string.Concat(Enumerable.Repeat("0,", (4 * 1024 * 1024) - 16)) + "0]}");
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+
+        Assert.Throws<FormatException>(() => StartStopConfigurationReader.Read(_dir, DevicePath, 4, _documents));
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+        Assert.True(allocated < 64L * 1024 * 1024, "the read allocated " + allocated + " bytes");
     }
 
     [Fact]

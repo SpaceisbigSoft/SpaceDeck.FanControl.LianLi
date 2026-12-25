@@ -39,7 +39,7 @@ public sealed class ControllerReconnectTests {
 
     private DeviceCallGate NewGate() => new DeviceCallGate(new FakeDeviceCallRunner(), new FakeDeviceCallClock(stepMilliseconds: 1000), _log);
 
-    // The plugin's replay shape (LianLiPlugin.ApplyLighting): the transfers written in order inside
+    // The plugin's replay shape (SavedLookApplier.Apply): the transfers written in order inside
     // a catch-all that logs the failure, reports it and lets fan control continue.
     private bool Replay(IDeviceTransport transport, IReadOnlyList<KeyValuePair<bool, byte[]>> look) {
         try {
@@ -132,7 +132,7 @@ public sealed class ControllerReconnectTests {
         Assert.True(Replay(transport, look));
         controller.AssertManualMode();
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         // The device drops off the bus: the next control transfer fails with
@@ -226,7 +226,7 @@ public sealed class ControllerReconnectTests {
         var controller = new Galahad2Controller(0, transport, device.ProductId, _clock, _log);
         controller.ReplayOnReconnect(() => Replay(transport, look));
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         hid.BeginFailure = new IOException("device gone");
@@ -261,7 +261,7 @@ public sealed class ControllerReconnectTests {
         var controller = new TlFanController(0, transport, _clock, _log);
         controller.ReplayOnReconnect(() => Replay(transport, look));
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         hid.BeginFailure = new IOException("device gone");
@@ -298,9 +298,8 @@ public sealed class ControllerReconnectTests {
         var work = new List<KeyValuePair<bool, byte[]>> { new KeyValuePair<bool, byte[]>(false, new byte[] { 0x70, 1, 0, 0, 0, 0, 0, 0 }) };
         var controller = new HydroShiftCurveController(0, transport, _clock, _log);
         controller.ReplayOnReconnect(() => Replay(transport, work));
-        controller.AssertSoftwareControl();
         controller.SetTarget(0, 50);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         api.WriteResults.Enqueue((false, 0, 31));
@@ -369,6 +368,54 @@ public sealed class ControllerReconnectTests {
             Assert.Contains(_log.Messages, m => m.StartsWith("W0: the transmitter was lost (generation 1)", StringComparison.Ordinal));
             Assert.Contains("W0 reconnected (transmitter generation 1, receiver generation 0)", _log.Messages);
             Assert.Equal(1, state.TransmitterLifetime);
+        }
+    }
+
+    // The transmitter unplugged for an hour, on the real transport: the master query fails every
+    // second with the transport's own texts, "reopen of ... failed" on the tick that tries the reopen
+    // and "reopen pending" on every tick between. Each is logged once for the run, and the dongle
+    // pair's resets once, not a line every time the two texts take turns.
+    [Fact]
+    public void LogVolume_Wireless_TransmitterUnpluggedForAnHour_LogsEachFailureOfTheRunOnce() {
+        var rig = new FakeWirelessRig();
+        (WirelessController controller, FakeWinUsbApi transmitter, _) = NewWireless(rig, new WirelessProcessState());
+        using (controller) {
+            Tick(controller);
+            int before = _log.Messages.Count;
+            transmitter.WriteResults.Enqueue((false, 0, ErrorDeviceNotConnected));
+            for (int i = 0; i < 4000; i++) {
+                transmitter.OpenDeviceErrors.Enqueue(ErrorFileNotFound);
+            }
+
+            for (int second = 0; second < 3600; second++) {
+                Tick(controller);
+            }
+
+            List<string> lines = _log.Messages.Skip(before).ToList();
+            List<string> master = lines.Where(m => m.StartsWith("W0 master failed: ", StringComparison.Ordinal)).ToList();
+            Assert.Equal(master.Distinct().Count(), master.Count);
+            Assert.Contains(master, m => m.Contains("reopen pending", StringComparison.Ordinal));
+            Assert.Contains(master, m => m.Contains("failed: Failed to open WinUSB device", StringComparison.Ordinal));
+            const string Reopen = @"reopen of \\?\usb#vid_0416&pid_8040#6&1&0&2#{guid} failed: Failed to open WinUSB device at \\?\usb#vid_0416&pid_8040#6&1&0&2#{guid} (error 2).";
+            LongRun.AssertLines(
+                new[] {
+                    "W0 master failed: WinUsb_WritePipe failed (error 1167); handle faulted.",
+                    "W0 clock failed: WinUsb_WritePipe skipped: " + Reopen,
+                    "W0: the transmitter was lost (generation 1); every device will be sent its screen switch or screen colours again once it is back, as L-Connect's service sends them again when the transmitter is plugged in again",
+                    "W0 master failed: WinUsb_WritePipe skipped: " + Reopen,
+                    "W0 clock failed: WinUsb_WritePipe skipped: WinUSB handle faulted, reopen pending.",
+                    "W0 master failed: WinUsb_WritePipe skipped: WinUSB handle faulted, reopen pending.",
+                    "W0: transmitter failed 5 writes in a row; reset it through the receiver",
+                    "W0 save failed: WinUsb_WritePipe skipped: WinUSB handle faulted, reopen pending.",
+                },
+                lines.Where(m => m.StartsWith("W0", StringComparison.Ordinal)).ToList());
+
+            // The transport's own: the dongle is said to be gone once, then summed up now and then.
+            Assert.Contains("has not been connected", Assert.Single(_log.Faults), StringComparison.Ordinal);
+            Assert.All(
+                lines.Where(m => !m.StartsWith("W0", StringComparison.Ordinal)).Skip(1),
+                m => Assert.Contains("still not back after", m, StringComparison.Ordinal));
+            Assert.InRange(lines.Count, 9, 16);
         }
     }
 
@@ -735,7 +782,7 @@ public sealed class ControllerReconnectTests {
         controller.SettleOwnership();
         controller.ReplayOnReconnect(() => Replay(transport, work));
         controller.SetTarget(0, 40);
-        using var loop = new ControllerLoop(0, controller, _log, 1000);
+        using var loop = new ControllerLoop(0, controller, _log, 1000, _clock);
         loop.Tick();
 
         api.WriteResults.Enqueue((false, 0, 31));

@@ -33,7 +33,7 @@ internal sealed class SpaceDeckPublication {
     /// <summary>The publication over Windows' own pipe and service calls, logging to <paramref name="log"/>.</summary>
     public static SpaceDeckPublication Machine(ILog log)
         => new SpaceDeckPublication(
-            WindowsNamedPipeApi.Instance, WindowsServiceControlApi.Instance, new BoundedDeviceCallRunner(log), StopwatchDeviceCallClock.Instance, log);
+            WindowsNamedPipeApi.Instance, WindowsServiceControlApi.Instance, new BoundedDeviceCallRunner(log, StopwatchDeviceCallClock.Instance), StopwatchDeviceCallClock.Instance, log);
 
     /// <summary>
     /// Start publishing the readings <paramref name="container"/> holds, as the plugin

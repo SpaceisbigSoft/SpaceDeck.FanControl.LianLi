@@ -5,6 +5,7 @@ using FanControl.LianLi.Devices;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
+using FanControl.LianLi.Worker;
 using Xunit;
 
 namespace FanControl.LianLi.Tests.Devices;
@@ -1801,5 +1802,241 @@ public class Galahad2ControllerTests {
         clock.Advance(TimeSpan.FromSeconds(-0.8));
         controller.PollRpm();
         Assert.Equal(0, controller.Condition.Seconds);
+    }
+
+    // ---------- log volume (operational-awareness.md, "Log Volume") ----------
+
+    // A cooler that answers every handshake and acknowledges everything else: the Trinity's reply
+    // carries the two speeds, an LCD cooler's the coolant temperature too.
+    private static (Galahad2Controller controller, FakeDeviceTransport transport, FakeClock clock, FakeLogger log) NewAnsweringCooler(int productId) {
+        var transport = new FakeDeviceTransport();
+        byte[] handshake = productId == TrinityProductId ? HandshakeReply(1200, 2500) : CoolerHandshakeReply(1200, 2500, 1, 31, 5);
+        transport.ReplyFor = written => written[1] == 0x81 ? handshake : CommandPacket.Build(written[1], 0x00);
+        var clock = new FakeClock();
+        var log = new FakeLogger();
+        return (new Galahad2Controller(0, transport, productId, clock, log), transport, clock, log);
+    }
+
+    // FanControl refreshing again and again builds the cooler again each time: the first speeds of
+    // its first three builds in an hour are logged, a fourth's go out without a line, and a logged
+    // reconnect of that build logs them again.
+    [Fact]
+    public void AFourthBuildInAnHour_SendsItsFirstSpeedsWithoutALine_UntilALoggedReconnect() {
+        var (_, transport, clock, log) = NewAnsweringCooler(TrinityProductId);
+        var budgets = new LogBudgets();
+        Galahad2Controller? built = null;
+        for (int build = 0; build < 4; build++) {
+            built = new Galahad2Controller(0, transport, TrinityProductId, clock, log, budgets);
+            built.SetTarget(0, 50);
+            built.ApplyPending();
+            clock.Advance(TimeSpan.FromSeconds(30));
+        }
+
+        Assert.Equal(3, log.Messages.Count(m => m.StartsWith("Set G0:", StringComparison.Ordinal)));
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 1;
+        built!.ApplyPending();
+        Assert.Equal(4, log.Messages.Count(m => m.StartsWith("Set G0:", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData(TrinityProductId)]
+    [InlineData(VisionProductId)]
+    [InlineData(0x7398)] // a HydroShift LCD
+    public void LogVolume_ADayOfSteadyRunning_WithTheDutiesMovingAndTheRefreshResending_WritesNothing(int productId) {
+        var (controller, transport, clock, log) = NewAnsweringCooler(productId);
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(FanChannel, 50);
+        controller.SetTarget(PumpChannel, 70);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        LongRun.Run(loop, clock, LongRun.Day, tick => {
+            if (LongRun.MovingDuty(tick) is int duty) {
+                controller.SetTarget(FanChannel, duty);
+                controller.SetTarget(PumpChannel, 100 - duty);
+            }
+        });
+
+        LongRun.AssertLines(Array.Empty<string>(), LongRun.Since(log, startup));
+        Assert.True(transport.Writes.Count(w => w[1] != 0x81) >= LongRun.Day / 15);
+    }
+
+    [Theory]
+    [InlineData(TrinityProductId)]
+    [InlineData(VisionProductId)]
+    public void LogVolume_AnHourLongOutage_AndItsRecovery_WriteTheFailuresOnce_ThenTheReconnect(int productId) {
+        var (controller, transport, clock, log) = NewAnsweringCooler(productId);
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(FanChannel, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        transport.FailWrites = true;
+        transport.FailReads = true;
+        transport.IsFaulted = true;
+        transport.Generation = 1;
+        LongRun.Run(loop, clock, LongRun.Hour, tick => controller.SetTarget(FanChannel, LongRun.MovingDuty(tick) ?? 50));
+        transport.FailWrites = false;
+        transport.FailReads = false;
+        transport.IsFaulted = false;
+        LongRun.Run(loop, clock, LongRun.Hour);
+
+        var expected = new List<string> {
+            "apply err C0: simulated device write failure",
+            "poll err C0: simulated device write failure",
+            "G0: the cooler is not answering (NoReply), for 15 s now, so its readings are cleared and no screen frames are sent until it answers; last frame: none",
+            "G0 reconnected: setup replayed (transport generation 1)",
+            "Set G0:fan = 50%",
+        };
+        if (productId == VisionProductId) {
+            expected.Add("Set G0:pump to follow the motherboard's PWM header");
+        }
+
+        expected.Add("G0: the cooler answers again");
+        expected.Add("apply C0 recovered after 3587 failed tick(s)");
+        expected.Add("poll C0 recovered after 3600 failed tick(s)");
+        LongRun.AssertLines(expected, LongRun.Since(log, startup));
+    }
+
+    // A cooler that goes down one tick in ten, all day: its first three runs are logged in full, the
+    // reconnect and its speed included, then one line an hour. The LCD coolers are driven by the
+    // same controller and logged the same way.
+    [Theory]
+    [InlineData(TrinityProductId)]
+    [InlineData(VisionProductId)]
+    [InlineData(Galahad2Protocol.HydroShiftLcdProductId)]
+    public void LogVolume_ACoolerThatFaultsSoonAfterEachReconnect_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour(int productId) {
+        var (controller, transport, clock, log) = NewAnsweringCooler(productId);
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        controller.SetTarget(FanChannel, 50);
+        loop.Tick();
+        int startup = log.Messages.Count;
+
+        LongRun.RunFlappingDay(loop, clock, LongRun.Flaps(transport));
+
+        var firstRuns = new List<string>();
+        for (int generation = 1; generation <= 3; generation++) {
+            string g = generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            firstRuns.Add("poll err C0: simulated device write failure");
+            firstRuns.Add("G0 reconnected: setup replayed (transport generation " + g + ")");
+            firstRuns.Add("Set G0:fan = 50%");
+            if (productId == VisionProductId) {
+                firstRuns.Add("Set G0:pump to follow the motherboard's PWM header");
+            }
+
+            firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
+        }
+        LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device write failure"), LongRun.Since(log, startup));
+    }
+
+    // A cooler that misses its handshake one poll in ten, all day: its first three runs of missed
+    // handshakes are logged when they start and end, then one line an hour sums them up.
+    [Fact]
+    public void LogVolume_ACoolerThatMissesItsHandshakeOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, log) = NewAnsweringCooler(TrinityProductId);
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        loop.Tick();
+        int startup = log.Messages.Count;
+        Func<byte[], byte[]>? answers = transport.ReplyFor;
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.ReplyFor = down ? _ => CommandPacket.Build(0x8B, 0x00, 0x32) : answers);
+
+        string Summary(int runs) => string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "G0 is failing on and off: {0} more failure(s) and {0} recovery(ies) in the last hour, the last handshake: the cooler did not answer",
+            runs);
+        var expected = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            expected.Add("G0: the cooler did not answer the handshake (32 report(s) read, the last echoing command 0x8B); RPM left as it was (logged once until it does)");
+            expected.Add("G0: the cooler answers the handshake again");
+        }
+
+        // The same hours as a controller's own failures (LongRun.FlappingDayLines), from the fourth run.
+        expected.AddRange(Enumerable.Repeat(Summary(360), 23));
+        expected.Add(Summary(357));
+        LongRun.AssertLines(expected, LongRun.Since(log, startup));
+    }
+
+    // A cooler whose fan reads 50000 rpm one handshake in ten, all day: the reading is ignored every
+    // time, while the log has the first three runs of it, then one line an hour.
+    [Fact]
+    public void LogVolume_ACoolerWhoseFanReadsGarbageOnAndOff_AllDay_LogsThreeRunsInFull_ThenOneLineAnHour() {
+        var (controller, transport, clock, log) = NewAnsweringCooler(TrinityProductId);
+        using var loop = new ControllerLoop(0, controller, log, 1000, clock);
+        loop.Tick();
+        int startup = log.Messages.Count;
+        Func<byte[], byte[]>? answers = transport.ReplyFor;
+        Func<byte[], byte[]> garbage = written => written[1] == 0x81 ? HandshakeReply(50000, 2500) : answers!(written);
+
+        LongRun.RunFlappingDay(loop, clock, down => transport.ReplyFor = down ? garbage : answers);
+
+        var firstRuns = new List<string>();
+        for (int run = 0; run < 3; run++) {
+            firstRuns.Add("G0:0 implausible rpm 50000 ignored, keeping 1200");
+            firstRuns.Add("G0:0 rpm recovered (1200)");
+        }
+
+        LongRun.AssertLines(LongRun.RunLogDayLines(firstRuns, "G0", "rpm 0: implausible rpm 50000"), LongRun.Since(log, startup));
+    }
+
+    // A device that comes back a fourth time inside an hour is set up and sent its speeds again as
+    // before, but neither the reconnect nor the speeds are logged: the loop sums up a device that
+    // keeps coming back. One that comes back once fewer than three are in the hour before is logged again.
+    [Fact]
+    public void TheFourthReconnectInAnHour_IsReplayedButNotLogged_AndOneOnceFewerThanThreeAreInTheHourBefore_IsLoggedAgain() {
+        var (controller, transport, clock, log) = NewAnsweringCooler(0x7371);
+        controller.SetTarget(0, 50);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+            Assert.Contains("G0 reconnected: setup replayed (transport generation " + generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", log.Messages);
+        }
+
+        int lines = log.Messages.Count;
+        int sent = transport.Writes.Count + transport.Features.Count;
+
+        clock.Advance(TimeSpan.FromMinutes(50));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count);
+        Assert.True(transport.Writes.Count + transport.Features.Count > sent, "the setup and the speed went out again");
+
+        clock.Advance(TimeSpan.FromHours(1));
+        transport.Generation = 5;
+        controller.ApplyPending();
+        Assert.Contains("G0 reconnected: setup replayed (transport generation 5)", log.Messages);
+    }
+
+    // A reconnect that is not logged re-sends the speeds it had quietly, but a channel that had no
+    // speed then has nothing re-sent: the first speed FanControl gives it later is its first, and logged.
+    // A speed of 0% is a speed like any other: it is re-sent quietly, not logged again.
+    [Theory]
+    [InlineData(50)]
+    [InlineData(0)]
+    public void AChannelWithNoSpeedAtAReconnectThatIsNotLogged_HasItsFirstSpeedLogged(int duty) {
+        var (controller, transport, clock, log) = NewAnsweringCooler(0x7371);
+        controller.SetTarget(0, duty);
+        controller.ApplyPending();
+        for (int generation = 1; generation <= 3; generation++) {
+            clock.Advance(TimeSpan.FromMinutes(1));
+            transport.Generation = generation;
+            controller.ApplyPending();
+        }
+
+        int lines = log.Messages.Count;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        transport.Generation = 4;
+        controller.ApplyPending();
+        Assert.Equal(lines, log.Messages.Count); // the fourth reconnect and the speed it re-sends, 0% as much as any
+
+        controller.SetTarget(1, 70);
+        controller.ApplyPending();
+
+        string set = Assert.Single(log.Messages.Skip(lines));
+        Assert.StartsWith("Set G0:", set, StringComparison.Ordinal);
+        Assert.EndsWith(" = 70%", set, StringComparison.Ordinal);
     }
 }
