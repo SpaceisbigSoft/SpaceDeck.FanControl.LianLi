@@ -40,10 +40,10 @@ internal sealed class WirelessDonglePair : IDisposable {
     // A run's failure is fixed text, so only its first reset is written (each dongle has a RunLog key
     // for its resets for failed writes, and one for its resets for reading nothing).
     private const string ResetFailure = "reset";
+    private const string RefusedFailure = "a reset waiting for the other dongle";
+
     // How long a dongle that stays silent beside one that answers is left alone after each reset.
     private static readonly TimeSpan[] ResetGaps = { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10) };
-
-    private const string RefusedFailure = "a reset waiting for the other dongle";
 
     private readonly Dongle _transmitter;
     private readonly Dongle _receiver;
@@ -237,6 +237,8 @@ internal sealed class WirelessDonglePair : IDisposable {
     // refused reset is still due and is asked for again at every failure until the partner is
     // reopened. Only the first reset of a run and the first refusal are logged: the run's failure is
     // fixed text, so its RunLog key writes it once (and not at all past the third run in an hour).
+    // A run for reading nothing is a fault nothing else reports, so it goes to the fault log; a dongle that
+    // cannot be written to is there already, from its transport.
     private bool Reset(Dongle failing, Dongle through, string why, string key) {
         try {
             Write(through, failing, WirelessProtocol.EncodeDongleReset());
@@ -247,7 +249,7 @@ internal sealed class WirelessDonglePair : IDisposable {
                 _index,
                 failing.Name,
                 why,
-                through.Name));
+                through.Name), fault: key == failing.ReadsKey);
             return true;
         } catch (DeviceReopenPendingException ex) {
             _runs.Failed(key, RefusedFailure, string.Format(
@@ -257,7 +259,7 @@ internal sealed class WirelessDonglePair : IDisposable {
                 failing.Name,
                 why,
                 through.Name,
-                ex.Message));
+                ex.Message), fault: key == failing.ReadsKey);
             return false;
         }
 #pragma warning disable CA1031 // resilience: the reset is tried once and logged; the failure that triggered it is what the caller reports
@@ -269,7 +271,7 @@ internal sealed class WirelessDonglePair : IDisposable {
                 failing.Name,
                 why,
                 through.Name,
-                ex.Message));
+                ex.Message), fault: key == failing.ReadsKey);
             return true;
         }
 #pragma warning restore CA1031

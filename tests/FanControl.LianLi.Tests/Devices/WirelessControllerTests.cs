@@ -236,11 +236,14 @@ public sealed class WirelessControllerTests : IDisposable {
         Build();
         Tick();
         Assert.Equal(1000f, Controller.GetFanSpeed(0));
+        Assert.Equal(1, Controller.DeviceCount);
 
         _rig.Master = new byte[6];
         for (int read = 0; read < 40; read++) {
             Tick();
         }
+
+        Assert.Equal(0, Controller.DeviceCount); // nothing is driven without a master
 
         Assert.Null(Controller.GetFanSpeed(0));
     }
@@ -540,6 +543,22 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal("LianLi/wa00000000001/f1/fan", Controller.Describe(0).RpmId);
         Assert.Equal(new[] { "LianLi/wa00000000001/f1/fan" }, FanSpeedIds());
         Assert.Equal(720f, Controller.GetRpm(0));
+    }
+
+    [Fact]
+    public void TheLancool217FrontControl_FollowsTheFittedFrontFan() {
+        FakeWirelessRecord lancool = Device(1, 65);
+        lancool.FanTypes = B(1, 1, 0, 0);
+        lancool.Rpm = new[] { 700, 720, 0, 0 };
+        _rig.Records.Add(lancool);
+        Assert.Equal(700f, Controller.GetRpm(0));
+
+        lancool.FanTypes = B(0, 1, 0, 0);
+        lancool.Rpm = new[] { 0, 720, 0, 0 };
+        Tick();
+
+        Assert.Equal(720f, Controller.GetRpm(0));
+        Assert.Equal("LianLi/wa00000000001/f1/fan", Controller.Describe(0).RpmId);
     }
 
     [Fact]

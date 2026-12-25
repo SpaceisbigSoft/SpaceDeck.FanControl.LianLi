@@ -27,6 +27,9 @@ internal sealed class FakeNamedPipeConnection : INamedPipeConnection {
 
     public ManualResetEventSlim? WriteGate { get; set; }
 
+    /// <summary>Run after each write with the line written, as a test's clock moving on while a slow server reads.</summary>
+    public Action<string>? OnWritten { get; set; }
+
     public bool Disposed { get; private set; }
 
     public IReadOnlyList<string> Lines { get { lock (_gate) { return _lines.ToArray(); } } }
@@ -48,6 +51,8 @@ internal sealed class FakeNamedPipeConnection : INamedPipeConnection {
 
             _lines.Add(Encoding.UTF8.GetString(buffer));
         }
+
+        OnWritten?.Invoke(Encoding.UTF8.GetString(buffer));
     }
 
     public void Dispose() => Disposed = true;

@@ -3,7 +3,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Logging;
 using FanControl.LianLi.OpenRgb;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
@@ -119,6 +121,53 @@ public sealed class OpenRgbSessionTests : IDisposable {
         Assert.Empty(_session.Handle(1, 1102, OpenRgbCommandDecoderTests.ModePayload(6, runway, 5)));
         Galahad2RingLook saved = _looks.Load(_log)["LianLi/3"];
         Assert.Equal((Galahad2RingMode.Runway, 4, 2, 1), (saved.Mode, saved.Speed, saved.Brightness, saved.Direction));
+    }
+
+    // While one client's save is under way another client's waits with its change too, so the look saved last
+    // is the one the ring shows.
+    [Fact]
+    public void TwoClientsSavingAtOnce_AreSavedInTheOrderTheRingShowedThem() {
+        var ring = new OpenRgbRing("LianLi/0", _first);
+        using var saving = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var slow = new OpenRgbSession(new[] { ring }, _looks, "2.0.9", new HeldLog(saving, release));
+        var quick = new OpenRgbSession(new[] { ring }, _looks, "2.0.9", _log);
+        slow.Handle(0, 40, U32(5));
+        quick.Handle(0, 40, U32(5));
+        byte[] one = OpenRgbCommandDecoderTests.ModePayload(6, new OpenRgbModeSetting(OpenRgbRingMode.All[6], 4, 2, OpenRgbRingMode.Left, new[] { Red }), 5);
+        byte[] two = OpenRgbCommandDecoderTests.ModePayload(6, new OpenRgbModeSetting(OpenRgbRingMode.All[6], 1, 2, OpenRgbRingMode.Left, new[] { Red }), 5);
+
+        var first = new Thread(() => slow.Handle(0, 1102, one)) { IsBackground = true };
+        first.Start();
+        Assert.True(saving.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
+        var second = new Thread(() => quick.Handle(0, 1102, two)) { IsBackground = true };
+        second.Start();
+        Assert.False(second.Join(200));
+        Assert.Equal(4, ring.Look!.Speed);
+
+        release.Set();
+        Assert.True(first.Join(TestWait.Eventually));
+        Assert.True(second.Join(TestWait.Eventually));
+        Assert.Equal(1, ring.Look!.Speed);
+        Assert.Equal(1, _looks.Load(_log)["LianLi/0"].Speed);
+    }
+
+    // Holds the thread that writes a line until it is released.
+    private sealed class HeldLog : ILog {
+        private readonly ManualResetEventSlim _entered;
+        private readonly ManualResetEventSlim _release;
+
+        public HeldLog(ManualResetEventSlim entered, ManualResetEventSlim release) {
+            _entered = entered;
+            _release = release;
+        }
+
+        public void Write(string message) {
+            _entered.Set();
+            _release.Wait(TestWait.Eventually);
+        }
+
+        public void WriteFault(string message) => Write(message);
     }
 
     [Fact]

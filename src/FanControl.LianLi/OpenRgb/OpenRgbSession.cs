@@ -94,9 +94,13 @@ internal sealed class OpenRgbSession {
             case OpenRgbProtocol.SaveMode:
                 OpenRgbRing ring = Ring(deviceIndex);
                 OpenRgbModeSetting setting = OpenRgbCommandDecoder.Mode(payload, Version, out int index);
-                Galahad2RingLook? shown = ring.SetMode(index, setting);
-                if (packetId == OpenRgbProtocol.SaveMode) {
-                    if (shown is Galahad2RingLook look) {
+                if (packetId != OpenRgbProtocol.SaveMode) {
+                    _ = ring.SetMode(index, setting);
+                    return Array.Empty<byte[]>();
+                }
+
+                lock (ring.SaveGate) {
+                    if (ring.SetMode(index, setting) is Galahad2RingLook look) {
                         _looks.Save(ring.Id, look, _log);
                     } else {
                         _looks.Remove(ring.Id, _log);

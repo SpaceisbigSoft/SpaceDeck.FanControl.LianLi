@@ -155,6 +155,23 @@ public class SpaceDeckPublisherTests {
         Assert.Equal("{\"t\":\"values\",\"values\":[null,null]}\n", Lines()[4]);
     }
 
+    // The values' age is taken as they go out: a collector slow to take the catalog must not be told
+    // readings from before that wait as current ones.
+    [Fact]
+    public void ValuesGrownOldWhileTheCatalogWasWritten_AreSentAsNulls() {
+        using SpaceDeckPublisher publisher = NewPublisher();
+        _pipe.ConfigureConnection = connection => connection.OnWritten = line => {
+            if (line.Contains("catalog", StringComparison.Ordinal)) {
+                _clock.NowMilliseconds += 3000;
+            }
+        };
+        publisher.Capture();
+        _clock.NowMilliseconds = 4000;
+        publisher.Step();
+
+        Assert.Equal("{\"t\":\"values\",\"values\":[null,null]}\n", Lines()[2]);
+    }
+
     // An update of SpaceDeck removes the service for a moment, and someone may install SpaceDeck while
     // FanControl runs: either way the readings go out once the service is there.
     [Fact]

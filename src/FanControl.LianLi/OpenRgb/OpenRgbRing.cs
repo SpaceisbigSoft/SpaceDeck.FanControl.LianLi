@@ -45,6 +45,12 @@ internal sealed class OpenRgbRing {
     /// <summary>The cooler's id, <c>LianLi/{index}</c>, the controller's serial and the key its look is saved under.</summary>
     public string Id { get; }
 
+    /// <summary>
+    /// Held by a client from setting a mode to saving it, so two clients that save at once are saved in
+    /// the order the ring showed them.
+    /// </summary>
+    public object SaveGate { get; } = new object();
+
     /// <summary>What the ring shows now; null while it is handed back to L-Connect's look.</summary>
     public Galahad2RingLook? Look {
         get {

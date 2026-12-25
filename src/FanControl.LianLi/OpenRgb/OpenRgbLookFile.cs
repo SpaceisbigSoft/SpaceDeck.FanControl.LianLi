@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
@@ -21,8 +22,8 @@ namespace FanControl.LianLi.OpenRgb;
 /// as <c>RememberedControllerFile</c> is, so a power cut mid-write leaves the previous file.
 /// Any program on this PC can send SAVEMODE, as often as it likes, and the file may be the SYSTEM
 /// profile's, so a save that changes nothing writes nothing, the file is written at most once every
-/// <see cref="MinimumWriteGapMilliseconds"/> (a save that comes sooner is kept and written by the next
-/// save that is due, by <see cref="Load"/>, or by <see cref="Flush"/> when the server stops), and a save
+/// <see cref="MinimumWriteGapMilliseconds"/> (a save that comes sooner is kept and written once the gap
+/// is over, or before that by <see cref="Load"/>, or by <see cref="Flush"/> when the server stops), and a save
 /// is logged at most once every <see cref="MinimumLineGapMilliseconds"/>, the next line counting those left out.
 /// </summary>
 internal sealed class OpenRgbLookFile {
@@ -45,6 +46,7 @@ internal sealed class OpenRgbLookFile {
     private readonly string _directory;
     private readonly string _path;
     private readonly IDeviceCallClock _clock;
+    private readonly Action<int, Action>? _later;
 
     // Under _gate. The looks as this keeps them - the file's as last read, with every save and removal
     // since - or null until the file is first read; the text the file holds as far as this knows; when
@@ -60,17 +62,26 @@ internal sealed class OpenRgbLookFile {
     private long? _lastLineMilliseconds;
     private int _linesLeftOut;
 
-    /// <summary>Keep the looks in a file in <paramref name="directory"/>, timing writes and log lines by <paramref name="clock"/>.</summary>
-    public OpenRgbLookFile(string directory, IDeviceCallClock clock) {
+    // Under _gate. Whether a write of the looks kept is on its way (_later).
+    private bool _lateWriteAsked;
+
+    /// <summary>
+    /// Keep the looks in a file in <paramref name="directory"/>, timing writes and log lines by
+    /// <paramref name="clock"/>. <paramref name="later"/> runs an action after a number of milliseconds, for
+    /// the save that came too soon after a write; without it such a save waits for the next one, a load or a flush.
+    /// </summary>
+    public OpenRgbLookFile(string directory, IDeviceCallClock clock, Action<int, Action>? later = null) {
         _directory = directory ?? throw new ArgumentNullException(nameof(directory));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _path = Path.Combine(directory, FileName);
+        _later = later;
     }
 
     /// <summary>The file beside the plugin's log, under the local application data of the account that runs FanControl.</summary>
     public static OpenRgbLookFile Machine => new OpenRgbLookFile(
         PluginDataFolder.Current,
-        StopwatchDeviceCallClock.Instance);
+        StopwatchDeviceCallClock.Instance,
+        RunLater);
 
     /// <summary>The file the looks are kept in.</summary>
     public string FilePath => _path;
@@ -86,7 +97,7 @@ internal sealed class OpenRgbLookFile {
         }
 
         lock (_gate) {
-            WriteKept(log);
+            WriteKept(log, paced: false);
             return new Dictionary<string, Galahad2RingLook>(ReadAgain(log, paced: false), StringComparer.Ordinal);
         }
     }
@@ -154,9 +165,16 @@ internal sealed class OpenRgbLookFile {
         }
 
         lock (_gate) {
-            WriteKept(log);
+            WriteKept(log, paced: false);
         }
     }
+
+    /// <summary>
+    /// Run <paramref name="action"/> on a thread of the pool after <paramref name="milliseconds"/>. An
+    /// exception stays in the task, so it never ends FanControl's process.
+    /// </summary>
+    internal static void RunLater(int milliseconds, Action action)
+        => _ = Task.Delay(milliseconds).ContinueWith(_ => action(), TaskScheduler.Default);
 
     /// <summary>The text this writes for <paramref name="looks"/>.</summary>
     internal static string Format(IEnumerable<KeyValuePair<string, Galahad2RingLook>> looks) {
@@ -269,14 +287,29 @@ internal sealed class OpenRgbLookFile {
 
         long now = _clock.NowMilliseconds;
         if (_lastWriteMilliseconds is long last && now - last < MinimumWriteGapMilliseconds) {
+            // FanControl may be ended without a Close, so what is kept does not wait for the next save.
+            if (_later != null && !_lateWriteAsked) {
+                _lateWriteAsked = true;
+                _later((int)(last + MinimumWriteGapMilliseconds - now), () => WriteLate(log));
+            }
+
             return;
         }
 
         Write(text, now, log, written, failed);
     }
 
-    // Caller holds _gate. Write the looks kept since the last write, if any.
-    private void WriteKept(ILog log) {
+    // The write gap after a save that came too soon is over.
+    private void WriteLate(ILog log) {
+        lock (_gate) {
+            _lateWriteAsked = false;
+            WriteKept(log, paced: true);
+        }
+    }
+
+    // Caller holds _gate. Write the looks kept since the last write, if any; its line is logged however
+    // recent the last one is unless paced, which a write that any program's saves can bring about is.
+    private void WriteKept(ILog log, bool paced) {
         if (_unread && _waiting.Count > 0) {
             _ = ReadAgain(log, paced: true);
         }
@@ -290,7 +323,10 @@ internal sealed class OpenRgbLookFile {
             return;
         }
 
-        _lastLineMilliseconds = null;
+        if (!paced) {
+            _lastLineMilliseconds = null;
+        }
+
         Write(text, _clock.NowMilliseconds, log, "the screen ring looks saved meanwhile are written to ", "the screen ring looks saved meanwhile could not be written to ");
     }
 

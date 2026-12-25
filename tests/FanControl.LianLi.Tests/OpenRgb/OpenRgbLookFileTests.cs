@@ -125,6 +125,7 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         OpenRgbLookFile looks = Looks();
         using (new FileStream(looks.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
             Assert.Empty(looks.Load(_log));
+            looks.Flush(_log); // nothing was changed yet, so there is nothing to write
             looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log);
             looks.Remove("LianLi/0", _log);
             looks.Flush(_log);
@@ -171,6 +172,22 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         Assert.Equal("{\"version\":1,\"rings\":[]}", File.ReadAllText(elsewhere));
         Assert.Contains(_log.Messages, m => m.Contains("is a link, so nothing is written through it", StringComparison.Ordinal));
         Assert.Equal(2, Directory.GetFileSystemEntries(_directory).Length); // no temporary file is left
+    }
+
+    [Fact]
+    public void ALinkInPlaceOfTheFolder_IsNotWrittenThrough() {
+        string elsewhere = _directory + "-elsewhere";
+        Directory.CreateDirectory(elsewhere);
+        try {
+            TempDirectory.LinkFolder(_directory, elsewhere);
+
+            Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+
+            Assert.Empty(Directory.GetFileSystemEntries(elsewhere));
+            Assert.EndsWith(_directory + " is a link, so nothing is written through it", Assert.Single(_log.Messages), StringComparison.Ordinal);
+        } finally {
+            TempDirectory.Delete(elsewhere);
+        }
     }
 
     [Fact]
@@ -282,6 +299,38 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         looks.Flush(_log);
         Assert.False(new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(_log).ContainsKey("LianLi/0"));
         Assert.Equal("OpenRGB: the screen ring looks saved meanwhile are written to " + looks.FilePath, _log.Messages[^1]);
+    }
+
+    // FanControl can be ended without a Close, so a save that came too soon is written once the gap is over:
+    // one write for all that came meanwhile, and no line of its own within the minute.
+    [Fact]
+    public void ASaveThatCameTooSoon_IsWrittenOnceTheGapIsOver() {
+        var asked = new List<KeyValuePair<int, Action>>();
+        var looks = new OpenRgbLookFile(_directory, _clock, (wait, write) => asked.Add(new KeyValuePair<int, Action>(wait, write)));
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(1, 0, 0)), _log);
+        Assert.Empty(asked);
+        _clock.NowMilliseconds = 500;
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(2, 0, 0)), _log);
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(3, 0, 0)), _log);
+        Assert.Equal(new RgbColor(1, 0, 0), SavedLook().Colors[0]);
+
+        KeyValuePair<int, Action> only = Assert.Single(asked);
+        Assert.Equal(OpenRgbLookFile.MinimumWriteGapMilliseconds - 500, only.Key);
+        _clock.NowMilliseconds = OpenRgbLookFile.MinimumWriteGapMilliseconds;
+        only.Value();
+
+        Assert.Equal(new RgbColor(3, 0, 0), SavedLook().Colors[0]);
+        Assert.Single(_log.Messages);
+
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(new RgbColor(4, 0, 0)), _log);
+        Assert.Equal(2, asked.Count);
+    }
+
+    [Fact]
+    public void RunLater_RunsTheAction() {
+        using var ran = new System.Threading.ManualResetEventSlim(false);
+        OpenRgbLookFile.RunLater(1, ran.Set);
+        Assert.True(ran.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
     }
 
     // A save is logged at most once a minute, the next line saying how many were left out.

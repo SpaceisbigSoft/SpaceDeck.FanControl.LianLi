@@ -612,6 +612,8 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             _table.MissRead();
             lock (_lock) {
                 _drivenMacs.Clear();
+                _drivenDevices = 0;
+                _litDevices = 0;
                 PublishReadings();
             }
 
@@ -1916,7 +1918,8 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             // rear control when the rear fan is (fans_type[2] == 1), in LWirelessController's
             // Lancool217InfSubProfile; one fitted later is added then, like any new sensor.
             if (record.FanTypes[0] == 1 || record.FanTypes[1] == 1) {
-                AddControl(sensors, ControlKind.CaseFront, record.FanTypes[0] == 1 ? 0 : 1);
+                Control front = AddControl(sensors, ControlKind.CaseFront, FrontRpmSlot(record));
+                front.RpmSlot = FrontRpmSlot(record); // follows the fitted fan, as the V150's below
             }
 
             if (record.FanTypes[CaseRearSlot] == 1) {
@@ -1949,8 +1952,8 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             // (V150SubProfile.UpdateFrom), read again from every record. A reading is registered
             // for every slot 0-2 that reports a fitted fan, as the app reads them, and for the first
             // fan_num slots, so a V150 that reports its fans either way has them.
-            Control front = AddControl(sensors, ControlKind.V150Front, FrontRpmSlot(record));
-            front.RpmSlot = FrontRpmSlot(record);
+            Control frontPair = AddControl(sensors, ControlKind.V150Front, FrontRpmSlot(record));
+            frontPair.RpmSlot = FrontRpmSlot(record);
             if (record.FanTypes[CaseRearSlot] == 1) {
                 AddControl(sensors, ControlKind.CaseRear);
             }
@@ -2262,7 +2265,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
         public int[] Slots { get; }
 
-        // The slot whose RPM stands for the control: its first fan, or the pump. The V150's front
+        // The slot whose RPM stands for the control: its first fan, or the pump. A front
         // control follows the fitted fan from record to record.
         public int RpmSlot { get; set; }
 

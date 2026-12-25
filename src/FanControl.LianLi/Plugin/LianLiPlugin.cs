@@ -256,9 +256,10 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
     /// How long a scan's controller builds may keep FanControl waiting. FanControl holds the lock
     /// that serialises every device it drives while it initialises a plugin, so this is time the
     /// whole application stands still; each build is bounded on its own (a 2 s open, a handshake),
-    /// and side by side they fit. It is one of three bounds on an Initialize - stopping the previous
-    /// worker (2 s) and the scan (5 s) come first - so the worst case is about 12 s, once. Settable
-    /// so a test can see the deadline pass without waiting it out.
+    /// and side by side they fit. It is one of the bounds on an Initialize - stopping the previous
+    /// worker (2 s) and the scan (5 s) come first, and before them stopping the threads that serve
+    /// SpaceDeck and OpenRGB (1 s each, three at most, and only when one is stuck) - so the worst case
+    /// is about 15 s, once. Settable so a test can see the deadline pass without waiting it out.
     /// </summary>
     internal int BuildDeadlineMilliseconds { get; set; } = 5000;
 
