@@ -48,6 +48,11 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
     // How long Dispose waits for the thread: closing the connection ends a read that is waiting.
     private const int StopTimeoutMilliseconds = 1000;
 
+    // Where a message is: the reading thread ends it, or its timer does, whichever is first.
+    private const int MessageRunning = 0;
+    private const int MessageDone = 1;
+    private const int MessageTimedOut = 2;
+
     // The bucket counts in thousandths of a message, so it refills by whole numbers each millisecond.
     private const int TokenScale = 1000;
 
@@ -252,18 +257,33 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
     private void ReadMessage(INamedPipeReader connection) {
         var header = new byte[SpaceDeckScreenDecoder.HeaderLength];
         int read = ReadSome(connection, header, 0);
-        bool late = false;
+        int state = MessageRunning;
         using var timer = new Timer(
             _ => {
-                Volatile.Write(ref late, true);
-                connection.Dispose();
+                // Only a message still under way: this may run just as the last of it has arrived.
+                if (Interlocked.CompareExchange(ref state, MessageTimedOut, MessageRunning) != MessageRunning) {
+                    return;
+                }
+
+                try {
+                    connection.Dispose();
+                }
+#pragma warning disable CA1031 // resilience: this runs on a thread of the pool, where an escaping exception ends FanControl's process; the reading thread closes the connection as well
+                catch (Exception) {
+                }
+#pragma warning restore CA1031
             },
             null,
             MessageTimeoutMilliseconds,
             Timeout.Infinite);
         try {
-            ReadRest(connection, header, read);
-        } catch (Exception ex) when (Volatile.Read(ref late)) {
+            byte[] payload = ReadRest(connection, header, read, out string id);
+            if (Interlocked.CompareExchange(ref state, MessageDone, MessageRunning) != MessageRunning) {
+                throw new EndOfStreamException("the connection was closed as the message ended");
+            }
+
+            HandOver(id, payload);
+        } catch (Exception ex) when (Volatile.Read(ref state) == MessageTimedOut) {
             throw new TimeoutException(string.Format(
                 CultureInfo.InvariantCulture, "a message did not arrive whole within {0} ms, so the connection was dropped", MessageTimeoutMilliseconds), ex);
         }
@@ -271,17 +291,20 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
 
     // The rest of a message: of the header, then the id and the payload's length, then the payload. The
     // message is rationed once its header is in, by the time it arrived.
-    private void ReadRest(INamedPipeReader connection, byte[] header, int read) {
+    private byte[] ReadRest(INamedPipeReader connection, byte[] header, int read, out string id) {
         ReadExactly(connection, header, read);
         Ration();
         int idLength = SpaceDeckScreenDecoder.ReadHeader(header);
         var idAndLength = new byte[idLength + SpaceDeckScreenDecoder.PayloadLengthLength];
         ReadExactly(connection, idAndLength, 0);
-        string id = SpaceDeckScreenDecoder.ReadId(idAndLength);
+        id = SpaceDeckScreenDecoder.ReadId(idAndLength);
         var payload = new byte[SpaceDeckScreenDecoder.ReadPayloadLength(idAndLength)];
         ReadExactly(connection, payload, 0);
         SpaceDeckScreenDecoder.CheckJpeg(payload);
+        return payload;
+    }
 
+    private void HandOver(string id, byte[] payload) {
         // A valid message ends a run of failures, so the next one is tried again after a second.
         _retryGap = SpaceDeckPublisher.FirstRetryMilliseconds;
         if (_screens.TryGetValue(id, out CoolerHandoff? screen)) {

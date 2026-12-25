@@ -86,5 +86,14 @@ internal sealed class FakeNamedPipeReader : INamedPipeReader {
         return 0;
     }
 
-    public void Dispose() => _disposed.Set();
+    /// <summary>Thrown by the first dispose, after it has closed the connection.</summary>
+    public Exception? FirstDisposeFails { get; set; }
+
+    public void Dispose() {
+        bool first = !_disposed.IsSet;
+        _disposed.Set();
+        if (first && FirstDisposeFails != null) {
+            throw FirstDisposeFails;
+        }
+    }
 }

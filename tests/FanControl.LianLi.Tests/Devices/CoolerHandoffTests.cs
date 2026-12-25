@@ -147,6 +147,20 @@ public class CoolerHandoffTests {
         Assert.Same(Blue, handoff.LastLook);
     }
 
+    // Whichever comes first, a hand-back made as the last look is offered again stands.
+    [Fact]
+    public void AHandBackWhileTheLastLookIsOfferedAgain_IsNotUndone() {
+        var handoff = new CoolerHandoff(new FakeClock());
+        for (int round = 0; round < 2000; round++) {
+            handoff.OfferLook(Galahad2RingLook.DirectOf(new RgbColor(1, 2, 3)));
+            System.Threading.Tasks.Parallel.Invoke(() => _ = handoff.OfferLastLook(), handoff.HandBackToLConnect);
+
+            Assert.Null(handoff.PeekLook());
+            Assert.Null(handoff.LastLook);
+            Assert.True(handoff.TakeHandBack());
+        }
+    }
+
     [Fact]
     public void ARestoredLook_IsTheLastLookOnlyWhenNoneWasOffered_AndIsSentOnlyWhenOfferedAgain() {
         var handoff = new CoolerHandoff(_clock);

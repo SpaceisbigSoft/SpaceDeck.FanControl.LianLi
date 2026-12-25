@@ -214,12 +214,19 @@ internal sealed class CoolerHandoff {
     /// false when there is none, and the ring is someone else's to set.
     /// </summary>
     public bool OfferLastLook() {
-        Galahad2RingLook? last = LastLook;
-        if (last is null) {
-            return false;
+        Action? wake;
+        lock (_gate) {
+            // Under one lock with the look it reads, so a hand-back or a newer look made at the same
+            // moment is not undone by the old one. While there is a last look, no hand-back stands.
+            if (_lastLook is null) {
+                return false;
+            }
+
+            _look = _lastLook;
+            wake = _wake;
         }
 
-        OfferLook(last);
+        wake?.Invoke();
         return true;
     }
 

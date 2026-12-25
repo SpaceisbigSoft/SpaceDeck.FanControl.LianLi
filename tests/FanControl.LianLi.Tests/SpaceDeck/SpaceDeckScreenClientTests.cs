@@ -109,6 +109,44 @@ public class SpaceDeckScreenClientTests {
         Assert.Equal(new[] { Connected, NotReading("a message did not arrive whole within 50 ms, so the connection was dropped") }, _log.Messages);
     }
 
+    // The timer can be due just as a message ends. Once the message is whole the connection is left alone.
+    [Fact]
+    public void ATimerDueAfterTheMessageIsWhole_LeavesTheConnection() {
+        _cooler.WakeWith(() => Thread.Sleep(1500));
+        Script(ScreenMessage.Build("LianLi/0", ScreenMessage.Jpeg(100)));
+        using SpaceDeckScreenClient client = NewClient();
+        client.MessageTimeoutMilliseconds = 1000;
+
+        Assert.Equal(0, client.Step());
+
+        Assert.False(Assert.Single(_pipe.Readers).Disposed);
+        Assert.NotNull(_cooler.TakeFrame());
+    }
+
+    // The other way round, the timer was first: its connection is closed, so the message is not taken,
+    // and a close that fails does not leave the timer's thread.
+    [Fact]
+    public void AMessageThatEndsAfterItsTimer_IsNotTaken() {
+        byte[] message = ScreenMessage.Build("LianLi/0", ScreenMessage.Jpeg(100));
+        _pipe.ConfigureReader = reader => {
+            reader.FirstDisposeFails = new InvalidOperationException("close failed");
+            reader.OnRead = () => {
+                if (reader.Reads == 2) {
+                    Assert.True(SpinWait.SpinUntil(() => reader.Disposed, TestWait.Eventually));
+                }
+            };
+            reader.Send(message.Take(1).ToArray());
+            reader.Send(message.Skip(1).ToArray());
+        };
+        using SpaceDeckScreenClient client = NewClient();
+        client.MessageTimeoutMilliseconds = 50;
+
+        Assert.Equal(1000, client.Step());
+
+        Assert.Null(_cooler.TakeFrame());
+        Assert.Equal(NotReading("a message did not arrive whole within 50 ms, so the connection was dropped"), _log.Messages[^1]);
+    }
+
     // Between messages the collector may be quiet for as long as it likes.
     [Fact]
     public void AQuietCollector_IsWaitedFor_LongerThanAMessageMayTake() {

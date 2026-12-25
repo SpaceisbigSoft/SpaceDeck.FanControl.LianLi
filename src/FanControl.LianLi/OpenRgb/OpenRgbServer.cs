@@ -103,6 +103,9 @@ internal sealed class OpenRgbServer : IDisposable {
     /// <summary>Whether the listening thread has finished (or never ran).</summary>
     public bool HasStopped => !_started || !_thread.IsAlive;
 
+    /// <summary>Starts a client's thread; settable so a test can see one refused.</summary>
+    internal Action<Thread> StartThread { get; set; } = thread => thread.Start();
+
     /// <summary>How many clients are connected now.</summary>
     public int ClientCount {
         get {
@@ -298,7 +301,18 @@ internal sealed class OpenRgbServer : IDisposable {
             _clients.Add(connection);
             var thread = new Thread(() => Serve(connection)) { IsBackground = true, Name = "LianLiOpenRgbClient" };
             _ = _clientThreads.RemoveAll(t => !t.IsAlive);
-            thread.Start();
+            try {
+                StartThread(thread);
+            }
+#pragma warning disable CA1031 // resilience: a process that cannot have another thread just now costs this client alone, not its slot or the server
+            catch (Exception ex) {
+#pragma warning restore CA1031
+                _ = _clients.Remove(connection);
+                connection.Dispose();
+                LogOnce("OpenRGB: a client was turned away: no thread could be started for it: " + ex.Message + " (logged once)");
+                return;
+            }
+
             _clientThreads.Add(thread); // only once started: Dispose joins every thread in the list
         }
     }

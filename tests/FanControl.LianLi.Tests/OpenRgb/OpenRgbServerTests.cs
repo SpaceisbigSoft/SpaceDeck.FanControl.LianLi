@@ -225,6 +225,27 @@ public sealed class OpenRgbServerTests : IDisposable {
     }
 
     [Fact]
+    public void AClientWhoseThreadCannotStart_IsClosed_AndKeepsNoSlot() {
+        using OpenRgbServer server = NewServer();
+        Action<Thread> start = server.StartThread;
+        server.StartThread = _ => throw new ThreadStateException("no thread");
+        for (int i = 0; i < OpenRgbServer.MaximumClients; i++) {
+            var refused = new FakeLoopbackConnection();
+            server.Accept(refused);
+            Assert.True(refused.Disposed);
+        }
+
+        Assert.Equal(0, server.ClientCount);
+        Assert.Equal(new[] { "OpenRGB: a client was turned away: no thread could be started for it: no thread (logged once)" }, _log.Messages);
+
+        server.StartThread = start;
+        var client = new FakeLoopbackConnection { BlockWhenEmpty = true };
+        server.Accept(client);
+        Assert.Equal(1, server.ClientCount);
+        Assert.False(client.Disposed);
+    }
+
+    [Fact]
     public void AClientAcceptedAsTheServerStops_IsClosed() {
         OpenRgbServer server = NewServer();
         server.Dispose();
