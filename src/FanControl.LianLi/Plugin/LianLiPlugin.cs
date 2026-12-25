@@ -456,6 +456,26 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
         _runtime.Persist(_log);
     }
 
+    // Two passes, so the outcome does not hang on the order of the paths: first every device Windows says
+    // is the very unit (its container), then the only one left of its kind on a path nothing is remembered
+    // under. Two new paths and one missing controller leave nothing to tell which of them moved: both are
+    // numbered afresh and the missing one is stood in for.
+    private void TakeOverMoved(List<ControllerPlan> plans, HashSet<string> plannedKeys) {
+        foreach (bool sameContainerOnly in new[] { true, false }) {
+            var unknown = plans.Where(plan => _runtime.Recall(plan.Key) is null).ToList();
+            foreach (ControllerPlan plan in unknown) {
+                if (!sameContainerOnly && unknown.Count(other => other.Kind == plan.Kind
+                    && other.Devices[0].ProductId == plan.Devices[0].ProductId) != 1) {
+                    continue;
+                }
+
+                if (_runtime.TakeOverMoved(plan, plannedKeys, sameContainerOnly) is string moved) {
+                    _log.Write("  " + plan.Key + " is taken as " + moved + " on a new path; it keeps that controller's sensors");
+                }
+            }
+        }
+    }
+
     // SpaceDeck's build: what is handed to a Galahad II Vision LCD (a screen frame) wakes that
     // cooler's loop alone, so it goes out now rather than at the next tick. The handoff is the
     // process's, kept per index across refreshes, and woken through the controller registered now.
@@ -575,11 +595,7 @@ public sealed class LianLiPlugin : IPlugin3, IDisposable {
 
         DropUnresolvedHubsThatAreRemembered(plans, plannedKeys);
 
-        foreach (ControllerPlan plan in plans) {
-            if (_runtime.TakeOverMoved(plan, plannedKeys) is string moved) {
-                _log.Write("  " + plan.Key + " is taken as " + moved + " on a new path; it keeps that controller's sensors");
-            }
-        }
+        TakeOverMoved(plans, plannedKeys);
 
         // A device whose build from an earlier scan (or a stand-in's rebuild) is still running is not
         // opened a second time: it counts as still opening, and is stood in for until that finishes.

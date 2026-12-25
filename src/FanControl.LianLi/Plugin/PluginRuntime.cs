@@ -909,9 +909,13 @@ internal sealed class PluginRuntime {
     /// serial of its own to tell it by (every Uni unit shares one), so this is the identity that
     /// survives a move to another port: the moved device keeps its index, so its wired sensor ids,
     /// and its sensors, so the user's curves stay bound, instead of registering beside a stand-in
-    /// for its old path that can never connect. Returns the key taken over, or null.
+    /// for its old path that can never connect. With <paramref name="sameContainerOnly"/> only the one
+    /// in the same container is taken: a scan asks that for every device first, and only then for the
+    /// one candidate left, and only when a single new path is left to take it, so a hub added beside
+    /// a moved one cannot take the moved one's place because its path came first. Returns the key taken
+    /// over, or null.
     /// </summary>
-    public string? TakeOverMoved(ControllerPlan plan, ISet<string> plannedKeys) {
+    public string? TakeOverMoved(ControllerPlan plan, ISet<string> plannedKeys, bool sameContainerOnly = false) {
         if (plan is null) {
             throw new ArgumentNullException(nameof(plan));
         }
@@ -950,7 +954,7 @@ internal sealed class PluginRuntime {
                 }
             }
 
-            moved = sameContainer ?? (candidates == 1 ? moved : null);
+            moved = sameContainer ?? (candidates == 1 && !sameContainerOnly ? moved : null);
             if (moved is null) {
                 return null;
             }

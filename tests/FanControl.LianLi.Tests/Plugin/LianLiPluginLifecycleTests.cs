@@ -1924,4 +1924,45 @@ public sealed class LianLiPluginLifecycleTests {
         Assert.Equal(new[] { 8, 16, 24, 24 }, speedsAfterEachRefresh.Take(4));
         Assert.Equal(3 * 8, speedsAfterEachRefresh[^1]);
     }
+
+    private static LocatedDevice Hub(string path, string? container) => new LocatedDevice(0x0CF2, 0xA102, path, null, container);
+
+    // A hub moved to another port while an identical one was added: Windows' container says which is
+    // which, whatever order their paths come in.
+    [Theory]
+    [InlineData("a-moved", "z-added")]
+    [InlineData("z-moved", "a-added")]
+    public void AHubAddedBesideAMovedOne_DoesNotTakeItsNumber(string movedTo, string added) {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+        using (LianLiPlugin first = NewPlugin(new FakeEnumerator(Hub("m", "{unit}")), runtime)) {
+            Load(first);
+            first.Close();
+        }
+
+        using LianLiPlugin second = NewPlugin(new FakeEnumerator(Hub(movedTo, "{unit}"), Hub(added, "{new}")), runtime);
+        Load(second);
+        second.Close();
+
+        Assert.Equal(0, runtime.Recall(movedTo)!.Index);
+        Assert.Equal(1, runtime.Recall(added)!.Index);
+        Assert.Null(runtime.Recall("m"));
+    }
+
+    // With no container to go by, two new paths and one missing hub say nothing about which moved: the
+    // curves stay with the stand-in rather than going to the wrong fans.
+    [Fact]
+    public void TwoNewHubsAndOneMissing_WithNothingToTellThemApart_AreBothNumberedAfresh() {
+        var runtime = new PluginRuntime(new FakeClock(), new FakeRememberedControllerStore());
+        using (LianLiPlugin first = NewPlugin(new FakeEnumerator(Hub("m", null)), runtime)) {
+            Load(first);
+            first.Close();
+        }
+
+        using LianLiPlugin second = NewPlugin(new FakeEnumerator(Hub("a", null), Hub("z", null)), runtime);
+        Load(second);
+        second.Close();
+
+        Assert.Equal(0, runtime.Recall("m")!.Index);
+        Assert.Equal(new[] { 1, 2 }, new[] { runtime.Recall("a")!.Index, runtime.Recall("z")!.Index });
+    }
 }
