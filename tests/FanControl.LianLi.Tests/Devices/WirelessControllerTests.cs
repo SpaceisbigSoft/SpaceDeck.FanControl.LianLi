@@ -4203,6 +4203,21 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Equal(2, SpeedPayloads().Count);
     }
 
+    // A stream holds a device's speeds back until the device reports the effect, so the speed goes first.
+    [Fact]
+    public void ADeviceWithASpeed_IsSentItBeforeItsSavedEffect() {
+        _configuration.Effects[MacText(1)] = Effect(B(1, 2, 3, 4));
+        _rig.Records.Add(Group(1, receiver: 1));
+        Controller.SetTarget(0, 50);
+
+        for (int tick = 0; tick < 3 && Payloads(0x20).Count == 0; tick++) {
+            Tick();
+        }
+
+        Assert.NotEmpty(Payloads(0x20));
+        Assert.Equal(127, Assert.Single(SpeedPayloads()).Payload[17]);
+    }
+
     // The plugin's one departure from SyncRgbData: a device that keeps refusing its saved effect is
     // not kept from its fan speed for ever. After ten streams in a row its lighting is given up and
     // it is driven like any other device.

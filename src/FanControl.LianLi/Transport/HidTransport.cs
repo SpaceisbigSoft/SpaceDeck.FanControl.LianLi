@@ -257,14 +257,19 @@ internal sealed class HidTransport : IDeviceTransport {
             // A picture's packets are not answered and come by the dozen, so nothing is flushed for them; the
             // request that follows them does it.
             token.ThrowIfCancellationRequested();
-            flushed = !CommandPacket.AsksForAnswer(report) || _hid.FlushInputQueue(stream, out flushError);
+            if (CommandPacket.AsksForAnswer(report)) {
+                flushed = _hid.FlushInputQueue(stream, out flushError);
+            }
+
             _ = RunStreamTransfer("WriteFile", begin, StreamTransferTimeoutMilliseconds, mayGoUnanswered: false, token);
         });
 
         // Reached only when the call returned: one given up on may still be writing the two locals on
         // its own thread, and a write that threw is the failure worth reporting.
         _schedule.Succeeded(answered: false);
-        RecordFlush(flushed, flushError);
+        if (CommandPacket.AsksForAnswer(report)) {
+            RecordFlush(flushed, flushError);
+        }
     }
 
     // A flush that fails leaves whatever the driver still held in front of the next reply, where a

@@ -119,6 +119,12 @@ internal sealed class WirelessDevice {
     /// </summary>
     public bool ChangingEffect { get; set; }
 
+    /// <summary>
+    /// Whether the speed resend has looked after the device since it was adopted: its fans are at, or have
+    /// been sent, what FanControl set. Its saved effect waits for that, since a stream holds speeds back.
+    /// </summary>
+    public bool SpeedServed { get; set; }
+
     /// <summary>Whether <see cref="Effect"/> has been looked up (it is read from L-Connect's files once).</summary>
     public bool EffectLoaded { get; set; }
 

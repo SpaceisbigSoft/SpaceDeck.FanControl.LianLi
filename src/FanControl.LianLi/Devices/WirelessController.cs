@@ -1096,6 +1096,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             && !WirelessSpeedSyncDecision.NeedsSync(device.Kind, device.Record.FanCount, device.Record.Pwm, device.TargetPwm, device.DrivenSlots)) {
             device.ResendLogged = false;
             device.Resends = 0;
+            device.SpeedServed = true;
             _faults.Runs.Recovered(SpeedTakenKey(device), string.Format(
                 CultureInfo.InvariantCulture, "W{0}:{1} reports the speed it is sent again", _index, device.MacText));
             return;
@@ -1103,6 +1104,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
 
         Transmit(device, WirelessProtocol.EncodeSpeedPayload(
             device.Mac, master, device.TargetReceiverType, Channel, bindIndex, device.TargetPwm));
+        device.SpeedServed = true;
         if (device.LastSentTarget != null && SameBytes(device.LastSentTarget, device.TargetPwm)) {
             // A device reports a new speed a list read or two after it hears it, so a resend or two
             // after every change is normal and not logged: only one it has still not taken after
@@ -1634,6 +1636,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
                 continue;
             }
 
+            // Speeds before effects: a stream holds the device's speeds back for up to ten seconds, so a
+            // device FanControl gives a speed is sent that first, on the next cycle.
+            if (!device.SpeedServed && HasSpeed(device)) {
+                continue;
+            }
+
             DateTime now = _clock.UtcNow;
             if (device.UntakenStreams >= MinimumUntakenStreams
                 && ClockSpan.Since(now, device.FirstUntakenStreamUtc) >= GiveUpLightingAfter) {
@@ -1663,6 +1671,15 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
             }
 
             device.ChangingEffect = Isolated(device.MacText + "/lighting", () => StreamEffect(device, master, effect));
+        }
+    }
+
+    // Whether FanControl gives any of the device's fans a speed.
+    private bool HasSpeed(WirelessDevice device) {
+        lock (_lock) {
+            return _processState.ChainTarget(device.MacText) >= 0
+                || (_sensorsByDevice.TryGetValue(device.MacText, out DeviceSensors? sensors)
+                    && sensors.Controls.Any(control => control.Kind != ControlKind.Pump && control.Duty >= 0));
         }
     }
 
