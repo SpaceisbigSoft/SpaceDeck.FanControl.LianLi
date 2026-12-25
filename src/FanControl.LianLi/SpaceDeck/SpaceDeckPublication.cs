@@ -79,11 +79,5 @@ internal sealed class SpaceDeckPublication {
     }
 
     /// <summary>The informational version <paramref name="assembly"/> was built with, or <c>unknown</c>.</summary>
-    public static string VersionOf(Assembly assembly) {
-        if (assembly is null) {
-            throw new ArgumentNullException(nameof(assembly));
-        }
-
-        return assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";
-    }
+    public static string VersionOf(Assembly assembly) => PluginVersion.Of(assembly);
 }

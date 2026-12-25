@@ -22,6 +22,7 @@ public sealed class ClaimedTransportTests {
         Assert.Equal(new byte[] { 8 }, claimed.ReadIfAnswered(1, 30));
         Assert.Equal(30, Assert.Single(inner.AnswerWaits));
         Assert.Equal(inner.CanWrite, claimed.CanWrite);
+        Assert.Equal(1024, claimed.HandedOverLength(512));
         Assert.Equal(inner.Generation, claimed.Generation);
         inner.IsFaulted = true;
         Assert.True(claimed.IsFaulted);

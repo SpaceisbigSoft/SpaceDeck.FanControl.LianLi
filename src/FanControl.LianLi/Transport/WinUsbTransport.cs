@@ -160,6 +160,9 @@ internal sealed class WinUsbTransport : IDeviceTransport {
 
     public void RetrySoon() => _reopens.RetrySoon();
 
+    // A bulk transfer is written as it is, with no padding.
+    public int HandedOverLength(int reportLength) => reportLength;
+
     public void Write(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));

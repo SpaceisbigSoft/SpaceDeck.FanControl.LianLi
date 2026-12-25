@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using FanControl.LianLi.Devices;
+using FanControl.LianLi.Logging;
 using FanControl.LianLi.Protocol;
 using FanControl.LianLi.Tests.Fakes;
 using FanControl.LianLi.Transport;
@@ -686,6 +687,20 @@ public class Galahad2ControllerTests {
         return jpeg;
     }
 
+    // The poll that lets the next frame go after one that failed: the cooler answers its status.
+    private static void AnswerStatus(Galahad2Controller controller, FakeDeviceTransport transport, FakeClock clock) {
+        bool failReads = transport.FailReads;
+        transport.FailReads = false;
+        transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2700, 1, 31, 5);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(PollOutcome.Polled, controller.PollRpm());
+        transport.FailReads = failReads;
+    }
+
+    // What the lines about a frame that broke off end with, for the build under test.
+    private static string FramesSoFar(int framesSinceFailure, int packets, int framesSinceStart)
+        => $"since the last failure: {framesSinceFailure} frames, {packets} packets; since the plugin started: {framesSinceStart} frames; plugin {PluginVersion.Of(typeof(Galahad2Controller).Assembly)}";
+
     private static List<byte[]> FramePackets(FakeDeviceTransport transport) => transport.Writes.Where(w => w[0] == 0x03).ToList();
 
     // The writes without the status request that goes out behind each frame: what is left of the status
@@ -777,16 +792,16 @@ public class Galahad2ControllerTests {
 
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
-        clock.Advance(TimeSpan.FromSeconds(1));
+        AnswerStatus(controller, transport, clock);
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
 
-        Assert.Equal(2, transport.Writes.Count); // the fan and the pump, nothing of either frame
+        Assert.Equal(3, transport.Writes.Count); // the fan, the pump and the poll, nothing of either frame
         Assert.Single(logger.Messages, m => m == "G0: a screen frame could not be sent, so it was dropped (logged once until one is sent): simulated device write failure");
         Assert.Null(handoff.TakeFrame());
 
         transport.FailWrite = null;
-        clock.Advance(TimeSpan.FromSeconds(1));
+        AnswerStatus(controller, transport, clock);
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
         clock.Advance(TimeSpan.FromSeconds(1));
@@ -813,12 +828,167 @@ public class Galahad2ControllerTests {
         handoff.OfferFrame(Jpeg(2100)); // five packets, the third fails
         controller.ApplyPending();
 
-        Assert.Single(logger.Messages, m => m == "G0: packet 3 of 5 (512 bytes each, frame of 2100 bytes) failed 2 ms into the frame; 40 ms after the frame before; last status answer 42 ms before; since the last failure: 1 frames, 5 packets");
+        Assert.Single(logger.Faults, m => m == "G0: packet 3 of 5 (a 512-byte report handed to Windows as 1024 bytes; frame of 2100 bytes) failed 2 ms into the frame: simulated device write failure; 40 ms after the frame before; last status answer 42 ms before; " + FramesSoFar(1, 5, 1));
 
-        clock.Advance(TimeSpan.FromSeconds(1));
+        AnswerStatus(controller, transport, clock);
         handoff.OfferFrame(Jpeg(2100));
         controller.ApplyPending();
         Assert.Single(logger.Messages, m => m.StartsWith("G0: packet", StringComparison.Ordinal));
+    }
+
+    // A slow frame has its own line, which must not keep a packet that fails after it out of the log.
+    [Fact]
+    public void AFrameThatFailsAfterASlowOne_IsStillLoggedWithItsPacket() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x03 ? 1200 : 0));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        clock.Advance(Galahad2Controller.SlowFramePause);
+        transport.FailWrite = report => report[0] == 0x03;
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+
+        Assert.StartsWith("G0: packet 1 of 1", Assert.Single(logger.Faults));
+    }
+
+    // ---------- frames that keep failing ----------
+
+    // Frames that fail, each followed by an answered status, until frames are stopped.
+    private static void FailFramesUntilHeld(Galahad2Controller controller, FakeDeviceTransport transport, FakeClock clock, CoolerHandoff handoff) {
+        transport.FailWrite = report => report[0] == 0x03;
+        for (int i = 0; i < Galahad2Controller.FrameFaultLimit; i++) {
+            Assert.True(TryFrame(controller, transport, clock, handoff));
+        }
+    }
+
+    // Whether a frame offered now is tried, whatever comes of it; the status is answered after it.
+    private static bool TryFrame(Galahad2Controller controller, FakeDeviceTransport transport, FakeClock clock, CoolerHandoff handoff) {
+        Func<byte[], bool>? fail = transport.FailWrite;
+        bool tried = false;
+        transport.FailWrite = report => {
+            tried |= report[0] == 0x03;
+            return fail?.Invoke(report) ?? false;
+        };
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        transport.FailWrite = fail;
+        AnswerStatus(controller, transport, clock);
+        return tried;
+    }
+
+    private static int HeldLines(FakeLogger logger) => logger.Faults.Count(m => m.Contains("screen frames in a row failed", StringComparison.Ordinal));
+
+    [Fact]
+    public void ThreeFramesInARowThatFail_WhileTheStatusIsAnswered_StopFrames_WhichAreTriedAgainAfterTenMinutes_ThenHourly() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        FailFramesUntilHeld(controller, transport, clock, handoff);
+
+        Assert.Single(logger.Faults, m => m == "G0: 3 screen frames in a row failed while the cooler still answers its status, so no more are sent and its coolant, pump and fan readings go on; one is tried again after 10 minutes, then every 60 minutes, and when the plugin starts (logged once until frames work again)");
+        Assert.Equal(31.5f, controller.GetTemperature(0));
+
+        clock.Advance(TimeSpan.FromMinutes(9));
+        Assert.False(TryFrame(controller, transport, clock, handoff));
+
+        // One that fails again stops them for an hour, and is not logged again.
+        clock.Advance(TimeSpan.FromMinutes(1));
+        AnswerStatus(controller, transport, clock);
+        for (int hour = 0; hour < 3; hour++) {
+            Assert.True(TryFrame(controller, transport, clock, handoff));
+            Assert.False(TryFrame(controller, transport, clock, handoff));
+            clock.Advance(TimeSpan.FromMinutes(59));
+            Assert.False(TryFrame(controller, transport, clock, handoff));
+            clock.Advance(TimeSpan.FromMinutes(1));
+            AnswerStatus(controller, transport, clock);
+        }
+
+        Assert.Equal(1, HeldLines(logger));
+        Assert.Single(logger.Faults, m => m.StartsWith("G0: packet", StringComparison.Ordinal));
+        Assert.Equal(2, logger.Faults.Count);
+    }
+
+    // While frames are stopped, one offered wakes nobody, as with a cooler that does not answer.
+    [Fact]
+    public void WhileFramesAreStopped_TheyAreNotTaken() {
+        var (controller, transport, clock, handoff, _) = NewScreen();
+        FailFramesUntilHeld(controller, transport, clock, handoff);
+        int wakes = 0;
+        handoff.WakeWith(() => wakes++);
+
+        handoff.OfferFrame(Jpeg(10));
+        Assert.Equal(0, wakes);
+
+        clock.Advance(Galahad2Controller.FirstFrameHold);
+        AnswerStatus(controller, transport, clock);
+        handoff.OfferFrame(Jpeg(10));
+        Assert.Equal(1, wakes);
+    }
+
+    [Fact]
+    public void FramesThatWorkAgainForTenSeconds_AreSentAsBefore_AndAreLogged() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        FailFramesUntilHeld(controller, transport, clock, handoff);
+        transport.FailWrite = null;
+        clock.Advance(Galahad2Controller.FirstFrameHold);
+        AnswerStatus(controller, transport, clock);
+
+        Assert.True(TryFrame(controller, transport, clock, handoff));
+        Assert.DoesNotContain(logger.Faults, m => m.StartsWith("G0: screen frames work again", StringComparison.Ordinal));
+        for (int second = 0; second < 10; second++) {
+            Assert.True(TryFrame(controller, transport, clock, handoff));
+        }
+
+        Assert.Single(logger.Faults, m => m == "G0: screen frames work again, so they are sent as before");
+
+        // From nothing again: three more, for ten minutes.
+        FailFramesUntilHeld(controller, transport, clock, handoff);
+        Assert.Equal(2, HeldLines(logger));
+        clock.Advance(Galahad2Controller.FirstFrameHold);
+        AnswerStatus(controller, transport, clock);
+        Assert.True(TryFrame(controller, transport, clock, handoff));
+    }
+
+    [Fact]
+    public void AGoodFrameBetweenTwoThatFail_DoesNotStartTheCountAgain_ButTenGoodSecondsDo() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        for (int i = 0; i < 5; i++) {
+            transport.FailWrite = i % 2 == 0 ? report => report[0] == 0x03 : null;
+            Assert.True(TryFrame(controller, transport, clock, handoff));
+        }
+
+        Assert.Equal(1, HeldLines(logger));
+
+        (controller, transport, clock, handoff, logger) = NewScreen();
+        for (int i = 0; i < 6; i++) {
+            transport.FailWrite = report => report[0] == 0x03;
+            Assert.True(TryFrame(controller, transport, clock, handoff));
+            transport.FailWrite = null;
+            clock.Advance(Galahad2Controller.FramesHealthyAfter);
+            Assert.True(TryFrame(controller, transport, clock, handoff));
+        }
+
+        Assert.Equal(0, HeldLines(logger));
+    }
+
+    // A cooler that has hung answers no status: its frames are not counted, and none goes out until it does.
+    [Fact]
+    public void AfterAFrameThatFailed_NoneIsSentUntilTheStatusIsAnswered() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.FailWrite = report => report[0] == 0x03;
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        transport.FailWrite = null;
+
+        for (int second = 0; second < 5; second++) {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+        }
+
+        Assert.Empty(FramePackets(transport));
+        AnswerStatus(controller, transport, clock);
+        controller.ApplyPending();
+        Assert.Single(FramePackets(transport));
+        Assert.Equal(0, HeldLines(logger));
     }
 
     [Fact]
@@ -828,7 +998,7 @@ public class Galahad2ControllerTests {
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
 
-        Assert.Single(logger.Messages, m => m == "G0: packet 1 of 1 (512 bytes each, frame of 10 bytes) failed 0 ms into the frame; unknown after the frame before; last status answer unknown before; since the last failure: 0 frames, 0 packets");
+        Assert.Single(logger.Faults, m => m == "G0: packet 1 of 1 (a 512-byte report handed to Windows as 1024 bytes; frame of 10 bytes) failed 0 ms into the frame: simulated device write failure; unknown after the frame before; last status answer unknown before; " + FramesSoFar(0, 0, 0));
     }
 
     // A frame whose packets are each slow but none fails would hold the duties and the status poll
@@ -1164,18 +1334,22 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
 
         Assert.Single(FramePackets(transport));
-        Assert.Single(logger.Messages, m => m == "G0: the status after a screen frame could not be asked for or read (logged once until it is): simulated device read failure");
+        Assert.Single(logger.Faults, m => m == "G0: the status after a screen frame could not be asked for or read (logged once until it is): simulated device read failure; " + FramesSoFar(1, 1, 1));
 
         // Failing again is not logged again; failing after one that was read is.
         for (int i = 0; i < 3; i++) {
+            AnswerStatus(controller, transport, clock);
             transport.FailReads = i != 1;
-            clock.Advance(TimeSpan.FromSeconds(1));
             handoff.OfferFrame(Jpeg(10));
             controller.ApplyPending();
             Assert.Equal(i == 2 ? 2 : 1, logger.Messages.Count(m => m.Contains("could not be asked for or read")));
         }
 
         Assert.Equal(4, FramePackets(transport).Count);
+
+        // Each cost the handle, so it counts as the frame's: the third stops frames.
+        AnswerStatus(controller, transport, clock);
+        Assert.Equal(1, HeldLines(logger));
     }
 
     // The log is the evidence when a cooler hangs, so one that answers now and then must not fill it.

@@ -184,6 +184,7 @@ public class WinUsbTransportTests {
 
         Assert.Equal(new[] { "FlushPipe interface0 0x81", "WritePipe interface0 0x01 64" }, _api.Calls.Skip(4));
         Assert.Equal(packet, Assert.Single(_api.Written));
+        Assert.Equal(packet.Length, transport.HandedOverLength(packet.Length));
         Assert.Equal(1000, _calls.TimeoutOf("WinUsb_WritePipe on " + Path));
         Assert.Empty(_delay.Waits);
     }

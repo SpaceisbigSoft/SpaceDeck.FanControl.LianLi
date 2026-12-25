@@ -100,6 +100,9 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
 
     public void RetrySoon() => RetrySoonCount++;
 
+    /// <summary>As on a Galahad II Vision LCD, whose longest output report is 1024 bytes.</summary>
+    public int HandedOverLength(int reportLength) => 1024;
+
     public void Write(byte[] report) {
         if (FailWrites || (FailWrite?.Invoke(report) ?? false)) {
             throw new IOException("simulated device write failure");

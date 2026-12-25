@@ -27,7 +27,9 @@ namespace FanControl.LianLi.Devices;
 /// cooler with a handoff polls its status at most every half second however often it is woken. Once
 /// a minute while frames go out it logs what they cost (<see cref="ScreenFrameTally"/>). A cooler that
 /// has not answered for a while (<see cref="Condition"/>) has its readings forgotten at once and is sent
-/// no frames until it answers; only its duties and the status poll go on trying it.
+/// no frames until it answers; only its duties and the status poll go on trying it. A cooler that keeps
+/// failing on frames while it answers its status is sent none for a while (<see cref="FrameFaultLimit"/>),
+/// so its readings go on.
 /// </summary>
 internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanSpeedSource, IDeviceHealthSource {
     private const int FanChannel = 0;
@@ -100,6 +102,25 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     /// frames sent without waiting. A cooler that has never answered one is not held back by this.
     /// </summary>
     public static readonly TimeSpan UnansweredFramePause = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// How many frames in a row may cost the handle while the cooler still answers its status before no
+    /// more are sent: each one closes the handle the readings come through, so a cooler (or a driver) that
+    /// refuses them all would never be read again, though nothing else is wrong with it.
+    /// </summary>
+    public const int FrameFaultLimit = 3;
+
+    /// <summary>How long no frames are sent once <see cref="FrameFaultLimit"/> is reached, before one is tried again.</summary>
+    public static readonly TimeSpan FirstFrameHold = TimeSpan.FromMinutes(10);
+
+    /// <summary>How long after each later try that failed as well. A plugin that starts again tries at once.</summary>
+    public static readonly TimeSpan LaterFrameHold = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// How long frames must go out without a fault before the ones that failed no longer count: the time
+    /// a reopened handle takes to count as recovered, so one good frame between two bad ones is not enough.
+    /// </summary>
+    public static readonly TimeSpan FramesHealthyAfter = TimeSpan.FromMilliseconds(ReopenSchedule.HealthyAfterMilliseconds);
 
     // A cooler that answers some frames and not others is logged at most this often; the tally's line has
     // the numbers.
@@ -185,7 +206,8 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
     // What a frame that fails leaves in the log, to tell a transfer that goes wrong now and then from a
     // cooler that falls behind: frames and packets written since the last failure, and when the cooler last
-    // answered a status request. Worker only.
+    // answered a status request; and the frames since the plugin started. Worker only.
+    private long _framesSinceStart;
     private long _framesSinceFailure;
     private long _packetsSinceFailure;
     private DateTime? _lastAnswerUtc;
@@ -196,6 +218,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private long _frameCredit = FrameCreditLimit;
     private DateTime? _frameCreditUtc;
     private bool _framesFailing;
+    private bool _frameFaultLogged;                // the packet that failed is in the log, once until a frame is sent
     private bool _framesShown;
     private DateTime? _framesPausedUtc;            // when frames were paused after a slow or unanswered one
     private TimeSpan _framesPause;                 // and for how long
@@ -204,6 +227,15 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private DateTime? _frameAnswerMissingLoggedUtc; // and when it last said so
     private bool _frameAnswerFailing;              // reading an answer failed, logged once until one is read
     private readonly ScreenFrameTally _frameTally = new ScreenFrameTally();
+
+    // Frames that cost the handle. One counts once the cooler has answered its status after it, which is
+    // what tells it from a cooler that has hung, and no other frame goes out before that. Worker only.
+    private bool _frameFaultPending;               // one failed, and the status has not been answered since
+    private int _frameFaults;                      // counted, with no healthy spell in between
+    private DateTime _frameTrialUtc;               // when the last one failed, or frames were tried again after a hold
+    private DateTime? _framesHeldUtc;              // when frames were stopped for them; null while they are not
+    private TimeSpan _framesHold;                  // and for how long
+    private bool _framesHeldLogged;                // the log's last word is that frames are stopped
 #if ENABLE_LIGHTING
     private DateTime? _lastEffectUtc;
     private DateTime? _lastDirectUtc;
@@ -495,7 +527,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         _silent = condition.IsSilent;
-        _handoff?.TakeFrames(!_silent);
+        _handoff?.TakeFrames(!_silent && !FramesHeld(_clock.UtcNow));
         _condition = condition;
     }
 
@@ -503,6 +535,17 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         => from is DateTime start
             ? string.Format(CultureInfo.InvariantCulture, "{0:0} ms", (to - start).TotalMilliseconds)
             : "unknown";
+
+    // The tail of the lines that say where frames broke off: enough to read one on its own, long after the
+    // ordinary log has been written over.
+    private string DescribeFramesSoFar()
+        => string.Format(
+            CultureInfo.InvariantCulture,
+            "since the last failure: {0} frames, {1} packets; since the plugin started: {2} frames; plugin {3}",
+            _framesSinceFailure,
+            _packetsSinceFailure,
+            _framesSinceStart,
+            PluginVersion.Of(typeof(Galahad2Controller).Assembly));
 
     private string DescribeLastFrame() {
         if (_lastFrameBytes == 0) {
@@ -538,6 +581,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 _unansweredSinceUtc = null;
                 _lastAnswerUtc = _clock.UtcNow;
                 RecordHandshake(answered: true, reads, lastCommand);
+                CountFrameFault();
                 return reply;
             }
 
@@ -563,19 +607,25 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // never the write that reopens the cooler. The cooler sends nothing back for a frame, so the tick
     // asks for its status behind it and waits for that (AwaitFrameTaken) before the next. A write that fails
     // costs only this frame - the next complete one puts the screen right - and is logged once until a frame
-    // goes out again; the duties and the poll go on regardless.
+    // goes out again; the duties and the poll go on regardless. The next frame then waits until the cooler
+    // has answered its status, so a frame never takes the reopened handle before the readings have had it.
     private void SendScreenFrame() {
         if (_handoff is null || _transport.IsFaulted) {
             return;
         }
 
         DateTime now = _clock.UtcNow;
-        if (_silent || FramesPaused(now) || !HasFrameToken(now)) {
+        if (_silent || _frameFaultPending || FramesHeld(now) || FramesPaused(now) || !HasFrameToken(now)) {
             return;
         }
 
         if (_handoff.TakeFrame() is not byte[] jpeg) {
             return;
+        }
+
+        if (_framesHeldUtc != null) {
+            _framesHeldUtc = null;
+            _frameTrialUtc = now;
         }
 
         _frameCredit -= FrameCost;
@@ -600,6 +650,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
             _lastFrameEndedUtc = _clock.UtcNow;
             _framesSinceFailure++;
+            _framesSinceStart++;
             _frameTally.Sent(jpeg.Length, now, _lastFrameEndedUtc);
 
             // The check above runs only before a packet, so a frame that ran over on its last packet
@@ -614,21 +665,24 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             // one as an IOException, and fault their handle for the reopen themselves; anything else
             // is a bug, and reaches the controller loop's per-controller catch.
             _lastFrameEndedUtc = _clock.UtcNow;
-            if (!_framesFailing) {
-                _framesFailing = true;
-                _log.Write(string.Format(
+            _framesFailing = true;
+            FrameFaulted(_lastFrameEndedUtc);
+            if (!_frameFaultLogged) {
+                _frameFaultLogged = true;
+                _log.WriteFault(string.Format(
                     CultureInfo.InvariantCulture,
-                    "G{0}: packet {1} of {2} ({3} bytes each, frame of {4} bytes) failed {5:0} ms into the frame; {6} after the frame before; last status answer {7} before; since the last failure: {8} frames, {9} packets",
+                    "G{0}: packet {1} of {2} (a {3}-byte report handed to Windows as {4} bytes; frame of {5} bytes) failed {6:0} ms into the frame: {7}; {8} after the frame before; last status answer {9} before; {10}",
                     _index,
                     written + 1,
                     packets.Count,
                     packets[0].Length,
+                    _transport.HandedOverLength(packets[0].Length),
                     jpeg.Length,
                     (_lastFrameEndedUtc - now).TotalMilliseconds,
+                    ex.Message,
                     Milliseconds(previousEndedUtc, now),
                     Milliseconds(_lastAnswerUtc, _lastFrameEndedUtc),
-                    _framesSinceFailure,
-                    _packetsSinceFailure));
+                    DescribeFramesSoFar()));
                 _framesSinceFailure = 0;
                 _packetsSinceFailure = 0;
                 _log.Write(string.Format(
@@ -649,10 +703,64 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 jpeg.Length,
                 packets.Count));
             _framesFailing = false;
+            _frameFaultLogged = false;
             _framesShown = true;
         }
 
         AwaitFrameTaken();
+        ForgetFrameFaults();
+    }
+
+    // The handle was lost on a frame, or on the status request right behind one.
+    private void FrameFaulted(DateTime now) {
+        _frameFaultPending = true;
+        _frameTrialUtc = now;
+    }
+
+    // The cooler answered its status: a frame that failed before that is the frame's fault, not the sign of
+    // a cooler that has hung (that one answers nothing, and is left to the reopen schedule). Too many of
+    // them and frames stop, for ten minutes and then for an hour after each try that fails as well, and
+    // the handle is left to the duties and the readings.
+    private void CountFrameFault() {
+        if (!_frameFaultPending) {
+            return;
+        }
+
+        _frameFaultPending = false;
+        _frameFaults++;
+        if (_frameFaults < FrameFaultLimit) {
+            return;
+        }
+
+        _framesHold = _frameFaults == FrameFaultLimit ? FirstFrameHold : LaterFrameHold;
+        _framesHeldUtc = _clock.UtcNow;
+        if (!_framesHeldLogged) {
+            _framesHeldLogged = true;
+            _log.WriteFault(string.Format(
+                CultureInfo.InvariantCulture,
+                "G{0}: {1} screen frames in a row failed while the cooler still answers its status, so no more are sent and its coolant, pump and fan readings go on; one is tried again after {2:0} minutes, then every {3:0} minutes, and when the plugin starts (logged once until frames work again)",
+                _index,
+                FrameFaultLimit,
+                FirstFrameHold.TotalMinutes,
+                LaterFrameHold.TotalMinutes));
+        }
+    }
+
+    private bool FramesHeld(DateTime now)
+        => _framesHeldUtc is DateTime held && ClockSpan.Since(now, held) < _framesHold;
+
+    // A frame went out: the ones that failed before it are forgotten once frames have worked for a while.
+    private void ForgetFrameFaults() {
+        if (_frameFaultPending || _frameFaults == 0 || ClockSpan.Since(_clock.UtcNow, _frameTrialUtc) < FramesHealthyAfter) {
+            return;
+        }
+
+        _frameFaults = 0;
+        if (_framesHeldLogged) {
+            _framesHeldLogged = false;
+            _log.WriteFault(string.Format(
+                CultureInfo.InvariantCulture, "G{0}: screen frames work again, so they are sent as before", _index));
+        }
     }
 
     // Write a status request behind the frame just written and read to its answer, past whatever else
@@ -661,7 +769,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // firmware 1.6 sends nothing back for 0x0E itself, though other programs read for it. The answer's
     // readings are left to the poll, which keeps its own schedule. No answer is not a fault: the frame went
     // out, and the poll is what says whether the cooler still answers. A transfer that fails has
-    // faulted the transport, which reopens it on its own schedule; it costs nothing more here.
+    // faulted the transport, which reopens it on its own schedule; it counts as the frame's (FrameFaulted).
     private void AwaitFrameTaken() {
         DateTime now = _lastFrameEndedUtc;
         try {
@@ -683,13 +791,15 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 }
             }
         } catch (IOException ex) {
+            FrameFaulted(_clock.UtcNow);
             if (!_frameAnswerFailing) {
                 _frameAnswerFailing = true;
-                _log.Write(string.Format(
+                _log.WriteFault(string.Format(
                     CultureInfo.InvariantCulture,
-                    "G{0}: the status after a screen frame could not be asked for or read (logged once until it is): {1}",
+                    "G{0}: the status after a screen frame could not be asked for or read (logged once until it is): {1}; {2}",
                     _index,
-                    ex.Message));
+                    ex.Message,
+                    DescribeFramesSoFar()));
             }
 
             return;

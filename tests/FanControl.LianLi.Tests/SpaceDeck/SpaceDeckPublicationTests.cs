@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using System.Reflection.Emit;
 using System.Threading;
 using FanControl.LianLi.Devices;
 using FanControl.LianLi.SpaceDeck;
@@ -84,18 +83,11 @@ public class SpaceDeckPublicationTests {
     }
 
     [Fact]
-    public void AnAssemblyWithoutAnInformationalVersion_IsUnknown()
-        => Assert.Equal(
-            "unknown",
-            SpaceDeckPublication.VersionOf(AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("SpaceDeckVersionless"), AssemblyBuilderAccess.Run)));
-
-    [Fact]
     public void TheMachinesPublication_IsComposed()
         => Assert.NotNull(SpaceDeckPublication.Machine(_log));
 
     [Fact]
     public void NullArguments_AreRejected() {
-        Assert.Throws<ArgumentNullException>(() => SpaceDeckPublication.VersionOf(null!));
         Assert.Throws<ArgumentNullException>(() => NewPublication().StartScreens(null!));
         Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublication(null!, _services, _runner, _clock, _log));
         Assert.Throws<ArgumentNullException>(() => new SpaceDeckPublication(_pipe, null!, _runner, _clock, _log));

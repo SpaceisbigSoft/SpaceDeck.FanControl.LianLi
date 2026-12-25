@@ -293,6 +293,9 @@ internal sealed class HidTransport : IDeviceTransport {
             error));
     }
 
+    // The buffer Write pads every report to.
+    public int HandedOverLength(int reportLength) => _device.Capabilities.OutputReportLength;
+
     public void SetFeature(byte[] report) {
         if (report is null) {
             throw new ArgumentNullException(nameof(report));

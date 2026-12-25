@@ -332,6 +332,7 @@ public class HidTransportTests {
 
         byte[] sent = Assert.Single(_hid.Written);
         Assert.Equal(64, sent.Length);
+        Assert.Equal(sent.Length, transport.HandedOverLength(2));
         Assert.Equal(new byte[] { 0x01, 0x02 }, sent.Take(2));
         Assert.All(sent.Skip(2), b => Assert.Equal(0, b));
         Assert.Equal(new[] { "HidD_FlushQueue " + Stream(), "WriteFile " + Stream() + " 64" }, _hid.Calls.Skip(3));

@@ -34,6 +34,8 @@ internal sealed class ClaimedTransport : IDeviceTransport {
 
     public void Write(byte[] report) => _inner.Write(report);
 
+    public int HandedOverLength(int reportLength) => _inner.HandedOverLength(reportLength);
+
     public void SetFeature(byte[] report) => _inner.SetFeature(report);
 
     public byte[] GetInputReport(byte reportId, int length) => _inner.GetInputReport(reportId, length);
