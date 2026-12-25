@@ -40,6 +40,8 @@ concurrency:
 
 jobs:
     release:
+        # Upstream's own releases. SpaceDeck's fork ships from spacedeck.yaml, never from here.
+        if: github.repository == 'lewisgibson/FanControl.LianLi'
         runs-on: windows-latest
         # Windows runners default to PowerShell; force bash so the version and
         # packaging steps behave the same as a local WSL build.

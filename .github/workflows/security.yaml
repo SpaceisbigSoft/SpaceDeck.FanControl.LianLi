@@ -3,9 +3,9 @@ name: Security
 on:
     workflow_dispatch: {}
     push:
-        branches: [main]
+        branches: [main, spacedeck]
     pull_request:
-        branches: [main]
+        branches: [main, spacedeck]
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,8 +20,9 @@ jobs:
         steps:
             - name: Checkout
               # fetch-depth: 0 so the scan can walk the full BASE..HEAD commit range.
-              uses: actions/checkout@v7.0.1
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
+                  persist-credentials: false
                   fetch-depth: 0
 
             - name: Install gitleaks
@@ -48,7 +49,7 @@ jobs:
                       echo "Scanning range ${BASE_SHA}..${HEAD_SHA}"
                       RANGE="${BASE_SHA}..${HEAD_SHA}"
                   fi
-                  gitleaks detect --source . --no-banner --verbose --log-opts="${RANGE}"
+                  gitleaks detect --source . --no-banner --redact --verbose --log-opts="${RANGE}"
 
     dependencies:
         # The package scan reads the restored dependency graph, which is the same on every
@@ -56,10 +57,12 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - name: Checkout
-              uses: actions/checkout@v7.0.1
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
 
             - name: Setup .NET
-              uses: actions/setup-dotnet@v6.1.0
+              uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
               with:
                   global-json-file: global.json
 

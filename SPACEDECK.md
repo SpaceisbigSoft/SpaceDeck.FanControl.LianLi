@@ -283,8 +283,10 @@ file, the licence and the third-party notices. It never publishes a release.
 - **Version.** `2.0.<run number>`. GitHub keeps the run number per workflow file: if `spacedeck.yaml` is ever renamed,
   or deleted and re-created, it starts again at 1, so raise the minor then (`2.1.x`), or the new builds would rank
   below copies already installed and the copy guard would leave the old one driving the devices.
-- Upstream's own workflows (`build.yaml`, `release.yaml`, `dependabot-auto-merge.yml`) are left as upstream has
-  them, apart from the checksum checks on the actionlint and gitleaks downloads in `lint.yaml` and `security.yaml`.
+- **Upstream's own workflows here.** `lint.yaml` and `security.yaml` run on `spacedeck` as well as `main`, and with
+  `build.yaml` they pin their actions by commit and keep no credentials in the checkout; the secret scan hides what it
+  finds. `release.yaml` does nothing outside upstream's repository. `dependabot-auto-merge.yml` is deleted: a person
+  merges every update here.
 
 ## Installing
 
