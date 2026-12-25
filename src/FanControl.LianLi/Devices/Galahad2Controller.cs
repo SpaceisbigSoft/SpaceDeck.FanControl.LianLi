@@ -106,8 +106,8 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     public static readonly TimeSpan UnansweredFramePause = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// How many frames in a row may cost the handle while the cooler still answers its status before no
-    /// more are sent: each one closes the handle the readings come through, so a cooler (or a driver) that
+    /// How many frames may cost the handle, without <see cref="FramesHealthyAfter"/> of working frames in
+    /// between, while the cooler still answers its status, before no more are sent: each one closes the handle the readings come through, so a cooler (or a driver) that
     /// refuses them all would never be read again, though nothing else is wrong with it.
     /// </summary>
     public const int FrameFaultLimit = 3;
@@ -654,8 +654,11 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
 
         if (_framesHeldUtc != null) {
+            // Tried again after a hold: how this one ends is news, though frames have failed since before it.
             _framesHeldUtc = null;
             _frameTrialUtc = now;
+            _frameFaultLogged = false;
+            _frameAnswerFailing = false;
         }
 
         _frameCredit -= FrameCost;
@@ -724,7 +727,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             return;
         }
 
-        if (_framesFailing || !_framesShown) {
+        // Not before the status behind it went through as well: a failure there is the frame's too.
+        AwaitFrameTaken();
+        if (!_frameFaultPending && (_framesFailing || !_framesShown)) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 _framesFailing ? "G{0}: screen frames are sent again ({1} bytes in {2} packets)" : "G{0}: showing SpaceDeck's screen frames ({1} bytes in {2} packets)",
@@ -736,7 +741,6 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesShown = true;
         }
 
-        AwaitFrameTaken();
         ForgetFrameFaults();
     }
 
@@ -767,11 +771,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesHeldLogged = true;
             _log.WriteFault(string.Format(
                 CultureInfo.InvariantCulture,
-                "G{0}: {1} screen frames in a row failed while the cooler still answers its status, so no more are sent and its coolant, pump and fan readings go on; one is tried again after {2:0} minutes, then every {3:0} minutes, and when the plugin starts (logged once until frames work again)",
+                "G{0}: {1} screen frames failed without {4:0} s of working frames in between, while the cooler still answers its status, so no more are sent and its coolant, pump and fan readings go on; one is tried again after {2:0} minutes, then every {3:0} minutes, and when the plugin starts (logged once until frames work again)",
                 _index,
                 FrameFaultLimit,
                 FirstFrameHold.TotalMinutes,
-                LaterFrameHold.TotalMinutes));
+                LaterFrameHold.TotalMinutes,
+                FramesHealthyAfter.TotalSeconds));
         }
     }
 

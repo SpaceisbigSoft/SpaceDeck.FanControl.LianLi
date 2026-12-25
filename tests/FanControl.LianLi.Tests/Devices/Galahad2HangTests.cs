@@ -290,10 +290,14 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.True(share > 0.99, $"the coolant was readable {share:P1} of the time");
         Assert.InRange(_hid.Written.Count(packet => packet[0] == 0x03), 3, 4);
         Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
-        Assert.Single(_log.Faults, line => line.Contains("3 screen frames in a row failed", StringComparison.Ordinal));
+        Assert.Single(_log.Faults, line => line.Contains("3 screen frames failed without 10 s of working frames in between", StringComparison.Ordinal));
         string packetLine = Assert.Single(_log.Faults, line => line.StartsWith("G0: packet 1 of 1 (a 512-byte report handed to Windows as 1024 bytes", StringComparison.Ordinal));
         Assert.Contains(error == 0 ? "timed out after 500 ms" : $"(error {error})", packetLine);
         Assert.Equal(2, _log.Faults.Count);
+
+        // The fan speeds go on: every second while the curve moves, else on the fifteen-second re-send; the pump's hand-over too.
+        Assert.True(_hid.Written.Count(packet => packet[1] == 0x8B) >= (curveMoves ? 500 : 35));
+        Assert.True(_hid.Written.Count(packet => packet[1] == 0x8A) >= 35);
     }
 
     // The same when the frame goes out and it is the status request right behind it that fails.
@@ -307,6 +311,6 @@ public sealed class Galahad2HangTests : IDisposable {
         };
 
         Assert.True(ShareOfTimeTheCoolantIsReadable(40, curveMoves: true) > 0.99);
-        Assert.Single(_log.Faults, line => line.Contains("3 screen frames in a row failed", StringComparison.Ordinal));
+        Assert.Single(_log.Faults, line => line.Contains("3 screen frames failed without 10 s of working frames in between", StringComparison.Ordinal));
     }
 }

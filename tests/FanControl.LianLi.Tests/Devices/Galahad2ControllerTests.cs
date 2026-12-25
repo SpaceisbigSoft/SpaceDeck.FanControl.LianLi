@@ -877,20 +877,20 @@ public class Galahad2ControllerTests {
         return tried;
     }
 
-    private static int HeldLines(FakeLogger logger) => logger.Faults.Count(m => m.Contains("screen frames in a row failed", StringComparison.Ordinal));
+    private static int HeldLines(FakeLogger logger) => logger.Faults.Count(m => m.Contains(" screen frames failed without 10 s of working frames in between", StringComparison.Ordinal));
 
     [Fact]
     public void ThreeFramesInARowThatFail_WhileTheStatusIsAnswered_StopFrames_WhichAreTriedAgainAfterTenMinutes_ThenHourly() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
         FailFramesUntilHeld(controller, transport, clock, handoff);
 
-        Assert.Single(logger.Faults, m => m == "G0: 3 screen frames in a row failed while the cooler still answers its status, so no more are sent and its coolant, pump and fan readings go on; one is tried again after 10 minutes, then every 60 minutes, and when the plugin starts (logged once until frames work again)");
+        Assert.Single(logger.Faults, m => m == "G0: 3 screen frames failed without 10 s of working frames in between, while the cooler still answers its status, so no more are sent and its coolant, pump and fan readings go on; one is tried again after 10 minutes, then every 60 minutes, and when the plugin starts (logged once until frames work again)");
         Assert.Equal(31.5f, controller.GetTemperature(0));
 
         clock.Advance(TimeSpan.FromMinutes(9));
         Assert.False(TryFrame(controller, transport, clock, handoff));
 
-        // One that fails again stops them for an hour, and is not logged again.
+        // One that fails again stops them for an hour. Where it broke off is logged, but not again that they stop.
         clock.Advance(TimeSpan.FromMinutes(1));
         AnswerStatus(controller, transport, clock);
         for (int hour = 0; hour < 3; hour++) {
@@ -903,8 +903,34 @@ public class Galahad2ControllerTests {
         }
 
         Assert.Equal(1, HeldLines(logger));
-        Assert.Single(logger.Faults, m => m.StartsWith("G0: packet", StringComparison.Ordinal));
-        Assert.Equal(2, logger.Faults.Count);
+        Assert.Equal(4, logger.Faults.Count(m => m.StartsWith("G0: packet", StringComparison.Ordinal))); // the first, and each try
+        Assert.Equal(5, logger.Faults.Count);
+    }
+
+    // The status request behind a frame is part of it: until that has gone through, the frame is not said to
+    // have been sent again.
+    [Fact]
+    public void AFrameWhoseStatusRequestFails_IsNotSaidToBeSentAgain() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.FailWrite = report => report[0] == 0x03;
+        Assert.True(TryFrame(controller, transport, clock, handoff));
+
+        byte before = 0;
+        transport.FailWrite = report => {
+            bool behindAFrame = before == 0x03 && report[1] == 0x81;
+            before = report[0];
+            return behindAFrame;
+        };
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("are sent again", StringComparison.Ordinal));
+
+        transport.FailWrite = null;
+        transport.Answer = _ => FrameAnswer;
+        AnswerStatus(controller, transport, clock);
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Single(logger.Messages, m => m.Contains("are sent again", StringComparison.Ordinal));
     }
 
     // While frames are stopped, one offered wakes nobody, as with a cooler that does not answer.
