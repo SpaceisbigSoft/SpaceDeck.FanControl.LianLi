@@ -20,7 +20,8 @@ namespace FanControl.LianLi.SpaceDeck;
 /// pipe. Every message is checked (<see cref="SpaceDeckScreenDecoder"/>) and rationed - a burst of 60,
 /// then 30 a second on average - and one that breaks a rule drops the connection; one for a device
 /// without a screen is ignored. Each kind of failure is logged once for the life of the client, so a
-/// collector that keeps misbehaving costs a line, not one per try. The only bytes from the pipe that
+/// collector that keeps misbehaving costs a line, not one per try. A message that has begun must arrive
+/// whole within <see cref="MessageTimeoutMilliseconds"/>, or the connection is dropped. The only bytes from the pipe that
 /// reach a cooler are a JPEG's, which the plugin wraps in packets of its own. <see cref="Step"/> does
 /// one unit of work on the injected clock and says how long to wait for the next; the thread only
 /// loops on it, so a test drives it without the thread.
@@ -78,6 +79,14 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
     private int _retryGap = SpaceDeckPublisher.FirstRetryMilliseconds;
     private long _tokens;
     private long _tokensAt;
+
+    /// <summary>
+    /// How long a message may take to arrive once its first bytes have; between messages the collector may
+    /// be quiet for as long as it likes. As long as a frame may wait to be sent
+    /// (<see cref="CoolerHandoff"/>), since one that took longer would be shown too late anyway.
+    /// Settable so a test can see it pass without waiting it out.
+    /// </summary>
+    internal int MessageTimeoutMilliseconds { get; set; } = 5000;
 
     /// <summary>
     /// Create a client that hands the frames for each hardware id in <paramref name="screens"/> to its
@@ -238,15 +247,39 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
         return connection;
     }
 
-    // One message: the header, then the id and the payload's length, then the payload. The message is
-    // rationed once its header is in, by the time it arrived.
+    // One message. Its first bytes are waited for as long as it takes; from then on a timer closes the
+    // connection, which ends a read that waits, when the rest does not come in time.
     private void ReadMessage(INamedPipeReader connection) {
-        byte[] header = ReadExactly(connection, SpaceDeckScreenDecoder.HeaderLength);
+        var header = new byte[SpaceDeckScreenDecoder.HeaderLength];
+        int read = ReadSome(connection, header, 0);
+        bool late = false;
+        using var timer = new Timer(
+            _ => {
+                Volatile.Write(ref late, true);
+                connection.Dispose();
+            },
+            null,
+            MessageTimeoutMilliseconds,
+            Timeout.Infinite);
+        try {
+            ReadRest(connection, header, read);
+        } catch (Exception ex) when (Volatile.Read(ref late)) {
+            throw new TimeoutException(string.Format(
+                CultureInfo.InvariantCulture, "a message did not arrive whole within {0} ms, so the connection was dropped", MessageTimeoutMilliseconds), ex);
+        }
+    }
+
+    // The rest of a message: of the header, then the id and the payload's length, then the payload. The
+    // message is rationed once its header is in, by the time it arrived.
+    private void ReadRest(INamedPipeReader connection, byte[] header, int read) {
+        ReadExactly(connection, header, read);
         Ration();
         int idLength = SpaceDeckScreenDecoder.ReadHeader(header);
-        byte[] idAndLength = ReadExactly(connection, idLength + SpaceDeckScreenDecoder.PayloadLengthLength);
+        var idAndLength = new byte[idLength + SpaceDeckScreenDecoder.PayloadLengthLength];
+        ReadExactly(connection, idAndLength, 0);
         string id = SpaceDeckScreenDecoder.ReadId(idAndLength);
-        byte[] payload = ReadExactly(connection, SpaceDeckScreenDecoder.ReadPayloadLength(idAndLength));
+        var payload = new byte[SpaceDeckScreenDecoder.ReadPayloadLength(idAndLength)];
+        ReadExactly(connection, payload, 0);
         SpaceDeckScreenDecoder.CheckJpeg(payload);
 
         // A valid message ends a run of failures, so the next one is tried again after a second.
@@ -271,19 +304,16 @@ internal sealed class SpaceDeckScreenClient : IDisposable {
         _tokens -= TokenScale;
     }
 
-    private static byte[] ReadExactly(INamedPipeReader connection, int count) {
-        var buffer = new byte[count];
-        int read = 0;
-        while (read < count) {
-            int got = connection.Read(buffer, read, count - read);
-            if (got <= 0) {
-                throw new EndOfStreamException("the collector closed its screen pipe");
-            }
-
-            read += got;
+    // Fill buffer from the read bytes it holds already.
+    private static void ReadExactly(INamedPipeReader connection, byte[] buffer, int read) {
+        while (read < buffer.Length) {
+            read += ReadSome(connection, buffer, read);
         }
+    }
 
-        return buffer;
+    private static int ReadSome(INamedPipeReader connection, byte[] buffer, int offset) {
+        int got = connection.Read(buffer, offset, buffer.Length - offset);
+        return got > 0 ? got : throw new EndOfStreamException("the collector closed its screen pipe");
     }
 
     // Each kind of failure is logged the first time; the next try waits a gap that doubles up to the longest.

@@ -88,6 +88,50 @@ public class SpaceDeckScreenClientTests {
         Assert.Single(_pipe.ReadAttempts);
     }
 
+    // A collector that stalls in the middle of a message leaves the pipe open: the connection is dropped, so
+    // the screen is not left without frames for as long as the stall lasts.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(200)]
+    public void AMessageThatStopsHalfway_DropsTheConnection(int arrived) {
+        byte[] message = ScreenMessage.Build("LianLi/0", ScreenMessage.Jpeg(3000));
+        _pipe.ConfigureReader = reader => {
+            reader.Send(message.Take(arrived).ToArray());
+            reader.BlockWhenEmpty = true;
+        };
+        using SpaceDeckScreenClient client = NewClient();
+        client.MessageTimeoutMilliseconds = 50;
+
+        Assert.Equal(1000, client.Step());
+
+        Assert.True(Assert.Single(_pipe.Readers).Disposed);
+        Assert.Null(_cooler.TakeFrame());
+        Assert.Equal(new[] { Connected, NotReading("a message did not arrive whole within 50 ms, so the connection was dropped") }, _log.Messages);
+    }
+
+    // Between messages the collector may be quiet for as long as it likes.
+    [Fact]
+    public void AQuietCollector_IsWaitedFor_LongerThanAMessageMayTake() {
+        byte[] jpeg = ScreenMessage.Jpeg(100);
+        _pipe.ConfigureReader = reader => {
+            bool first = true;
+            reader.OnRead = () => {
+                if (first) {
+                    first = false;
+                    Thread.Sleep(300);
+                }
+            };
+            reader.Send(ScreenMessage.Build("LianLi/0", jpeg));
+        };
+        using SpaceDeckScreenClient client = NewClient();
+        client.MessageTimeoutMilliseconds = 200;
+
+        Assert.Equal(0, client.Step());
+
+        Assert.Equal(jpeg, _cooler.TakeFrame());
+        Assert.False(Assert.Single(_pipe.Readers).Disposed);
+    }
+
     [Fact]
     public void AFrameForADeviceWithoutAScreen_IsIgnored_AndLoggedOnce() {
         Script(

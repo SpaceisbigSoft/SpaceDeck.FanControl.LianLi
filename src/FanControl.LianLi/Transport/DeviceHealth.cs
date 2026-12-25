@@ -11,7 +11,10 @@ internal enum DeviceHealth {
     /// </summary>
     Recovering,
 
-    /// <summary>Windows lists it and opens it, but it has answered nothing for a while.</summary>
+    /// <summary>
+    /// Windows lists it, but for a while it has answered nothing, or could not be opened at all;
+    /// <see cref="DeviceFaultReason"/> says which.
+    /// </summary>
     NotAnswering,
 
     /// <summary>Windows has no such device: it is unplugged, or has no power.</summary>

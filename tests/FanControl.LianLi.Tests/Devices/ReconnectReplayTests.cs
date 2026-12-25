@@ -141,6 +141,28 @@ public sealed class ReconnectReplayTests {
         Assert.True(replay.IsOwed);
     }
 
+    // The device never went away, so no reconnect names the debt: each call owes the replay afresh and at once.
+    [Fact]
+    public void OwingAgain_RunsTheReplayEachTime_WithoutAReconnect() {
+        int runs = 0;
+        var replay = new ReconnectReplay(_clock);
+        replay.Register(() => {
+            runs++;
+            return true;
+        });
+
+        replay.OweAgain();
+        Assert.True(replay.IsOwed);
+        replay.Apply();
+        replay.Apply();
+        Assert.Equal(1, runs);
+
+        replay.OweAgain();
+        replay.Apply();
+        Assert.Equal(2, runs);
+        Assert.False(replay.IsOwed);
+    }
+
     [Fact]
     public void RejectsMissingParts() {
         Assert.Throws<ArgumentNullException>(() => new ReconnectReplay(null!));

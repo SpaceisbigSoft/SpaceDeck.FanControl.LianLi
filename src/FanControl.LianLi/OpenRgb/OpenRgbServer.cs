@@ -52,7 +52,7 @@ internal sealed class OpenRgbServer : IDisposable {
     /// </summary>
     public const int AcceptRetryMilliseconds = 250;
 
-    // How long Dispose waits for the threads; closing their sockets ends what they wait on.
+    // How long Dispose waits for all the threads together; closing their sockets ends what they wait on.
     private const int StopTimeoutMilliseconds = 1000;
 
     private readonly IReadOnlyList<OpenRgbRing> _rings;
@@ -186,12 +186,22 @@ internal sealed class OpenRgbServer : IDisposable {
             threads = _clientThreads.ToArray();
         }
 
-        bool stopped = !_started || _thread.Join(StopTimeoutMilliseconds);
-        foreach (Thread thread in threads) {
-            stopped &= thread.Join(StopTimeoutMilliseconds);
-        }
+        // They are waited for on a thread of its own, so one bounded wait covers them all: FanControl
+        // waits for this, and four stuck clients must not cost it a wait each.
+        var joiner = new Thread(() => {
+            if (_started) {
+                _thread.Join();
+            }
 
-        if (!stopped) {
+            foreach (Thread thread in threads) {
+                thread.Join();
+            }
+        }) {
+            IsBackground = true,
+            Name = "LianLiOpenRgbStop",
+        };
+        joiner.Start();
+        if (!joiner.Join(StopTimeoutMilliseconds)) {
             _log.Write("OpenRGB: a thread of the SDK server was still running at Close; it stops when its socket call returns");
         }
 
@@ -288,8 +298,8 @@ internal sealed class OpenRgbServer : IDisposable {
             _clients.Add(connection);
             var thread = new Thread(() => Serve(connection)) { IsBackground = true, Name = "LianLiOpenRgbClient" };
             _ = _clientThreads.RemoveAll(t => !t.IsAlive);
-            _clientThreads.Add(thread);
             thread.Start();
+            _clientThreads.Add(thread); // only once started: Dispose joins every thread in the list
         }
     }
 

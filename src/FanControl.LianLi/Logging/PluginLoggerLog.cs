@@ -25,14 +25,22 @@ internal sealed class PluginLoggerLog : ILog {
     private readonly Queue<string> _queued = new Queue<string>();
     private readonly IPluginLogger? _logger;
     private readonly ILog _failures;
+    private readonly Action<ThreadStart> _start;
     private bool _handingOn;
     private int _dropped;
     private bool _failing;
+    private bool _startFailureLogged;
 
     /// <summary>Hand lines on to <paramref name="logger"/>, telling <paramref name="failures"/> when it refuses them.</summary>
-    public PluginLoggerLog(IPluginLogger? logger, ILog failures) {
+    public PluginLoggerLog(IPluginLogger? logger, ILog failures)
+        : this(logger, failures, handOn => new Thread(handOn) { IsBackground = true, Name = "LianLiHostLog" }.Start()) {
+    }
+
+    /// <summary>As the other, with the thread that hands lines on started by <paramref name="start"/>; a test has it refuse.</summary>
+    internal PluginLoggerLog(IPluginLogger? logger, ILog failures, Action<ThreadStart> start) {
         _logger = logger;
         _failures = failures ?? throw new ArgumentNullException(nameof(failures));
+        _start = start;
     }
 
     public void Write(string message) {
@@ -54,7 +62,23 @@ internal sealed class PluginLoggerLog : ILog {
             _handingOn = true;
         }
 
-        new Thread(HandOn) { IsBackground = true, Name = "LianLiHostLog" }.Start();
+        try {
+            _start(HandOn);
+        }
+#pragma warning disable CA1031 // logging must never throw: a process that cannot have another thread just now keeps the lines queued
+        catch (Exception ex) {
+#pragma warning restore CA1031
+            bool first;
+            lock (_queued) {
+                _handingOn = false; // the next line tries again
+                first = !_startFailureLogged;
+                _startFailureLogged = true;
+            }
+
+            if (first) {
+                _failures.Write("no thread could be started to pass lines to FanControl's log (" + ex.GetType().Name + ": " + ex.Message + "); they wait for the next line, and the plugin's own log has them (logged once)");
+            }
+        }
     }
 
     /// <summary>The host's log has one file, so a fault's line goes where every other does.</summary>

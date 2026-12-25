@@ -70,6 +70,32 @@ public sealed class PluginLoggerLogTests {
         Assert.True(SpinWait.SpinUntil(() => host.Calls == 4, TestWait.Eventually));
     }
 
+    // A process that can have no more threads must not see the failure come out of a log call, and the
+    // lines go once a thread can be had.
+    [Fact]
+    public void AThreadThatCannotBeStarted_CostsNoLine_AndIsToldOnce() {
+        var host = new FakePluginLogger();
+        var file = new FakeLogger();
+        int refusals = 2;
+        var log = new PluginLoggerLog(host, file, handOn => {
+            if (refusals-- > 0) {
+                throw new InvalidOperationException("no thread");
+            }
+
+            handOn();
+        });
+
+        log.Write("first");
+        log.Write("second");
+        Assert.Empty(host.Messages);
+        log.Write("third");
+
+        Assert.Equal(new[] { "first", "second", "third" }, host.Messages);
+        Assert.Equal(
+            "no thread could be started to pass lines to FanControl's log (InvalidOperationException: no thread); they wait for the next line, and the plugin's own log has them (logged once)",
+            Assert.Single(file.Messages));
+    }
+
     [Fact]
     public void RejectsAMissingFailureLog()
         => Assert.Throws<ArgumentNullException>(() => new PluginLoggerLog(new FakePluginLogger(), null!));

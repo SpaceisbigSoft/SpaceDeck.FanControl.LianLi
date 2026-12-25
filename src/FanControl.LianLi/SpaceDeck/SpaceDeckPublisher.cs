@@ -330,6 +330,9 @@ internal sealed class SpaceDeckPublisher : IDisposable {
             _sentCatalog = latest.Catalog.Line;
         }
 
+        // Asked again: connecting and the lines above can each have waited for a slow collector, and the
+        // values must not go out as current when they have grown old meanwhile.
+        now = _clock.NowMilliseconds;
         if (now >= _nextValuesAt) {
             IReadOnlyList<float?> values = now - latest.CapturedAt > StaleAfterMilliseconds
                 ? new float?[latest.Values.Count]

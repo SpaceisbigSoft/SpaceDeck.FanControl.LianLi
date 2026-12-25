@@ -50,8 +50,10 @@ internal sealed class RunLog {
     /// <summary>
     /// <paramref name="key"/> failed with <paramref name="failure"/>: write <paramref name="line"/> when
     /// this starts a run that is logged in full, or is a failure that run has not written yet; count it otherwise.
+    /// With <paramref name="fault"/>, the run's lines - its failures and the one that ends it - are written as
+    /// faults (<see cref="ILog.WriteFault"/>).
     /// </summary>
-    public void Failed(string key, string failure, string line) {
+    public void Failed(string key, string failure, string line, bool fault = false) {
         // An hour that is due to be summed up is closed first, as AttemptLog and the loop's log do: an
         // owner can record a failure on a tick before it sums up (one that fails in ApplyPending), and
         // the first failure after a long gap - a sleep, with no ticks - is not folded into an hour long
@@ -64,6 +66,7 @@ internal sealed class RunLog {
 
         if (!run.Failing) {
             run.Failing = true;
+            run.Fault = fault;
             run.Logged = run.Window.IsLogged();
             run.Written.Clear();
             if (!run.Logged) {
@@ -82,7 +85,7 @@ internal sealed class RunLog {
         }
 
         if (run.Written.IsNew(failure)) {
-            _log.Write(line);
+            Write(run, line);
         }
     }
 
@@ -114,8 +117,16 @@ internal sealed class RunLog {
             return false;
         }
 
-        _log.Write(line);
+        Write(run, line);
         return true;
+    }
+
+    private void Write(Run run, string line) {
+        if (run.Fault) {
+            _log.WriteFault(line);
+        } else {
+            _log.Write(line);
+        }
     }
 
     /// <summary>
@@ -220,6 +231,8 @@ internal sealed class RunLog {
         public RepeatWindow Window { get; }
 
         public bool Failing { get; set; }
+
+        public bool Fault { get; set; }
 
         public bool Logged { get; set; }
 

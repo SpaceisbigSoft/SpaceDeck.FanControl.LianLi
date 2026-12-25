@@ -1,5 +1,6 @@
 #if ENABLE_LIGHTING
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
@@ -271,6 +272,30 @@ public sealed class OpenRgbServerTests : IDisposable {
         Assert.True(SpinWait.SpinUntil(() => server.HasStopped, TimeSpan.FromSeconds(10)));
         Assert.True(_api.Listener.Disposed);
         Assert.Equal(new[] { "OpenRGB: a thread of the SDK server was still running at Close; it stops when its socket call returns" }, _log.Messages);
+    }
+
+    // FanControl waits for the stop, so clients that do not end cost it one wait together, not one each.
+    [Fact]
+    public void ClientsThatDoNotStop_AreWaitedForTogether() {
+        using var hold = new ManualResetEventSlim(false);
+        OpenRgbServer server = NewServer();
+        var clients = new List<FakeLoopbackConnection>();
+        for (int i = 0; i < OpenRgbServer.MaximumClients; i++) {
+            var client = new FakeLoopbackConnection { HoldGate = hold };
+            clients.Add(client);
+            server.Accept(client);
+            Assert.True(client.Reading.Wait(TestWait.Eventually, TestContext.Current.CancellationToken));
+        }
+
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        server.Dispose();
+        elapsed.Stop();
+        hold.Set();
+
+        Assert.InRange(elapsed.ElapsedMilliseconds, 900, 2900); // one after another they took four seconds
+        Assert.Equal(new[] { "OpenRGB: a thread of the SDK server was still running at Close; it stops when its socket call returns" }, _log.Messages);
+        Assert.All(clients, client => Assert.True(client.Disposed));
+        Assert.True(SpinWait.SpinUntil(() => server.ClientCount == 0, TestWait.Eventually));
     }
 
     // A look a client saved too soon after the last write is kept for a later one; the server's stop

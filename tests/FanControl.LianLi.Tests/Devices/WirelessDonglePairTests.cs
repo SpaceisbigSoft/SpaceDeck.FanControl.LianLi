@@ -283,6 +283,7 @@ public sealed class WirelessDonglePairTests {
         Run(1);
         Assert.Equal(
             "W0: receiver answered again after 0 reset(s) of the transmitter and 8 of the receiver for reading nothing", logger.Messages[1]);
+        Assert.Equal(logger.Messages, logger.Faults); // both ends of the fault are kept beside the log
         answers = false;
         resets.Clear();
         Run(100);

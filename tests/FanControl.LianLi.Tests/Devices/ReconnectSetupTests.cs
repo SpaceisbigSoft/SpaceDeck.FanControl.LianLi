@@ -39,6 +39,22 @@ public sealed class ReconnectSetupTests : IDisposable {
         Assert.Equal(4, setup.Pending());
     }
 
+    [Fact]
+    public void WorkOwedAgain_RunsUnderTheSameGeneration_AsOftenAsItIsAsked() {
+        ReconnectSetup setup = NewSetup();
+        int runs = 0;
+        setup.Register(() => {
+            runs++;
+            return true;
+        });
+
+        for (int asked = 1; asked <= 2; asked++) {
+            setup.OweAgain();
+            Assert.Null(setup.Pending());
+            Assert.Equal(asked, runs);
+        }
+    }
+
     // A setup write that throws before Complete leaves the reconnect pending, so the next tick goes
     // through it again, and the replay owed to the same generation is not owed twice.
     [Fact]
