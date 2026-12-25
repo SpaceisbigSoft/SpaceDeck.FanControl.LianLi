@@ -142,6 +142,15 @@ internal sealed class FakeHidApi : IHidApi {
         return Result(FlushError ?? 0, out error);
     }
 
+    /// <summary>The reports sent with <c>HidD_SetOutputReport</c>.</summary>
+    public List<byte[]> OutputReports { get; } = new List<byte[]>();
+
+    public bool SetOutputReport(SafeHandle handle, byte[] buffer, out int error) {
+        OutputReports.Add((byte[])buffer.Clone());
+        Record(string.Format(CultureInfo.InvariantCulture, "HidD_SetOutputReport {0} {1}", handle, buffer.Length));
+        return Result(TransferResults.Count > 0 ? TransferResults.Dequeue() : 0, out error);
+    }
+
     public bool SetFeature(SafeHandle handle, byte[] buffer, out int error) {
         Record(string.Format(CultureInfo.InvariantCulture, "HidD_SetFeature {0} {1}", handle, buffer.Length));
         Features.Add((byte[])buffer.Clone());

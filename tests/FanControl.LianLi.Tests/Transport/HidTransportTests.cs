@@ -424,6 +424,28 @@ public class HidTransportTests {
         Assert.Equal("WriteFile " + Stream(1) + " 64", _hid.Calls.Last());
     }
 
+    // Only the Vision LCD waits after error 31: any other device is reopened at once, as ever.
+    [Theory]
+    [InlineData(0x0416, 0x7372, false)]
+    [InlineData(0x0CF2, 0x7395, false)]
+    [InlineData(0x0416, 0x7391, true)]
+    public void Write_ThatFailsWithError31_IsFollowedByAQuiet_OnAVisionOnly(int vendorId, int productId, bool quiet) {
+        _device = new HidInterface(vendorId, productId, Path, new HidCapabilities(0xFF1B, 64, 64, 33));
+        using HidTransport transport = Open();
+        _hid.Transfers.Enqueue(new FakeHidTransfer { Error = 31 });
+        Assert.Throws<IOException>(() => transport.Write(new byte[] { 0x02 }));
+
+        if (quiet) {
+            IOException refused = Assert.Throws<IOException>(() => transport.Write(new byte[] { 0x02 }));
+            Assert.Equal("WriteFile skipped: HID handle faulted, nothing is sent for a moment.", refused.Message);
+            Assert.Single(_hid.HandlesOf("stream"));
+        } else {
+            transport.Write(new byte[] { 0x02 });
+            Assert.Equal(2, _hid.HandlesOf("stream").Count);
+            Assert.Empty(_log.Faults);
+        }
+    }
+
     [Fact]
     public void Write_ATransferThatRunsOutItsWait_IsCancelled_ThenWaitedFor_AndFaults() {
         using HidTransport transport = Open();

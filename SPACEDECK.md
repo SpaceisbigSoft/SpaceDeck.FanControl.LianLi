@@ -125,6 +125,12 @@ since it follows the motherboard's header. The plugin goes on trying the cooler,
   succeed but the status request has gone unanswered for fifteen seconds. The readings are then cleared at once, so
   no curve follows a frozen coolant temperature, and screen frames are neither taken nor allowed to wake the cooler's
   loop until it answers a read.
+- **One recovery after error 31 (an experiment).** Every hang of a Vision LCD so far began with one write that
+  failed with error 31. So after such a write both handles are closed and nothing is sent for three seconds; then the
+  first try asks for the status (0x81) with `WriteFile`, and if that brings no answer, the next one asks with
+  `HidD_SetOutputReport`, which should go over the control endpoint, and then with `WriteFile` once more. Each request and what came of it
+  is a line in `plugin-faults.log`. Then the tries go on as above. At most three an hour. Whether any of it cures a hang is not known: nothing a HID program can call resets a stuck
+  endpoint by itself, as far as Microsoft documents. No other device gets this.
 - **On the pipe.** One line for every Galahad II and HydroShift LCD in the catalog, on connecting, with the values
   after a change, and every thirty seconds; at most one a second, so with the values at most two:
 
@@ -223,7 +229,8 @@ are a JPEG's.
   old readings may stay on the screen until something else draws there or the cooler loses power. A
   frame write that fails costs only that frame (the next complete one puts the screen right) and is logged once until
   one is sent again; the duties and the status poll go on once the handle is reopened. A frame that took more than 1 s (cut, or whole
-  but slow on its last packet) stops frames for 15 s, while the last picture stays, logged once until one is sent: `G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the
+  but slow on its last packet) stops frames for 15 s, but for one picture of a single flat color (the black one the collector
+  ends with, `FlatPicture`), while the last picture stays, logged once until one is sent: `G0: a screen frame took longer than 1000 ms to write (1200 ms so far), so the
   rest of it was dropped and no frames are sent for 15 s (logged once until one is sent)`. Commands that could change the cooler for good
   (0x0F upload, 0x8E reset, 0x0D streaming, 0x0C test mode) are never sent.
 

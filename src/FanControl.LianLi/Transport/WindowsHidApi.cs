@@ -92,6 +92,9 @@ internal sealed class WindowsHidApi : IHidApi, IHidOverlappedApi {
     public bool FlushInputQueue(SafeHandle handle, out int error)
         => Report(NativeMethods.HidD_FlushQueue(handle), out error);
 
+    public bool SetOutputReport(SafeHandle handle, byte[] buffer, out int error)
+        => Report(NativeMethods.HidD_SetOutputReport(handle, buffer, buffer.Length), out error);
+
     public bool SetFeature(SafeHandle handle, byte[] buffer, out int error)
         => Report(NativeMethods.HidD_SetFeature(handle, buffer, buffer.Length), out error);
 
@@ -318,5 +321,10 @@ internal sealed class WindowsHidApi : IHidApi, IHidOverlappedApi {
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.U1)]
         public static extern bool HidD_SetFeature(SafeHandle handle, byte[] buffer, int bufferLength);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.U1)]
+        public static extern bool HidD_SetOutputReport(SafeHandle handle, byte[] buffer, int bufferLength);
     }
 }
