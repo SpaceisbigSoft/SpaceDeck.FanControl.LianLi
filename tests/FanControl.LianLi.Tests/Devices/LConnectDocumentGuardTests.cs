@@ -122,6 +122,15 @@ public sealed class LConnectDocumentGuardTests : IDisposable {
     }
 
     [Fact]
+    public void Files_StopsAtTheMostAsked() {
+        File.WriteAllText(Path.Combine(_folder, "another.0"), "x");
+        File.WriteAllText(Path.Combine(_folder, "third.0"), "x");
+
+        Assert.Equal(2, _guard.Files(_folder, "*.0", 2).Count);
+        Assert.Equal(3, _guard.Files(_folder, "*.0", 64).Count);
+    }
+
+    [Fact]
     public void Bounded_RunsTheRead_WithAGuardOverTheSameDocuments_AndRethrowsWhatItThrew() {
         JsonValue? read = null;
         _guard.Bounded("a read", documents => read = documents.ReadJson(_document));

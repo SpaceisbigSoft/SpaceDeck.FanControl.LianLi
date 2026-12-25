@@ -96,9 +96,8 @@ public sealed class PluginFileSystemTests : IDisposable {
     [Fact]
     public void IsLink_TellsALinkFromAFolder() {
         Assert.False(_files.IsLink(_directory));
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "making a symbolic link takes a right a Windows test run may not have");
         string link = Path.Combine(_directory, "link");
-        File.CreateSymbolicLink(link, _directory);
+        TempDirectory.LinkFolder(link, Path.Combine(_directory, "LianLi"));
         Assert.True(_files.IsLink(link));
     }
 

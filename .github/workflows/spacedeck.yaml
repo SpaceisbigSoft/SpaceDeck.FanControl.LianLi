@@ -29,8 +29,9 @@ permissions:
 jobs:
     test:
         runs-on: windows-latest
-        # A test that hangs fails the run instead of holding a runner for hours.
-        timeout-minutes: 20
+        # A test that hangs fails the run instead of holding a runner for hours. Both variants with
+        # coverage take several minutes each.
+        timeout-minutes: 30
         env:
             CI: 'true'
         defaults:
@@ -129,7 +130,7 @@ jobs:
                   Get-FileHash "$stage/FanControl.LianLi-SpaceDeck.dll" -Algorithm SHA256 | Format-List
 
             - name: Upload
-              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: FanControl.LianLi-SpaceDeck-v${{ steps.vars.outputs.version }}
                   path: |

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 
@@ -14,6 +15,26 @@ namespace FanControl.LianLi.Tests.Fakes;
 internal static class TempDirectory {
     private const int Attempts = 50;
     private const int PauseMilliseconds = 100;
+
+    /// <summary>
+    /// Make <paramref name="link"/> a link to the folder <paramref name="target"/>: a junction on Windows,
+    /// which takes no right a test run may lack, as a symbolic link there does.
+    /// </summary>
+    public static void LinkFolder(string link, string target) {
+        if (!OperatingSystem.IsWindows()) {
+            Directory.CreateSymbolicLink(link, target);
+            return;
+        }
+
+        using Process made = Process.Start(new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"") {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+        })!;
+        made.WaitForExit();
+        if (made.ExitCode != 0) {
+            throw new IOException("mklink /J failed with exit code " + made.ExitCode);
+        }
+    }
 
     /// <summary>Delete <paramref name="path"/> and its contents, if it is there.</summary>
     public static void Delete(string path) {
