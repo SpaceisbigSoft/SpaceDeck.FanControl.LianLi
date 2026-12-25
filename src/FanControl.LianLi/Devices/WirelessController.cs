@@ -1678,8 +1678,12 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
     private bool HasSpeed(WirelessDevice device) {
         lock (_lock) {
             // A driven device has its sensors (UpdateTargets); a FLEX chain's speed may be in the shared state.
-            return _sensorsByDevice[device.MacText].Controls.Any(control => control.Duty >= 0)
-                || _processState.ChainTarget(device.MacText) >= 0;
+            int highest = _processState.ChainTarget(device.MacText);
+            foreach (Control control in _sensorsByDevice[device.MacText].Controls) {
+                highest = Math.Max(highest, control.Duty);
+            }
+
+            return highest >= 0;
         }
     }
 
