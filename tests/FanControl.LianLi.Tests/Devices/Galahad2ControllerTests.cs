@@ -1098,7 +1098,7 @@ public class Galahad2ControllerTests {
     [InlineData(true)]
     [InlineData(false)]
     public void ABlackPicture_GetsThroughThePauseAfterASlowFrame_Once(bool answered) {
-        var (controller, transport, clock, handoff, _) = NewScreen();
+        var (controller, transport, clock, handoff, logger) = NewScreen();
         transport.Answer = _ => FrameAnswer;
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
@@ -1109,7 +1109,7 @@ public class Galahad2ControllerTests {
         transport.OnWrite = null;
         transport.Clear();
         if (!answered) {
-            transport.Answer = null;
+            transport.Answer = _ => null;
         }
 
         clock.Advance(TimeSpan.FromSeconds(2));
@@ -1121,6 +1121,7 @@ public class Galahad2ControllerTests {
         handoff.OfferFrame(black);
         controller.ApplyPending();
         Assert.Equal(Galahad2ScreenEncoder.EncodeJpeg(black).Count, FramePackets(transport).Count);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("sent again", StringComparison.Ordinal)); // they are not, yet
 
         transport.Clear();
         clock.Advance(TimeSpan.FromSeconds(5));
@@ -1134,6 +1135,7 @@ public class Galahad2ControllerTests {
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
         Assert.Single(FramePackets(transport));
+        Assert.Single(logger.Messages, m => m.Contains("sent again", StringComparison.Ordinal));
     }
 
     // The limit is checked before each packet, so a frame that runs over on its last packet (or its
