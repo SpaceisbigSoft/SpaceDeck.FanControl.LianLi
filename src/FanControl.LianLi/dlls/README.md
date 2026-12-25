@@ -24,6 +24,14 @@ plugin loading.
   the failure escapes plugin loading and takes FanControl's other sensor sources
   down with it. That is why the minimum is stated at the top of the README.
 
+## Permission
+
+FanControl is closed source, and no licence or written permission that covers
+this file is on record here. Upstream has carried it in its public repository
+since its first commit, for building only. If
+FanControl's author objects, remove it and have the build take it from an
+installed FanControl instead.
+
 ## Refreshing
 
 To update the reference, copy `FanControl.Plugins.dll` and

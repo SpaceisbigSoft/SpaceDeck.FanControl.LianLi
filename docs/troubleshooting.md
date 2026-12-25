@@ -48,6 +48,14 @@ These lines in the log show a TL hub or a GALAHAD II cooler not answering the pl
 
 Another program talking to the same controller is the usual cause of the first two.
 
+## The cooler's screen freezes, or the cooler stops answering
+
+The USB side of a GALAHAD II LCD can hang: the picture stays, the coolant temperature goes away, and the log says `the cooler is not answering`. The pump keeps running. To get it back, unplug and replug the cooler's USB cable, or disable and enable the device in Device Manager. If it happens more than once, check the wiring first, which is Lian Li's own advice for a frozen screen:
+
+- Plug the cooler's USB cable directly into a USB 2.0 header on the motherboard, not into a USB hub or a splitter.
+- Reseat the plug at the pump head as well as the one on the motherboard.
+- Give the L-Wireless dongles ports of their own on the back of the PC, away from the cooler's header.
+
 ## Lighting resets to the factory rainbow on every boot
 
 You are on the ARGB build with a controller that does not keep its lighting in its own memory (the UNI FAN SL-Infinity 120 V1, for one). The ARGB build hands the lighting to the motherboard's ARGB header every time the plugin starts, and on those controllers that wipes the lighting. Switch to the Standard build, which never touches lighting, or to the Lighting build, which re-applies your saved L-Connect look.

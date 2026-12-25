@@ -11,7 +11,8 @@ general fix back upstream.
 - `main` mirrors upstream's `main`. Nothing of ours is committed to it.
 - `upstream-pr/*`: one small fix each, started from upstream's `main`, offered upstream as a pull request.
 - `spacedeck`: what SpaceDeck ships, upstream plus SpaceDeck's changes. Each upstream release tag is merged in
-  (merged, not rebased, so released builds stay reachable). Merged so far: v1.1.47 (2026-11-30), which carries
+  (merged, not rebased, so released builds stay reachable). Merged so far: v1.1.50 (2026-12-24: numbering that
+  survives months off, hourly limits on what a failing device logs, the original Uni Hub), and v1.1.47 (2026-11-30), which carries
   upstream's own fix for the LCD coolers' single HID interface and coolant temperature (148248f, from our upstream
   pull request #47) in place of this fork's earlier commits for the same thing.
 
@@ -28,6 +29,10 @@ general fix back upstream.
   `WindowsLoopbackListenerApi`). `AGENTS.md` and `.claude/rules/dotnet-architecture.md` describe where they sit.
 
 ## The Galahad II LCD's pump follows the motherboard header
+
+The hand-over was tested on `0x7395` only. `0x7391`, the other id of the same cooler, gets the same command
+**untested**: if it does not know the command, its pump should run at full speed (below); look at the pump's speed once
+after installing.
 
 On a Galahad II Vision LCD (`0x0416:0x7391` and `0x7395`) this build hands the pump to the motherboard's PWM
 header instead of driving it over USB. It sends the cooler's set-pump command with the source byte at "follow the
@@ -49,6 +54,9 @@ What to set:
   a curve bound to it no longer drives anything and can be deleted.
 - In the BIOS, leave that header on a safe value (a fixed high duty, or a curve that reaches full speed well before
   the CPU's limit). It is what the pump follows when FanControl is not running.
+- Put the radiator fans on a FanControl **mix** curve that takes the higher of the coolant's and the CPU's
+  temperature. When the cooler stops answering, its coolant temperature goes away and FanControl lets go of every
+  control that follows it alone, so those fans stay at whatever speed they had.
 - If the pump ever runs too slow, set the motherboard Pump Fan header to 100% (in FanControl, or in the BIOS).
 
 ## Readings into SpaceDeck
@@ -132,8 +140,10 @@ since it follows the motherboard's header. The plugin goes on trying the cooler,
   after an hour and then hourly, and one line when it is back. The lines that say it stopped and that it is back are
   also kept in `plugin-faults.log` beside `plugin.log` (256 KB, and one previous file), which the ordinary log's
   rotation does not reach.
+- **How it is plugged in matters.** See "The cooler's screen freezes" in `docs/troubleshooting.md`.
 - **The wireless dongles** are tried the same way. Unlike a cooler they do get reset, as L-Connect does it: a
-  dongle that failed five writes in a row (or read nothing five times) is reset through the other one. Only tries of
+  dongle that failed five writes in a row (or read nothing five times, whatever the other one answers) is reset
+  through the other one. Only tries of
   the dongle itself count (a transfer, or a reopen that failed), not the transfers refused between two tries, so a
   dongle with a passing fault is not reset. A dead one is reset after about thirty-five seconds, and is then tried
   again within five. Each reset is a line in the log, so a dongle that stays dead costs about one a minute.
@@ -211,6 +221,11 @@ the `WindowsNamedPipeApi` adapter's, behind `INamedPipeApi.TryConnectForReading`
 This build (the Lighting variant) also serves the Galahad II Vision LCD's screen ring - the twelve LEDs round the
 screen - to [OpenRGB](https://openrgb.org) through OpenRGB's own SDK network protocol, so OpenRGB can set it beside
 everything else it drives. The plugin stays the only program that opens the cooler.
+
+**When it runs.** The server starts by itself whenever a Galahad II Vision LCD is registered and there is no switch for
+it yet. It listens on this PC only (`127.0.0.1`, port 6743), takes colours for the ring and nothing else, sends out
+nothing but the ring's description, and cannot reach a fan, the pump or the screen. Any program on this PC may connect,
+four at once at most, so four idle ones can keep OpenRGB out until they leave.
 
 **Connecting OpenRGB.** In OpenRGB, open **Settings → SDK Client**, add the server `127.0.0.1` port `6743`, and
 connect. The cooler appears as a device named `Lian Li GA II LCD` (type Cooler) with one zone, `Screen ring`, of 12
@@ -293,8 +308,9 @@ file, the licence and the third-party notices. It never publishes a release.
 FanControl must be installed in a folder only administrators can write to, such as
 `C:\Program Files (x86)\FanControl`. FanControl's service runs every plugin as SYSTEM, so a Plugins folder a standard
 user can write to lets that user run code as SYSTEM, by dropping a DLL there. The plugin checks the Plugins folder's
-permissions once per start; when anyone but SYSTEM, Administrators and TrustedInstaller can change it, it logs a
-warning and renames and deletes nothing there (see `docs/deployment.md`).
+permissions once per start; when anyone but SYSTEM, Administrators and TrustedInstaller owns it or can change it, or it
+is a link, it logs a warning and renames and deletes nothing there (see `docs/deployment.md`). The same goes for a file
+in a subfolder of which that is true.
 
 1. Close FanControl.
 2. Move any other copy of the plugin (for example `Plugins\FanControl.LianLi.Lighting.dll`) **out of FanControl's

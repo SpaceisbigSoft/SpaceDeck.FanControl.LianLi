@@ -11,7 +11,8 @@ namespace FanControl.LianLi.Devices;
 /// cooler has no thermal failsafe of its own (measured on the Trinity, issue #30), so if FanControl
 /// or the plugin stops, a USB-driven pump holds its last duty however hot the CPU gets. A pump that
 /// follows the header keeps following the board, and the BIOS curve on that header, whatever happens
-/// to FanControl. The Galahad II Vision LCD (0x7391, 0x7395) is handed over; every other cooler,
+/// to FanControl. The Galahad II Vision LCD (0x7391, 0x7395) is handed over - confirmed on 0x7395 only; 0x7391 is
+/// untested, and the 100% duty in the command is what it runs at if it ignores the source - every other cooler,
 /// the Trinity included, keeps the pump control and the plugin's duty floor. Pure, so the rule is
 /// testable on its own.
 /// </summary>
