@@ -547,6 +547,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesSinceStart,
             PluginVersion.Of(typeof(Galahad2Controller).Assembly));
 
+    // Every failure starts the count again, logged or not.
+    private void CountFramesFromHere() {
+        _framesSinceFailure = 0;
+        _packetsSinceFailure = 0;
+    }
+
     private string DescribeLastFrame() {
         if (_lastFrameBytes == 0) {
             return "none";
@@ -683,8 +689,6 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                     Milliseconds(previousEndedUtc, now),
                     Milliseconds(_lastAnswerUtc, _lastFrameEndedUtc),
                     DescribeFramesSoFar()));
-                _framesSinceFailure = 0;
-                _packetsSinceFailure = 0;
                 _log.Write(string.Format(
                     CultureInfo.InvariantCulture,
                     "G{0}: a screen frame could not be sent, so it was dropped (logged once until one is sent): {1}",
@@ -692,6 +696,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                     ex.Message));
             }
 
+            CountFramesFromHere();
             return;
         }
 
@@ -802,6 +807,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                     DescribeFramesSoFar()));
             }
 
+            CountFramesFromHere();
             return;
         }
 
@@ -850,6 +856,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         _lastFrameEndedUtc = _clock.UtcNow;
         _framesPausedUtc = _lastFrameEndedUtc;
         _framesPause = SlowFramePause;
+
+        // No frames go out in the pause, so it is no healthy spell (ForgetFrameFaults).
+        _frameTrialUtc = _lastFrameEndedUtc + SlowFramePause;
         if (!_framesFailing) {
             _framesFailing = true;
             _log.Write(string.Format(

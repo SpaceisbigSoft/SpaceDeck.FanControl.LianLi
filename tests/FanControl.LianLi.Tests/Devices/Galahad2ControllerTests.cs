@@ -969,6 +969,27 @@ public class Galahad2ControllerTests {
         Assert.Equal(0, HeldLines(logger));
     }
 
+    // A slow frame's pause is longer than the healthy spell, but nothing goes out in it.
+    [Fact]
+    public void ThePauseAfterASlowFrame_IsNoHealthySpell() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        FailFramesUntilHeld(controller, transport, clock, handoff);
+        transport.FailWrite = null;
+        clock.Advance(Galahad2Controller.FirstFrameHold);
+        AnswerStatus(controller, transport, clock);
+
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x03 ? 1200 : 0));
+        Assert.True(TryFrame(controller, transport, clock, handoff));
+        transport.OnWrite = null;
+        clock.Advance(Galahad2Controller.SlowFramePause);
+        Assert.True(TryFrame(controller, transport, clock, handoff));
+        Assert.DoesNotContain(logger.Faults, m => m.StartsWith("G0: screen frames work again", StringComparison.Ordinal));
+
+        clock.Advance(Galahad2Controller.FramesHealthyAfter);
+        Assert.True(TryFrame(controller, transport, clock, handoff));
+        Assert.Single(logger.Faults, m => m.StartsWith("G0: screen frames work again", StringComparison.Ordinal));
+    }
+
     // A cooler that has hung answers no status: its frames are not counted, and none goes out until it does.
     [Fact]
     public void AfterAFrameThatFailed_NoneIsSentUntilTheStatusIsAnswered() {
@@ -1346,6 +1367,9 @@ public class Galahad2ControllerTests {
         }
 
         Assert.Equal(4, FramePackets(transport).Count);
+
+        // Two since the failure before, though that one was not logged: the good frame and this one.
+        Assert.EndsWith(FramesSoFar(2, 2, 4), logger.Faults[^1]);
 
         // Each cost the handle, so it counts as the frame's: the third stops frames.
         AnswerStatus(controller, transport, clock);
