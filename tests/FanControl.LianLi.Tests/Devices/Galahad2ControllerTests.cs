@@ -1109,7 +1109,7 @@ public class Galahad2ControllerTests {
         transport.OnWrite = null;
         transport.Clear();
         if (!answered) {
-            transport.Answer = null;
+            transport.Answer = _ => null;
         }
 
         clock.Advance(TimeSpan.FromSeconds(2));
