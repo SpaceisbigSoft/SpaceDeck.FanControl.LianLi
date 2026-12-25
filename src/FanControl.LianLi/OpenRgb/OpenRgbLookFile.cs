@@ -83,7 +83,9 @@ internal sealed class OpenRgbLookFile {
 
         lock (_gate) {
             WriteKept(log);
-            return Remember(Read(log));
+            IReadOnlyDictionary<string, Galahad2RingLook> looks = Read(log, paced: false);
+            _ = Remember(looks);
+            return looks;
         }
     }
 
@@ -199,7 +201,7 @@ internal sealed class OpenRgbLookFile {
     }
 
     // Caller holds _gate. The looks as this keeps them, reading the file the first time.
-    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _unread || _looks is null ? Remember(Read(log)) : _looks;
+    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _unread || _looks is null ? Remember(Read(log, paced: true)) : _looks;
 
     // Caller holds _gate. What was read is what the file holds now.
     private SortedDictionary<string, Galahad2RingLook> Remember(IReadOnlyDictionary<string, Galahad2RingLook> read) {
@@ -311,7 +313,7 @@ internal sealed class OpenRgbLookFile {
     }
 
     // Caller holds _gate.
-    private IReadOnlyDictionary<string, Galahad2RingLook> Read(ILog log) {
+    private IReadOnlyDictionary<string, Galahad2RingLook> Read(ILog log, bool paced) {
         _unread = false;
         try {
             if (!File.Exists(_path)) {
@@ -326,7 +328,15 @@ internal sealed class OpenRgbLookFile {
         } catch (Exception ex) when (ex is FormatException || ex is IOException || ex is UnauthorizedAccessException) {
             // A file that is not one of ours is replaced by the next save; one held for now is not.
             _unread = !(ex is FormatException);
-            log.Write("OpenRGB: no saved screen ring look read from " + _path + " (" + ex.Message + "); L-Connect's look is replayed instead");
+            string line = "OpenRGB: no saved screen ring look read from " + _path + " (" + ex.Message + "); L-Connect's look is replayed instead";
+
+            // A save any program can ask for, as often as it likes, reads again until it succeeds.
+            if (paced) {
+                Note(log, line);
+            } else {
+                log.Write(line);
+            }
+
             return new Dictionary<string, Galahad2RingLook>();
         }
     }
