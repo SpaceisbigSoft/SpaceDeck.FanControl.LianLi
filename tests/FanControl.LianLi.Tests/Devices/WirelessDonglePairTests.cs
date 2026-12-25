@@ -249,28 +249,66 @@ public sealed class WirelessDonglePairTests {
     }
 
     // A receiver that has failed beside a transmitter that answers: every answer starts the shared count
-    // again, so the receiver's own count is what resets it. The run ends when the receiver answers.
+    // again, so the receiver's own count is what resets it - through the transmitter that carries the fan
+    // speeds, so one that does not help is not repeated every five seconds. The run ends when it answers.
     [Fact]
-    public void AReceiverThatReadsNothing_IsReset_ThoughTheTransmitterAnswers() {
+    public void AReceiverThatReadsNothing_IsReset_ThoughTheTransmitterAnswers_LessAndLessOften() {
         var logger = new FakeLogger();
+        var clock = new FakeClock();
         bool answers = false;
         var transmitter = new FakeWirelessDongle { Responder = _ => new byte[] { 0x11 } };
         var receiver = new FakeWirelessDongle { Responder = _ => answers ? new byte[] { 0x10 } : null };
-        using var pair = new WirelessDonglePair(transmitter, receiver, 0, logger);
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, new RunLog("W0", logger, clock), clock);
+        var resets = new List<int>();
+        void Run(int seconds) {
+            for (int second = 1; second <= seconds; second++) {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                int before = transmitter.Writes.Count(IsReset);
+                pair.ReadTransmitter(64);
+                pair.ReadReceiver(64);
+                if (transmitter.Writes.Count(IsReset) > before) {
+                    resets.Add(second);
+                }
+            }
+        }
 
-        for (int cycle = 0; cycle < 12; cycle++) {
+        Run(3600);
+        Assert.Equal(new[] { 5, 65, 365, 965, 1565, 2165, 2765, 3365 }, resets);
+        Assert.Empty(receiver.Writes);
+        Assert.Equal(
+            "W0: receiver read nothing 5 times in a row while the transmitter answers; reset it through the transmitter", Assert.Single(logger.Messages));
+
+        // Once it has answered, a new failure is met as the first was.
+        answers = true;
+        Run(1);
+        Assert.Equal(
+            "W0: receiver answered again after 0 reset(s) of the transmitter and 8 of the receiver for reading nothing", logger.Messages[1]);
+        answers = false;
+        resets.Clear();
+        Run(100);
+        Assert.Equal(new[] { 5, 65 }, resets);
+    }
+
+    // A refused reset is still due for the dongle it was meant for, and for that one only.
+    [Fact]
+    public void ARefusedResetOfTheReceiver_StaysTheReceivers() {
+        var transmitter = new FakeWirelessDongle { Responder = _ => new byte[] { 0x11 }, RefuseWrites = true };
+        var receiver = new FakeWirelessDongle();
+        using var pair = new WirelessDonglePair(transmitter, receiver, 0, new FakeLogger());
+        for (int cycle = 0; cycle < 5; cycle++) {
             pair.ReadTransmitter(64);
             pair.ReadReceiver(64);
         }
 
-        Assert.Equal(2, transmitter.Writes.Count(IsReset));
-        Assert.Equal(
-            "W0: receiver read nothing 5 times in a row while the transmitter answers; reset it through the transmitter", Assert.Single(logger.Messages));
+        // One empty read of the transmitter does not make it the one to reset.
+        transmitter.Responder = _ => null;
+        pair.ReadTransmitter(64);
+        Assert.Empty(receiver.Writes);
 
-        answers = true;
+        transmitter.RefuseWrites = false;
         pair.ReadReceiver(64);
-        Assert.Equal(
-            "W0: receiver answered again after 0 reset(s) of the transmitter and 2 of the receiver for reading nothing", logger.Messages[1]);
+        Assert.True(IsReset(Assert.Single(transmitter.Writes)));
+        Assert.Empty(receiver.Writes);
     }
 
     // A transfer the transport refuses between two reopens tried nothing on the dongle: it is neither

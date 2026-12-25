@@ -28,7 +28,9 @@ namespace FanControl.LianLi.Devices;
 /// and coming back writes its first three runs in an hour in full and the controller sums up the rest
 /// (operational-awareness.md, "Log Volume"). One thing is counted beside L-Connect's: each dongle's own
 /// empty reads in a row, since the shared count starts again at every answer of the healthy one and so
-/// would never reach five for a receiver that has failed beside a working transmitter.
+/// would never reach five for a receiver that has failed beside a working transmitter. Such a reset goes
+/// out through the dongle that carries the fan speeds, so one that does not help is repeated after a
+/// minute, after five, and then every ten minutes only, until the dongle answers.
 /// </summary>
 internal sealed class WirelessDonglePair : IDisposable {
     // WinUsb.RfSend: iSendErr >= 5 resets the dongle and starts the count again; RfRead does the
@@ -38,12 +40,16 @@ internal sealed class WirelessDonglePair : IDisposable {
     // A run's failure is fixed text, so only its first reset is written (each dongle has a RunLog key
     // for its resets for failed writes, and one for its resets for reading nothing).
     private const string ResetFailure = "reset";
+    // How long a dongle that stays silent beside one that answers is left alone after each reset.
+    private static readonly TimeSpan[] ResetGaps = { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10) };
+
     private const string RefusedFailure = "a reset waiting for the other dongle";
 
     private readonly Dongle _transmitter;
     private readonly Dongle _receiver;
     private readonly int _index;
     private readonly RunLog _runs;
+    private readonly IClock _clock;
     private bool _disposed;
 
     // WinUsb.iReadErr: static in L-Connect, so one count across both dongles.
@@ -54,18 +60,19 @@ internal sealed class WirelessDonglePair : IDisposable {
     /// system clock; <see cref="Dispose"/> releases both.
     /// </summary>
     public WirelessDonglePair(IDeviceTransport transmitter, IDeviceTransport receiver, int index, ILog log)
-        : this(transmitter, receiver, index, new RunLog("W" + index.ToString(CultureInfo.InvariantCulture), log ?? throw new ArgumentNullException(nameof(log)), new SystemClock())) {
+        : this(transmitter, receiver, index, new RunLog("W" + index.ToString(CultureInfo.InvariantCulture), log ?? throw new ArgumentNullException(nameof(log)), new SystemClock()), new SystemClock()) {
     }
 
     /// <summary>
     /// Own both dongles of controller <paramref name="index"/>, logging the runs of resets in
-    /// <paramref name="runs"/>, the controller's; <see cref="Dispose"/> releases both.
+    /// <paramref name="runs"/>, the controller's, and spacing the repeated ones by <paramref name="clock"/>; <see cref="Dispose"/> releases both.
     /// </summary>
-    public WirelessDonglePair(IDeviceTransport transmitter, IDeviceTransport receiver, int index, RunLog runs) {
+    public WirelessDonglePair(IDeviceTransport transmitter, IDeviceTransport receiver, int index, RunLog runs, IClock clock) {
         _transmitter = new Dongle(transmitter ?? throw new ArgumentNullException(nameof(transmitter)), "transmitter");
         _receiver = new Dongle(receiver ?? throw new ArgumentNullException(nameof(receiver)), "receiver");
         _index = index;
         _runs = runs ?? throw new ArgumentNullException(nameof(runs));
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
     }
 
     /// <summary>How many times the transmitter's transport has lost its handle.</summary>
@@ -160,6 +167,7 @@ internal sealed class WirelessDonglePair : IDisposable {
 
         _emptyReads = 0;
         dongle.EmptyReads = 0;
+        dongle.OwnResets = 0;
         dongle.AnsweredSinceReset = true;
         if (partner.ReadResets > 0 && !partner.AnsweredSinceReset) {
             // The run is the partner's too, and it still reads nothing.
@@ -191,23 +199,36 @@ internal sealed class WirelessDonglePair : IDisposable {
     }
 
     private void CountEmptyRead(Dongle dongle, Dongle partner) {
-        bool ownRun = ++dongle.EmptyReads >= FailuresBeforeReset;
-        if (++_emptyReads >= FailuresBeforeReset || ownRun) {
-            // As in Write: a reset that was refused is still due.
-            string why = _emptyReads >= FailuresBeforeReset
-                ? "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles"
-                : "read nothing " + FailuresBeforeReset + " times in a row while the " + partner.Name + " answers";
-            _emptyReads = 0;
-            dongle.EmptyReads = 0;
-            dongle.ReadResets++;
-            if (!Reset(dongle, partner, why, dongle.ReadsKey)) {
-                dongle.ReadResets--;
-                _emptyReads = FailuresBeforeReset;
-            } else {
-                dongle.AnsweredSinceReset = false;
-            }
+        dongle.EmptyReads++;
+        bool shared = ++_emptyReads >= FailuresBeforeReset;
+        if (!shared && !IsOwnResetDue(dongle)) {
+            return;
+        }
+
+        string why = shared
+            ? "read nothing for the " + FailuresBeforeReset + "th time in a row across both dongles"
+            : "read nothing " + FailuresBeforeReset + " times in a row while the " + partner.Name + " answers";
+        dongle.ReadResets++;
+        if (!Reset(dongle, partner, why, dongle.ReadsKey)) {
+            // As in Write, a reset that was refused is still due: both counts stay as they are.
+            dongle.ReadResets--;
+            return;
+        }
+
+        _emptyReads = 0;
+        dongle.EmptyReads = 0;
+        dongle.AnsweredSinceReset = false;
+        if (!shared) {
+            dongle.OwnResets++;
+            dongle.OwnResetUtc = _clock.UtcNow;
         }
     }
+
+    // Whether a dongle that reads nothing beside one that answers is to be reset now.
+    private bool IsOwnResetDue(Dongle dongle)
+        => dongle.EmptyReads >= FailuresBeforeReset
+            && (dongle.OwnResets == 0
+                || ClockSpan.Since(_clock.UtcNow, dongle.OwnResetUtc) >= ResetGaps[Math.Min(dongle.OwnResets, ResetGaps.Length) - 1]);
 
     // The reset goes out as an ordinary write to the partner, so it is itself counted against the
     // partner, as L-Connect's reset is an RfSend. Its own failure is logged, not thrown: the
@@ -279,6 +300,11 @@ internal sealed class WirelessDonglePair : IDisposable {
 
         // Reads of this dongle in a row that got nothing, whatever the other one answered.
         public int EmptyReads { get; set; }
+
+        // Resets sent for those alone since it last answered, and when the last one was.
+        public int OwnResets { get; set; }
+
+        public DateTime OwnResetUtc { get; set; }
 
         // Whether it has answered a read since it was last reset for reading nothing.
         public bool AnsweredSinceReset { get; set; }

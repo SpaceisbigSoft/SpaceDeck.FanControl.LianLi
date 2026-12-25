@@ -200,7 +200,7 @@ internal sealed class WirelessController : IFanDevice, ITemperatureSource, IFanS
         _budgets = budgets ?? new LogBudgets();
         _owner = "W" + index.ToString(CultureInfo.InvariantCulture);
         _faults = new FaultLog(index, log, _clock, _budgets);
-        _dongles = new WirelessDonglePair(transmitter, receiver, index, _faults.Runs);
+        _dongles = new WirelessDonglePair(transmitter, receiver, index, _faults.Runs, _clock);
         _index = index;
         _table = new WirelessDeviceTable(index, log, IsDeviceLineLogged);
         _saves = processState.SaveSchedule(clock.UtcNow);

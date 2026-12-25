@@ -1177,7 +1177,7 @@ public sealed class WirelessControllerTests : IDisposable {
             Tick();
         }
 
-        Assert.Equal(2, _rig.Transmitter.Writes.Count(w => w[0] == 0x15));
+        Assert.Single(_rig.Transmitter.Writes, w => w[0] == 0x15); // the next would be a minute later
         Assert.DoesNotContain(_rig.Receiver.Writes, w => w[0] == 0x15);
         Assert.Single(_log.Messages, m => m == "W4: receiver read nothing 5 times in a row while the transmitter answers; reset it through the transmitter");
         Assert.DoesNotContain(_log.Messages, m => m.Contains("answered again", StringComparison.Ordinal));
