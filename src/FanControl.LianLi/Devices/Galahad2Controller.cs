@@ -739,6 +739,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
 
         // Not before the status behind it went through as well: a failure there is the frame's too.
         AwaitFrameTaken();
+        if (paused) {
+            return; // let through a pause: frames are not sent again yet, and it is no healthy spell
+        }
+
         if (!_frameFaultPending && (_framesFailing || !_framesShown)) {
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
@@ -751,10 +755,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesShown = true;
         }
 
-        // One let through a pause is no healthy spell.
-        if (!paused) {
-            ForgetFrameFaults();
-        }
+        ForgetFrameFaults();
     }
 
     // The handle was lost on a frame, or on the status request right behind one.
