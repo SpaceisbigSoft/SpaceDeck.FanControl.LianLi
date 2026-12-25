@@ -52,6 +52,9 @@ internal sealed class OpenRgbLookFile {
     // The file held something that could not be read just now, so nothing is written over it.
     private SortedDictionary<string, Galahad2RingLook>? _looks;
     private bool _unread;
+
+    // Under _gate. What was saved, or removed (null), while the file could not be read: done to it once it can.
+    private readonly Dictionary<string, Galahad2RingLook?> _waiting = new Dictionary<string, Galahad2RingLook?>(StringComparer.Ordinal);
     private string? _written;
     private long? _lastWriteMilliseconds;
     private long? _lastLineMilliseconds;
@@ -74,7 +77,8 @@ internal sealed class OpenRgbLookFile {
 
     /// <summary>
     /// Every saved look, by cooler id, read from the file again after writing any save still kept; empty
-    /// when there is none or the file cannot be used (logged).
+    /// when there is none or the file cannot be used (logged). A look not in the file yet, because the
+    /// file could not be written or read, is among them.
     /// </summary>
     public IReadOnlyDictionary<string, Galahad2RingLook> Load(ILog log) {
         if (log is null) {
@@ -83,9 +87,7 @@ internal sealed class OpenRgbLookFile {
 
         lock (_gate) {
             WriteKept(log);
-            IReadOnlyDictionary<string, Galahad2RingLook> looks = Read(log, paced: false);
-            _ = Remember(looks);
-            return looks;
+            return new Dictionary<string, Galahad2RingLook>(ReadAgain(log, paced: false), StringComparer.Ordinal);
         }
     }
 
@@ -106,6 +108,10 @@ internal sealed class OpenRgbLookFile {
         lock (_gate) {
             SortedDictionary<string, Galahad2RingLook> looks = Looks(log);
             looks[id] = look;
+            if (_unread) {
+                _waiting[id] = look;
+            }
+
             WriteWhenDue(looks, log, "the screen ring's " + look.Mode + " look for " + id + " is saved in ", "the screen ring's look for " + id + " could not be saved to ");
         }
     }
@@ -126,7 +132,9 @@ internal sealed class OpenRgbLookFile {
         lock (_gate) {
             SortedDictionary<string, Galahad2RingLook> looks = Looks(log);
             if (_unread) {
-                Note(log, "OpenRGB: the screen ring's look for " + id + " could not be forgotten in " + _path + ": it could not be read just now");
+                _ = looks.Remove(id);
+                _waiting[id] = null;
+                Note(log, "OpenRGB: the screen ring's look for " + id + " could not be forgotten in " + _path + ": it could not be read just now, and is tried again later");
                 return;
             }
 
@@ -206,7 +214,36 @@ internal sealed class OpenRgbLookFile {
     }
 
     // Caller holds _gate. The looks as this keeps them, reading the file the first time.
-    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _unread || _looks is null ? Remember(Read(log, paced: true)) : _looks;
+    private SortedDictionary<string, Galahad2RingLook> Looks(ILog log) => _unread || _looks is null ? ReadAgain(log, paced: true) : _looks;
+
+    // Caller holds _gate. The looks after reading the file: what it holds, with whatever was changed while it
+    // could not be read. What is known already stays when the file cannot be read now, or lacks a save that
+    // could not be written.
+    private SortedDictionary<string, Galahad2RingLook> ReadAgain(ILog log, bool paced) {
+        bool known = !_unread && _looks != null;
+        bool unsaved = known && Format(_looks!) != _written; // _looks is not null where known
+        IReadOnlyDictionary<string, Galahad2RingLook> read = Read(log, paced);
+        if (known && (_unread || unsaved)) {
+            _unread = false;
+            return _looks!;
+        }
+
+        if (_unread) {
+            return _looks ??= new SortedDictionary<string, Galahad2RingLook>(StringComparer.Ordinal);
+        }
+
+        SortedDictionary<string, Galahad2RingLook> looks = Remember(read);
+        foreach (KeyValuePair<string, Galahad2RingLook?> change in _waiting) {
+            if (change.Value is Galahad2RingLook look) {
+                looks[change.Key] = look;
+            } else {
+                _ = looks.Remove(change.Key);
+            }
+        }
+
+        _waiting.Clear();
+        return looks;
+    }
 
     // Caller holds _gate. What was read is what the file holds now.
     private SortedDictionary<string, Galahad2RingLook> Remember(IReadOnlyDictionary<string, Galahad2RingLook> read) {
@@ -226,7 +263,7 @@ internal sealed class OpenRgbLookFile {
 
         if (_unread) {
             // Another program holds the file: written now, it would lose what it holds of other coolers.
-            Note(log, "OpenRGB: " + failed + _path + ": it could not be read just now, so it is left as it is");
+            Note(log, "OpenRGB: " + failed + _path + ": it could not be read just now, so it is left as it is and tried again later");
             return;
         }
 
@@ -240,6 +277,10 @@ internal sealed class OpenRgbLookFile {
 
     // Caller holds _gate. Write the looks kept since the last write, if any.
     private void WriteKept(ILog log) {
+        if (_unread && _waiting.Count > 0) {
+            _ = ReadAgain(log, paced: true);
+        }
+
         if (_looks is null || _unread) {
             return;
         }

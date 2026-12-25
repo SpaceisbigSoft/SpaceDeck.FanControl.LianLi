@@ -118,7 +118,10 @@ public sealed class OpenRgbLookFileTests : IDisposable {
     // A save while another program holds the file would write it over with this one look alone.
     [Fact]
     public void AFileHeldAtTheRead_IsNotWrittenOver_AndKeepsItsLooksOnceItIsFree() {
-        Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+        OpenRgbLookFile before = Looks();
+        before.Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+        before.Save("LianLi/2", Galahad2RingLook.DirectOf(Red), _log);
+        before.Flush(_log);
         OpenRgbLookFile looks = Looks();
         using (new FileStream(looks.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
             Assert.Empty(looks.Load(_log));
@@ -127,11 +130,31 @@ public sealed class OpenRgbLookFileTests : IDisposable {
             looks.Flush(_log);
         }
 
-        Assert.Equal(new[] { "LianLi/0" }, Looks().Load(_log).Keys);
+        Assert.Equal(new[] { "LianLi/0", "LianLi/2" }, Looks().Load(_log).Keys.OrderBy(id => id, StringComparer.Ordinal));
 
-        looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log);
+        // What was saved and forgotten meanwhile is done now, beside what the file holds.
+        looks.Flush(_log);
+        Assert.Equal(new[] { "LianLi/1", "LianLi/2" }, Looks().Load(_log).Keys.OrderBy(id => id, StringComparer.Ordinal));
+    }
+
+    // FanControl reads the looks again at every refresh: one chosen a moment ago is not lost to a program
+    // that holds the file just then.
+    [Fact]
+    public void ALookNotWrittenYet_SurvivesALoadWhileTheFileIsHeld() {
+        OpenRgbLookFile looks = Looks();
+        looks.Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
+        looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log); // too soon after the first: kept
+        File.Delete(looks.FilePath);
+        Directory.CreateDirectory(looks.FilePath); // no file can be put where a folder is
+        Assert.Equal(new[] { "LianLi/0", "LianLi/1" }, looks.Load(_log).Keys.OrderBy(id => id, StringComparer.Ordinal));
+
+        Directory.Delete(looks.FilePath);
         looks.Flush(_log);
         Assert.Equal(new[] { "LianLi/0", "LianLi/1" }, Looks().Load(_log).Keys.OrderBy(id => id, StringComparer.Ordinal));
+
+        using (new FileStream(looks.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+            Assert.Equal(new[] { "LianLi/0", "LianLi/1" }, looks.Load(_log).Keys.OrderBy(id => id, StringComparer.Ordinal));
+        }
     }
 
     // FanControl may run as SYSTEM: a link in place of the folder or the file is not written through.
