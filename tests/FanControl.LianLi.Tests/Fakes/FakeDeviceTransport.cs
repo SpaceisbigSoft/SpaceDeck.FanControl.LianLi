@@ -171,6 +171,37 @@ internal sealed class FakeDeviceTransport : IDeviceTransport {
         return buffer;
     }
 
+    /// <summary>The waits passed to <see cref="ReadIfAnswered"/>, in milliseconds, in order.</summary>
+    public List<int> AnswerWaits { get; } = new List<int>();
+
+    /// <summary>
+    /// What <see cref="ReadIfAnswered"/> returns, given the wait asked for: null for no answer. Without
+    /// one it is the echo a cooler sends for a B command, <c>02</c> and the command last written. A test
+    /// that times an answer moves its clock here.
+    /// </summary>
+    public Func<int, byte[]?>? Answer { get; set; }
+
+    public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds) {
+        if (FailReads) {
+            throw new IOException("simulated device read failure");
+        }
+
+        byte command;
+        lock (_lock) {
+            AnswerWaits.Add(timeoutMilliseconds);
+            command = _lastWrite is byte[] written && written.Length > 1 ? written[1] : (byte)0;
+        }
+
+        byte[]? answer = Answer is null ? new byte[] { 0x02, command } : Answer(timeoutMilliseconds);
+        if (answer is null) {
+            return null;
+        }
+
+        var buffer = new byte[length];
+        Array.Copy(answer, buffer, Math.Min(answer.Length, length));
+        return buffer;
+    }
+
     /// <summary>
     /// A copy of <see cref="Transfers"/> taken under the fake's lock, for a test that reads the log
     /// while the keepalive worker is still appending to it.

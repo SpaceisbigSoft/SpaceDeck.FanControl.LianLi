@@ -85,6 +85,33 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     /// </summary>
     public static readonly TimeSpan SlowFramePause = TimeSpan.FromSeconds(15);
 
+    /// <summary>
+    /// How long the cooler has to answer a frame before the loop goes on without. L-Connect and
+    /// lian-li-linux give it 20 ms; this is longer, because the answer is what paces the frames here: a
+    /// cooler still busy with one is not handed the next. Short enough that a cooler that never answers
+    /// holds up the duties and the status poll by about a tenth of a second a frame. (A driver that does not
+    /// take the read back holds it for up to the transport's own second, once: that faults the handle.)
+    /// </summary>
+    public static readonly TimeSpan FrameAnswerTimeLimit = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>
+    /// How long no frames are sent after one that a cooler which has answered others left unanswered: a
+    /// sign that it is behind, and its USB side has been seen to hang for good under a steady stream of
+    /// frames sent without waiting. A cooler that has never answered one is not held back by this.
+    /// </summary>
+    public static readonly TimeSpan UnansweredFramePause = TimeSpan.FromSeconds(1);
+
+    // A cooler that answers some frames and not others is logged at most this often; the tally's line has
+    // the numbers.
+    private static readonly TimeSpan UnansweredFrameLogInterval = TimeSpan.FromMinutes(1);
+
+    // The most reports read while waiting for a frame's answer: a late handshake reply, or another
+    // program's, may come before it.
+    private const int MaxReportsPerFrameAnswer = 32;
+
+    // The bytes of the first answer that go in the log: a B packet's header and the start of its payload.
+    private const int LoggedAnswerLength = 16;
+
     // The bucket counts in ticks' worth of refill: a frame costs a second's ticks and every tick of the
     // clock adds MostFramesPerSecond, so a thirtieth of a second is not rounded to whole ticks.
     private const long FrameCost = TimeSpan.TicksPerSecond;
@@ -167,7 +194,12 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private DateTime? _frameCreditUtc;
     private bool _framesFailing;
     private bool _framesShown;
-    private DateTime? _framesPausedUtc;            // when frames were paused after a slow one
+    private DateTime? _framesPausedUtc;            // when frames were paused after a slow or unanswered one
+    private TimeSpan _framesPause;                 // and for how long
+    private bool _frameAnswered;                   // the cooler has answered a frame, ever
+    private bool _frameAnswerMissing;              // the log's last word is that a frame went unanswered
+    private DateTime? _frameAnswerMissingLoggedUtc; // and when it last said so
+    private bool _frameAnswerFailing;              // reading an answer failed, logged once until one is read
     private readonly ScreenFrameTally _frameTally = new ScreenFrameTally();
 #if ENABLE_LIGHTING
     private DateTime? _lastEffectUtc;
@@ -519,12 +551,8 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // frame that arrives while the screen's token bucket is empty stays waiting for a later tick - the
     // next frame's wake, or the one-second tick - replaced by any newer one (and is dropped if it waits
     // five seconds); one that arrives while the cooler is off the bus waits the same way, so a frame is
-    // never the write that reopens the cooler. Nothing reads the cooler's one B-packet echo: every
-    // transport write starts by discarding the input queued for its handle (IDeviceTransport.Write),
-    // so the next packet's write or the next handshake's drops an echo that has already arrived, and
-    // the handshake reads past one that arrives later, since it takes only a reply echoing 0x81.
-    // Reading the echo here instead would cost the worker a read timeout whenever the cooler sent
-    // none. A write that fails costs only this frame - the next complete one puts the screen right -
+    // never the write that reopens the cooler. The cooler answers a frame with one B packet, and the
+    // tick waits for it (AwaitFrameAnswer) before anything else is written, as L-Connect does. A write that fails costs only this frame - the next complete one puts the screen right -
     // and is logged once until a frame goes out again; the duties and the poll go on regardless.
     private void SendScreenFrame() {
         if (_handoff is null || _transport.IsFaulted) {
@@ -593,12 +621,87 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesFailing = false;
             _framesShown = true;
         }
+
+        AwaitFrameAnswer();
+    }
+
+    // Read to the answer to the frame just written, past whatever else arrives before it, for up to
+    // FrameAnswerTimeLimit. The write of the frame's last packet emptied the input queue first, so only
+    // an answer to an earlier frame still on its way then could be taken for this one's. No answer is not a fault: the frame went
+    // out, and the status poll is what says whether the cooler still answers. A read that fails has
+    // faulted the transport, which reopens it on its own schedule; it costs nothing more here.
+    private void AwaitFrameAnswer() {
+        DateTime now = _lastFrameEndedUtc;
+        try {
+            for (int read = 0; read < MaxReportsPerFrameAnswer; read++) {
+                // Rounded up, so a remainder under a millisecond is still waited for; a clock that stepped
+                // back ends the wait.
+                int left = (int)Math.Ceiling((FrameAnswerTimeLimit - ClockSpan.Since(now, _lastFrameEndedUtc)).TotalMilliseconds);
+                if (left <= 0 || _transport.ReadIfAnswered(Galahad2ScreenEncoder.PacketLength, left) is not byte[] report) {
+                    break;
+                }
+
+                now = _clock.UtcNow;
+                if (Galahad2ScreenEncoder.IsJpegAnswer(report)) {
+                    _frameTally.Answered(_lastFrameEndedUtc, now);
+                    RecordFrameAnswer(report);
+                    return;
+                }
+            }
+        } catch (IOException ex) {
+            if (!_frameAnswerFailing) {
+                _frameAnswerFailing = true;
+                _log.Write(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "G{0}: the answer to a screen frame could not be read (logged once until one is read): {1}",
+                    _index,
+                    ex.Message));
+            }
+
+            return;
+        }
+
+        now = _clock.UtcNow;
+        if (_frameAnswered) {
+            _framesPausedUtc = now;
+            _framesPause = UnansweredFramePause;
+        }
+
+        if (!_frameAnswerMissing
+            && (_frameAnswerMissingLoggedUtc is not DateTime logged || ClockSpan.Since(now, logged) >= UnansweredFrameLogInterval)) {
+            _frameAnswerMissing = true;
+            _frameAnswerMissingLoggedUtc = now;
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                _frameAnswered
+                    ? "G{0}: the cooler did not answer a screen frame within {1:0} ms, so no frames are sent for {2:0} s after each one like it (logged once until it answers one, and at most once a minute)"
+                    : "G{0}: the cooler did not answer a screen frame within {1:0} ms; frames go on, each after such a wait (logged once until it answers one)",
+                _index,
+                FrameAnswerTimeLimit.TotalMilliseconds,
+                UnansweredFramePause.TotalSeconds));
+        }
+    }
+
+    // The first answer is logged with its first bytes: what a cooler puts in them is not documented.
+    private void RecordFrameAnswer(byte[] report) {
+        _frameAnswerFailing = false;
+        if (_frameAnswered && !_frameAnswerMissing) {
+            return;
+        }
+
+        _log.Write(string.Format(
+            CultureInfo.InvariantCulture,
+            _frameAnswered ? "G{0}: the cooler answers screen frames again ({1})" : "G{0}: the cooler answers screen frames ({1})",
+            _index,
+            BitConverter.ToString(report, 0, LoggedAnswerLength)));
+        _frameAnswered = true;
+        _frameAnswerMissing = false;
     }
 
     // A clock that stepped back since the pause began ends it (ClockSpan.Since), rather than holding
     // frames back for as long as it went.
     private bool FramesPaused(DateTime now) {
-        if (_framesPausedUtc is DateTime paused && ClockSpan.Since(now, paused) < SlowFramePause) {
+        if (_framesPausedUtc is DateTime paused && ClockSpan.Since(now, paused) < _framesPause) {
             return true;
         }
 
@@ -609,6 +712,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private void PauseSlowFrames(DateTime started, bool cut) {
         _lastFrameEndedUtc = _clock.UtcNow;
         _framesPausedUtc = _lastFrameEndedUtc;
+        _framesPause = SlowFramePause;
         if (!_framesFailing) {
             _framesFailing = true;
             _log.Write(string.Format(

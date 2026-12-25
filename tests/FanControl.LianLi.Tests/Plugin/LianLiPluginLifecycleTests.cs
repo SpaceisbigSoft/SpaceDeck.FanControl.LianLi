@@ -1666,6 +1666,8 @@ public sealed class LianLiPluginLifecycleTests {
 
         public byte[] GetInputReport(byte reportId, int length) => new byte[length];
 
+        public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds) => null;
+
         public byte[] Read(int length) {
             if (Interlocked.Increment(ref _reads) == 1) {
                 // An undetected record (detected bit clear) when no fan has answered yet.

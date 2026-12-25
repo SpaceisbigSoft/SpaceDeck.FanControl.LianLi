@@ -42,7 +42,9 @@ public sealed class Galahad2HangTests : IDisposable {
                 _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung });
             } else if (call.StartsWith("ReadFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
-                byte[] reply = CommandPacket.Build(0x81, 0x04, 0xB0, 0x0A, 0xF0, 1, 30, 5);
+                byte[] reply = _hid.Written.Last()[0] == 0x02
+                    ? new byte[] { 0x02, 0x0E }
+                    : CommandPacket.Build(0x81, 0x04, 0xB0, 0x0A, 0xF0, 1, 30, 5);
                 _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung, Reply = reply });
             }
         };
@@ -76,6 +78,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Run(60);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
         Assert.Contains(_hid.Written, packet => packet[0] == 0x02);
+        Assert.DoesNotContain(_log.Messages, line => line.Contains("did not answer", StringComparison.Ordinal));
         int linesBefore = _log.Messages.Count;
 
         _hung = true;

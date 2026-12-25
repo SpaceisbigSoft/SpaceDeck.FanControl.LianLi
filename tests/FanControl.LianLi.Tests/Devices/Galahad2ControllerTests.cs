@@ -729,7 +729,7 @@ public class Galahad2ControllerTests {
         clock.Advance(TimeSpan.FromMilliseconds(1));
         controller.ApplyPending();
         Assert.Equal(40, Assert.Single(BPackets(transport))[10]);
-        Assert.Single(logger.Messages, m => m.Contains("screen frames"));
+        Assert.Single(logger.Messages, m => m.Contains("showing SpaceDeck's screen frames"));
     }
 
     [Fact]
@@ -974,6 +974,189 @@ public class Galahad2ControllerTests {
         Assert.Equal(new[] { 0, 451 }, pumpWrites);
     }
 
+    // ---------- the cooler's answer to a frame ----------
+
+    private static readonly byte[] FrameAnswer = { 0x02, 0x0E, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0x64 };
+
+    [Fact]
+    public void AFrame_IsFollowedByAWaitForItsAnswer_BeforeAnythingElseIsWritten() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        int writtenWhenAsked = 0;
+        transport.Answer = _ => {
+            writtenWhenAsked = BPackets(transport).Count;
+            clock.Advance(TimeSpan.FromMilliseconds(12));
+            return FrameAnswer;
+        };
+        handoff.OfferFrame(Jpeg(2100));
+
+        controller.ApplyPending();
+
+        Assert.Equal(3, writtenWhenAsked); // once, after the last packet
+        Assert.Equal(new[] { 100 }, transport.AnswerWaits);
+        Assert.Single(logger.Messages, m => m == "G0: the cooler answers screen frames (02-0E-00-00-00-01-00-00-00-00-01-64-00-00-00-00)");
+
+        // Without a frame nothing is waited for, and a second answer is not logged.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        controller.ApplyPending();
+        Assert.Single(transport.AnswerWaits);
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(2, transport.AnswerWaits.Count);
+        Assert.Single(logger.Messages, m => m.Contains("answers screen frames"));
+
+        clock.Advance(ScreenFrameTally.Interval);
+        controller.ApplyPending();
+        Assert.Single(logger.Messages, m => m.EndsWith("2 answered after 12.0 ms on average and 12.0 ms at most", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void OtherReports_AreReadPast_WithinTheSameWait() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        var reports = new Queue<byte[]>(new[] { CoolerHandshakeReply(1200, 2700, 1, 31, 5), new byte[] { 0x02, 0x14 }, FrameAnswer });
+        transport.Answer = _ => {
+            clock.Advance(TimeSpan.FromMilliseconds(30.5));
+            return reports.Dequeue();
+        };
+        handoff.OfferFrame(Jpeg(10));
+
+        controller.ApplyPending();
+
+        Assert.Equal(new[] { 100, 70, 39 }, transport.AnswerWaits);
+        Assert.Single(logger.Messages, m => m.StartsWith("G0: the cooler answers screen frames", StringComparison.Ordinal));
+    }
+
+    // Reports that are not the answer cannot hold the tick: not past the limit, nor, with a clock that
+    // stands still, past the report count.
+    [Theory]
+    [InlineData(40, 3)]
+    [InlineData(0, 32)]
+    public void AStreamOfOtherReports_EndsTheWait(int millisecondsEach, int reads) {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.Answer = _ => {
+            clock.Advance(TimeSpan.FromMilliseconds(millisecondsEach));
+            return new byte[] { 0x01, 0x81 };
+        };
+        handoff.OfferFrame(Jpeg(10));
+
+        controller.ApplyPending();
+
+        Assert.Equal(reads, transport.AnswerWaits.Count);
+        Assert.Single(logger.Messages, m => m.StartsWith("G0: the cooler did not answer a screen frame", StringComparison.Ordinal));
+    }
+
+    // A cooler that has never answered a frame may be one that does not: its frames go on, each after its wait.
+    [Fact]
+    public void ACoolerThatNeverAnswersAFrame_IsSentThemAllTheSame_AndItIsLoggedOnce() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.Answer = wait => {
+            clock.Advance(TimeSpan.FromMilliseconds(wait));
+            return null;
+        };
+
+        for (int i = 0; i < 5; i++) {
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+        }
+
+        Assert.Equal(5, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m == "G0: the cooler did not answer a screen frame within 100 ms; frames go on, each after such a wait (logged once until it answers one)");
+        Assert.Single(logger.Messages, m => m.Contains("did not answer a screen frame"));
+
+        clock.Advance(ScreenFrameTally.Interval);
+        controller.ApplyPending();
+        Assert.Single(logger.Messages, m => m.EndsWith("0 answered after 0.0 ms on average and 0.0 ms at most", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ACoolerThatStopsAnsweringFrames_IsSentNoneForASecond_ThenAgain() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        transport.Answer = _ => null;
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m == "G0: the cooler did not answer a screen frame within 100 ms, so no frames are sent for 1 s after each one like it (logged once until it answers one, and at most once a minute)");
+
+        // The duties go on meanwhile, and the frame waits.
+        controller.SetTarget(FanChannel, 40);
+        clock.Advance(Galahad2Controller.UnansweredFramePause - TimeSpan.FromMilliseconds(1));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Equal(Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40), transport.Writes[^1]);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        controller.ApplyPending();
+        Assert.Equal(3, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m.Contains("did not answer a screen frame"));
+
+        transport.Answer = _ => FrameAnswer;
+        clock.Advance(Galahad2Controller.UnansweredFramePause);
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(4, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m.StartsWith("G0: the cooler answers screen frames again (02-0E-", StringComparison.Ordinal));
+    }
+
+    // The clock stepped back between the last packet and the answer: the wait ends there.
+    [Fact]
+    public void AClockThatStepsBackDuringTheWait_DoesNotHoldTheTick() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.Answer = _ => {
+            clock.Advance(TimeSpan.FromSeconds(-1));
+            return new byte[] { 0x01, 0x81 };
+        };
+        handoff.OfferFrame(Jpeg(10));
+
+        controller.ApplyPending();
+
+        Assert.Single(transport.AnswerWaits);
+        Assert.Single(logger.Messages, m => m.Contains("did not answer a screen frame"));
+    }
+
+    // The transport has faulted its handle and reopens it itself: the duties and the poll go on.
+    [Fact]
+    public void AnAnswerThatCannotBeRead_IsLogged_AndCostsNothingElse() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.FailReads = true;
+        handoff.OfferFrame(Jpeg(10));
+
+        controller.ApplyPending();
+
+        Assert.Single(BPackets(transport));
+        Assert.Single(logger.Messages, m => m == "G0: the answer to a screen frame could not be read (logged once until one is read): simulated device read failure");
+
+        // Failing again is not logged again; failing after one that was read is.
+        for (int i = 0; i < 3; i++) {
+            transport.FailReads = i != 1;
+            clock.Advance(TimeSpan.FromSeconds(1));
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+            Assert.Equal(i == 2 ? 2 : 1, logger.Messages.Count(m => m.Contains("could not be read")));
+        }
+
+        Assert.Equal(4, BPackets(transport).Count);
+    }
+
+    // The log is the evidence when a cooler hangs, so one that answers now and then must not fill it.
+    [Fact]
+    public void ACoolerThatAnswersEverySecondFrame_IsLoggedAtMostOnceAMinute() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        int asked = 0;
+        transport.Answer = _ => asked++ % 2 == 0 ? FrameAnswer : null;
+
+        for (int tick = 0; tick < 5 * 60 * 30; tick++) {
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+            clock.Advance(TimeSpan.FromTicks(TimeSpan.TicksPerSecond / 30));
+        }
+
+        Assert.InRange(asked, 500, 700); // two frames a second or so: the pause holds back the rest
+        Assert.InRange(logger.Messages.Count(m => m.Contains("did not answer a screen frame")), 4, 5);
+        Assert.InRange(logger.Messages.Count(m => m.Contains("answers screen frames again")), 4, 5);
+    }
+
     // Frame times from one second on at framesPerSecond, each early or late by up to 16 ms - a
     // Windows timer tick and more, as the collector's writes reach the plugin: alternately 16 ms early
     // and late, or spread over -16..+16 ms; never before the frame ahead of it.
@@ -1062,7 +1245,7 @@ public class Galahad2ControllerTests {
 
         Assert.Single(
             logger.Messages,
-            m => m == "G0: screen frames in the last minute: 60 sent, 1 dropped before sending (replaced by a newer one or expired), 10.0 ms average and 10.0 ms longest to write one, 1500 bytes average");
+            m => m == "G0: screen frames in the last minute: 60 sent, 1 dropped before sending (replaced by a newer one or expired), 10.0 ms average and 10.0 ms longest to write one, 1500 bytes average, 60 answered after 0.0 ms on average and 0.0 ms at most");
 
         // Nothing more is sent, so nothing more is logged.
         clock.Advance(TimeSpan.FromMinutes(5));

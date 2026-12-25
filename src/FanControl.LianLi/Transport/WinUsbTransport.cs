@@ -250,6 +250,11 @@ internal sealed class WinUsbTransport : IDeviceTransport {
     public byte[] GetInputReport(byte reportId, int length)
         => throw new NotSupportedException("A WinUSB dongle has no HID input reports.");
 
+    // Every WinUSB read already waits only as long as its pipe's own timeout, and a missing reply is a
+    // DeviceReplyMissingException the caller can tell apart.
+    public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds)
+        => throw new NotSupportedException("A WinUSB dongle's reads take the pipe's own timeout.");
+
     public byte[] Read(int length) {
         if (length <= 0) {
             throw new ArgumentOutOfRangeException(nameof(length), "A read asks for at least one byte.");

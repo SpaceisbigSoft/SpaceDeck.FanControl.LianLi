@@ -172,6 +172,7 @@ public class WinUsbTransportTests {
 
         Assert.Throws<NotSupportedException>(() => transport.SetFeature(new byte[] { 0xE0 }));
         Assert.Throws<NotSupportedException>(() => transport.GetInputReport(0xE0, 65));
+        Assert.Throws<NotSupportedException>(() => transport.ReadIfAnswered(64, 20));
     }
 
     [Fact]

@@ -60,6 +60,8 @@ internal sealed class FakeWirelessDongle : IDeviceTransport {
 
     public byte[] GetInputReport(byte reportId, int length) => throw new NotSupportedException();
 
+    public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds) => throw new NotSupportedException();
+
     public byte[] Read(int length) {
         ReadCount++;
         if (ReopenPending) {

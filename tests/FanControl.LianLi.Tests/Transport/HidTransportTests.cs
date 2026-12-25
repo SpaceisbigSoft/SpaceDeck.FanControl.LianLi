@@ -624,6 +624,90 @@ public class HidTransportTests {
     }
 
     [Fact]
+    public void ReadIfAnswered_ReturnsTheReply_AfterWaitingNoLongerThanAsked() {
+        using HidTransport transport = Open();
+        var transfer = new FakeHidTransfer { Reply = new byte[] { 0x02, 0x0E } };
+        _hid.Transfers.Enqueue(transfer);
+
+        Assert.Equal(new byte[] { 0x02, 0x0E, 0x00 }, transport.ReadIfAnswered(3, 60));
+
+        Assert.Equal(new[] { 60 }, transfer.Waits);
+        Assert.Equal(0, transfer.Cancels);
+    }
+
+    // The reply is optional, so its absence says nothing about the handle: the read is taken back and the
+    // next transfer goes out on the same handle.
+    [Fact]
+    public void ReadIfAnswered_WithNoReply_IsNull_AndFaultsNothing() {
+        using HidTransport transport = Open();
+        var transfer = new FakeHidTransfer { Pending = true };
+        _hid.Transfers.Enqueue(transfer);
+
+        Assert.Null(transport.ReadIfAnswered(64, 60));
+
+        Assert.Equal(1, transfer.Cancels);
+        Assert.True(transfer.DisposedAfterCompletion);
+        Assert.False(transport.IsFaulted);
+        Assert.Equal(0, transport.Generation);
+        Assert.Equal(DeviceHealth.Ok, transport.Condition.Health);
+        Assert.Empty(_log.Messages);
+        transport.Write(new byte[] { 0x01 });
+        Assert.Equal(0, transport.Generation);
+    }
+
+    [Fact]
+    public void ReadIfAnswered_AReplyThatArrivesAsItIsTakenBack_IsKept() {
+        using HidTransport transport = Open();
+        _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true, FinishesAsCancelled = true, Reply = new byte[] { 0x02, 0x0E } });
+
+        Assert.Equal(new byte[] { 0x02, 0x0E }, transport.ReadIfAnswered(2, 60));
+    }
+
+    [Fact]
+    public void ReadIfAnswered_AReadThatFails_FaultsTheHandle() {
+        using HidTransport transport = Open();
+        _hid.Transfers.Enqueue(new FakeHidTransfer { Error = 31 });
+
+        IOException failure = Assert.Throws<IOException>(() => transport.ReadIfAnswered(64, 60));
+
+        Assert.Equal("ReadFile failed, handle faulted: ReadFile failed (error 31)", failure.Message);
+        Assert.True(transport.IsFaulted);
+    }
+
+    // The device went away while the reply was waited for: that is a fault, not a missing reply.
+    [Fact]
+    public void ReadIfAnswered_ADeviceGoneByTheTimeItIsTakenBack_FaultsTheHandle() {
+        using HidTransport transport = Open();
+        _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true, FinishesAsCancelled = true, Error = 1167 });
+
+        IOException failure = Assert.Throws<IOException>(() => transport.ReadIfAnswered(64, 60));
+
+        Assert.Equal("ReadFile failed, handle faulted: ReadFile timed out after 60 ms", failure.Message);
+        Assert.True(transport.IsFaulted);
+    }
+
+    [Fact]
+    public void ReadIfAnswered_ATakeBackTheDriverNeverFinishes_FaultsTheHandle() {
+        using HidTransport transport = Open();
+        _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = true, CancelCompletes = false });
+
+        IOException failure = Assert.Throws<IOException>(() => transport.ReadIfAnswered(64, 60));
+
+        Assert.Contains("ReadFile timed out after 60 ms and was cancelled, but the driver did not complete it", failure.Message);
+        Assert.True(transport.IsFaulted);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(501)]
+    public void ReadIfAnswered_AWaitOutsideATransfers_Throws(int timeoutMilliseconds) {
+        using HidTransport transport = Open();
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => transport.ReadIfAnswered(64, timeoutMilliseconds));
+        Assert.Empty(_hid.Started);
+    }
+
+    [Fact]
     public void Reopen_ReleasesTheStaleHandles_ThenOpensBothAgain() {
         using HidTransport transport = Open();
         Fault(transport);

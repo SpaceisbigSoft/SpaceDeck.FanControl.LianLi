@@ -79,4 +79,12 @@ internal interface IDeviceTransport : IDisposable {
     /// with <see cref="GetInputReport"/> instead.
     /// </summary>
     byte[] Read(int length);
+
+    /// <summary>
+    /// Read a raw interrupt-IN report as <see cref="Read"/> does, but for a reply the device may leave
+    /// out: null when none arrives within <paramref name="timeoutMilliseconds"/>, which says nothing
+    /// about the handle and faults nothing. A read that fails, or whose cancel does not complete,
+    /// faults the handle and throws as <see cref="Read"/> does.
+    /// </summary>
+    byte[]? ReadIfAnswered(int length, int timeoutMilliseconds);
 }

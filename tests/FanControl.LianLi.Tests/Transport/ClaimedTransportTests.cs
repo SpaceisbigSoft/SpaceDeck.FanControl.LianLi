@@ -18,6 +18,9 @@ public sealed class ClaimedTransportTests {
         claimed.SetFeature(new byte[] { 2 });
         _ = claimed.GetInputReport(0, 65);
         Assert.Equal(new byte[] { 7 }, claimed.Read(1));
+        inner.Answer = _ => new byte[] { 8 };
+        Assert.Equal(new byte[] { 8 }, claimed.ReadIfAnswered(1, 30));
+        Assert.Equal(30, Assert.Single(inner.AnswerWaits));
         Assert.Equal(inner.CanWrite, claimed.CanWrite);
         Assert.Equal(inner.Generation, claimed.Generation);
         inner.IsFaulted = true;

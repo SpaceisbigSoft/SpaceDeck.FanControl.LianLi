@@ -170,15 +170,21 @@ are a JPEG's.
   a little early until the next replaced it. A frame is sent between two ticks' duties, so it delays a fan or pump
   write by at most one frame's transfer. A frame still being written after 1 s has the rest of its packets dropped, and
   the cut comes only between packets, so the worst delay is about 1 s plus one bounded HID write. Since a frame wakes the loop, the cooler's status is asked for at most every
-  half second however often it is woken. The cooler answers the last packet with an echo, which nothing reads: every
-  write the transport makes first discards the input queued for the handle, so the next write drops an echo that has
-  arrived, and the status poll reads past one that arrives later (it takes only a reply that echoes 0x81). Reading the
-  echo would cost the loop a read timeout whenever the cooler sends none. A frame is never the write that reopens a
+  half second however often it is woken. A frame is never the write that reopens a
   cooler that is off the bus: it waits (and expires) instead. While the cooler does not answer, frames are dropped as
   they come.
+- **The cooler's answer.** The cooler answers a frame with one B packet that echoes 0x0E, and the loop waits for it, up
+  to 100 ms, before it writes anything else, reading past other reports. L-Connect and lian-li-linux wait for it too
+  (20 ms). Up to 2.0.180 nothing read it, and frames went out blind: on the dev PC the cooler's USB side hung four times
+  within 18 hours of moving pictures at 24 to 30 a second (2026-12-24), and not once in the 4 days before at one picture
+  every two seconds. That the missing wait was the cause is likely, not proven. A missing answer is not an error, since
+  the status poll says whether the cooler answers; but once a cooler has answered a frame, one it leaves unanswered
+  stops frames for a second. A cooler that never answers one is sent them all, each after its wait. The first answer
+  is logged with its first 16 bytes, and the first missing one of a run is logged too.
 - **What it costs.** Once a minute while frames are sent, `plugin.log` has one line per cooler (`ScreenFrameTally`):
   `G0: screen frames in the last minute: 1740 sent, 12 dropped before sending (replaced by a newer one or expired),
-  21.4 ms average and 48.0 ms longest to write one, 38211 bytes average`. A screen nobody draws on logs nothing.
+  21.4 ms average and 48.0 ms longest to write one, 38211 bytes average, 1740 answered after 9.8 ms on average and 31.0
+  ms at most`. A screen nobody draws on logs nothing.
 - **Failsafe.** The cooler shows its own screen again about 20 seconds after the last frame, so when SpaceDeck stops
   drawing - or FanControl, the plugin or the collector stops - the screen goes back by itself; nothing is undone. A
   frame write that fails costs only that frame (the next complete one puts the screen right) and is logged once until

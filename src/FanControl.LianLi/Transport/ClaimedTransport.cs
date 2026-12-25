@@ -40,6 +40,8 @@ internal sealed class ClaimedTransport : IDeviceTransport {
 
     public byte[] Read(int length) => _inner.Read(length);
 
+    public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds) => _inner.ReadIfAnswered(length, timeoutMilliseconds);
+
     // The transports' Dispose never throws; the claim is released after it either way.
     public void Dispose() {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) {

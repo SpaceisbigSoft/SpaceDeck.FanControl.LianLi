@@ -82,6 +82,9 @@ internal sealed class HidTransport : IDeviceTransport {
     private const int ErrorInvalidHandle = 6;
     private const int ErrorDeviceNotConnected = 1167;
 
+    // What a transfer ends with when its cancel is what ended it (ERROR_OPERATION_ABORTED).
+    private const int ErrorOperationAborted = 995;
+
     private readonly HidInterface _device;
     private readonly IHidApi _hid;
     private readonly ILog _log;
@@ -259,7 +262,7 @@ internal sealed class HidTransport : IDeviceTransport {
             // write; it is logged below. RunStreamTransfer checks the token again before the write.
             token.ThrowIfCancellationRequested();
             flushed = _hid.FlushInputQueue(stream, out flushError);
-            _ = RunStreamTransfer("WriteFile", begin, token);
+            _ = RunStreamTransfer("WriteFile", begin, StreamTransferTimeoutMilliseconds, mayGoUnanswered: false, token);
         });
 
         // Reached only when the call returned: one given up on may still be writing the two locals on
@@ -326,7 +329,22 @@ internal sealed class HidTransport : IDeviceTransport {
         return buffer;
     }
 
-    public byte[] Read(int length) {
+    public byte[] Read(int length)
+        => ReadReport(length, StreamTransferTimeoutMilliseconds, mayGoUnanswered: false)
+            ?? throw new DeviceReplyMissingException("HID interrupt-IN read returned no data.");
+
+    public byte[]? ReadIfAnswered(int length, int timeoutMilliseconds) {
+        if (timeoutMilliseconds <= 0 || timeoutMilliseconds > StreamTransferTimeoutMilliseconds) {
+            throw new ArgumentOutOfRangeException(
+                nameof(timeoutMilliseconds), "A reply is waited for at least a millisecond and no longer than any other transfer.");
+        }
+
+        return ReadReport(length, timeoutMilliseconds, mayGoUnanswered: true);
+    }
+
+    // One input report, zero-padded to length, or null when none came: a read that completed empty, or,
+    // for a reply that may go unanswered, one that ran out its time and was cancelled cleanly.
+    private byte[]? ReadReport(int length, int timeoutMilliseconds, bool mayGoUnanswered) {
         if (length <= 0) {
             throw new ArgumentOutOfRangeException(nameof(length), "A read asks for at least one byte.");
         }
@@ -346,10 +364,14 @@ internal sealed class HidTransport : IDeviceTransport {
         byte[] received = new byte[Math.Max(length, inputReportLength)];
         int read = 0;
         Func<IHidTransfer> begin = () => _hid.BeginRead(stream, received);
-        RunStreamCall("ReadFile", DeviceFaultReason.ReadTimeout, stream, token => read = RunStreamTransfer("ReadFile", begin, token));
+        RunStreamCall(
+            "ReadFile",
+            DeviceFaultReason.ReadTimeout,
+            stream,
+            token => read = RunStreamTransfer("ReadFile", begin, timeoutMilliseconds, mayGoUnanswered, token));
 
         if (read <= 0) {
-            throw new DeviceReplyMissingException("HID interrupt-IN read returned no data.");
+            return null;
         }
 
         _reopens.Succeeded(answered: true);
@@ -405,11 +427,13 @@ internal sealed class HidTransport : IDeviceTransport {
     // A transfer the driver does not complete even once cancelled counts, until it does, as a call
     // still out on the device (DeviceCallGate.HoldUntilComplete), so the next transfers fail fast
     // instead of queuing another request the driver will not finish either.
-    private int RunStreamTransfer(string operation, Func<IHidTransfer> begin, CancellationToken token) {
+    // One that may go unanswered and was ended by its cancel moved nothing, and that is all: 0 bytes, not
+    // a fault. Only the cancel's own error counts as that; a device that went away meanwhile does not.
+    private int RunStreamTransfer(string operation, Func<IHidTransfer> begin, int timeoutMilliseconds, bool mayGoUnanswered, CancellationToken token) {
         token.ThrowIfCancellationRequested();
         using IHidTransfer transfer = begin();
         bool timedOut = false;
-        if (!transfer.Wait(StreamTransferTimeoutMilliseconds)) {
+        if (!transfer.Wait(timeoutMilliseconds)) {
             timedOut = true;
             _streamTimedOut = true;
             string cancel = transfer.Cancel(out int cancelError)
@@ -421,7 +445,7 @@ internal sealed class HidTransport : IDeviceTransport {
                     CultureInfo.InvariantCulture,
                     "{0} timed out after {1} ms and {2}, but the driver did not complete it within {3} ms more",
                     operation,
-                    StreamTransferTimeoutMilliseconds,
+                    timeoutMilliseconds,
                     cancel,
                     StreamCancelTimeoutMilliseconds));
             }
@@ -431,8 +455,12 @@ internal sealed class HidTransport : IDeviceTransport {
             return transferred;
         }
 
+        if (timedOut && mayGoUnanswered && error == ErrorOperationAborted) {
+            return 0;
+        }
+
         throw new IOException(timedOut
-            ? string.Format(CultureInfo.InvariantCulture, "{0} timed out after {1} ms", operation, StreamTransferTimeoutMilliseconds)
+            ? string.Format(CultureInfo.InvariantCulture, "{0} timed out after {1} ms", operation, timeoutMilliseconds)
             : string.Format(CultureInfo.InvariantCulture, "{0} failed (error {1})", operation, error));
     }
 
