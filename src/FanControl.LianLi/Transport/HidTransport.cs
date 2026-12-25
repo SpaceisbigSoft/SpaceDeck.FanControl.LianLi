@@ -383,7 +383,15 @@ internal sealed class HidTransport : IDeviceTransport {
         }
 
         EnsureOpen("ReadFile");
-        return ReadOpened(length, timeoutMilliseconds, mayGoUnanswered);
+        byte[]? report = ReadOpened(length, timeoutMilliseconds, mayGoUnanswered);
+
+        // An answer that came too late for the recovery's own wait ends it all the same: a fault after it
+        // is no reason to try the control endpoint.
+        if (_recovery != null && report != null && Galahad2Protocol.IsHandshakeReply(report)) {
+            _recovery.End();
+        }
+
+        return report;
     }
 
     // ReadReport on handles that are open.

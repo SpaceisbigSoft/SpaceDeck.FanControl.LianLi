@@ -314,6 +314,38 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.Contains("recovery step 2 of 2", RecoveryLines()[2], StringComparison.Ordinal);
     }
 
+    // The answer came after the step had stopped waiting for it, so the cooler is well again: a later fault
+    // is reopened as ever, with no request over the control endpoint.
+    [Fact]
+    public void AnAnswerThatComesAfterStepOne_EndsTheRecovery() {
+        Run(20);
+        _failsAtPacket = 1;
+        Run(1);
+        _hung = false;
+        _replyCommand = 0x8A;
+        _hid.OnCall += call => {
+            // The step reads up to 32 reports; what is read after them is the poll's.
+            if (RecoveryLines().Length == 2) {
+                _replyCommand = 0x81;
+            }
+        };
+        Run(4);
+        Assert.EndsWith("but no answer came", RecoveryLines()[1], StringComparison.Ordinal);
+
+        bool failed = false;
+        _answerWrite = _ => {
+            var transfer = new FakeHidTransfer { Error = failed ? 0 : 5 };
+            failed = true;
+            return transfer;
+        };
+        Run(25); // the next try, and the ten good seconds after it
+
+        Assert.True(failed);
+        Assert.Empty(_hid.OutputReports);
+        Assert.Equal(2, RecoveryLines().Length);
+        Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
+    }
+
     // Reports that answer something else, for ever: the step stops reading them.
     [Fact]
     public void RepliesToOtherCommands_AreNoAnswer() {
