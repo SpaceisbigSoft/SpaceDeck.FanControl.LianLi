@@ -2508,6 +2508,82 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.Contains("W4 list recovered", _log.Messages);
     }
 
+    // What the owner's log shows some five times an hour: one broken reply, a good one after it.
+    [Fact]
+    public void ABrokenListReply_IsAskedForAgainAtOnce_AndIsNoFailure() {
+        _rig.Records.Add(Group(1));
+        Build();
+        bool broken = true;
+        int requests = 0;
+        _rig.Receiver.Responder = packet => {
+            requests++;
+            byte[]? reply = _rig.ListReply(packet[1]);
+            if (!broken || reply is null) {
+                return reply;
+            }
+
+            broken = false;
+            byte[] tail = new byte[reply.Length];
+            Array.Copy(reply, 5, tail, 0, reply.Length - 5);
+            return tail;
+        };
+
+        Tick();
+
+        Assert.Equal(2, requests);
+        Assert.True(_rig.Records.Count == 1 && Controller.GetFanSpeed(0) != null);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("list failed", StringComparison.Ordinal));
+        Assert.Single(_log.Messages, m => m.StartsWith("W4: first broken list reply (", StringComparison.Ordinal));
+
+        Tick();
+        Assert.Equal(3, requests);
+
+        Controller.Dispose();
+        Assert.Contains("W4: 1 broken list reply(ies) before it was closed, each made good by asking again at once", _log.Messages);
+    }
+
+    // A receiver that keeps answering wrongly is asked twice in the first second only.
+    [Fact]
+    public void AReceiverThatKeepsAnsweringWrongly_IsAskedTwiceOnce_ThenOnceASecond() {
+        _rig.Records.Add(Group(1));
+        Build();
+        int requests = 0;
+        _rig.Receiver.Responder = packet => {
+            requests++;
+            return B(0x55, 1);
+        };
+
+        Tick();
+        Assert.Equal(2, requests);
+        Assert.Contains("W4 list failed: the receiver's reply to the list request was not a list; it is read again next second", _log.Messages);
+
+        Tick();
+        Tick();
+        Assert.Equal(4, requests);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("made good", StringComparison.Ordinal));
+    }
+
+    // Eight broken replies an hour, all day: the bytes of the first, then one line an hour.
+    [Fact]
+    public void LogVolume_BrokenListRepliesAllDay_WriteOneLineAnHour() {
+        _rig.Records.Add(Group(1));
+        Build();
+        bool broken = false;
+        _rig.Receiver.Responder = packet => {
+            bool now = broken;
+            broken = false;
+            return now ? B(0x55, 1) : _rig.ListReply(packet[1]);
+        };
+        int startup = _log.Messages.Count;
+        using var loop = new ControllerLoop(4, Controller, _log, 1000, _clock);
+        LongRun.Run(loop, _clock, LongRun.Day, tick => broken = tick % 450 == 0);
+
+        IReadOnlyList<string> lines = LongRun.Since(_log, startup);
+        Assert.DoesNotContain(lines, m => m.Contains("list failed", StringComparison.Ordinal));
+        Assert.InRange(lines.Count(m => m.EndsWith("in the last hour, each made good by asking again at once", StringComparison.Ordinal)), 20, 24);
+        Assert.InRange(lines.Count, 21, 26);
+    }
+
     // RefreshList: get_page_cnt follows the receiver's count, growing and shrinking.
     [Fact]
     public void ThePageCount_FollowsTheReceiversCount() {
@@ -4748,8 +4824,9 @@ public sealed class WirelessControllerTests : IDisposable {
         LongRun.AssertLines(new[] {
             "W4 master failed: the transmitter did not answer the master query",
             "W4 list failed: the receiver's reply to the list request was not a list; it is read again next second",
-            "W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver",
+            // The second list request of the first second is the one read that puts the receiver first.
             "W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter",
+            "W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver",
             "W4:a00000000001 not heard for 30 list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
             "W4 master recovered",
             "W4: receiver answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
