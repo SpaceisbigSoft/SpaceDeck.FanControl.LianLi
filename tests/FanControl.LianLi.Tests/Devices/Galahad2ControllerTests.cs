@@ -1145,6 +1145,120 @@ public class Galahad2ControllerTests {
         Assert.Equal(4, BPackets(transport).Count);
     }
 
+    // The frame went out, so the request that fails behind it costs no frame and no pause, and is not read for.
+    [Fact]
+    public void AStatusRequestThatCannotBeWritten_IsLoggedOnce_AndTheFrameCountsAsSent() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        transport.FailWrite = IsStatusRequest;
+
+        for (int i = 0; i < 2; i++) {
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+        }
+
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Empty(transport.AnswerWaits);
+        Assert.Single(logger.Messages, m => m == "G0: the status after a screen frame could not be asked for or read (logged once until it is): simulated device write failure");
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("a screen frame could not be sent"));
+
+        transport.FailWrite = null;
+        clock.Advance(ScreenFrameTally.Interval);
+        controller.ApplyPending();
+        Assert.Single(logger.Messages, m => m.StartsWith("G0: screen frames in the last minute: 2 sent", StringComparison.Ordinal) && m.Contains(", 0 answered"));
+    }
+
+    // The answer has its whole limit however long the request took to write; the tally counts from the frame's end.
+    [Fact]
+    public void TheWaitForAnAnswer_StartsWhenTheStatusRequestIsWritten() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        TakeToWriteStatusRequest(transport, clock, TimeSpan.FromMilliseconds(100));
+        var reports = new Queue<byte[]>(new[] { CommandPacket.Build(0x8B), FrameAnswer, FrameAnswer });
+        transport.Answer = _ => {
+            clock.Advance(TimeSpan.FromMilliseconds(30));
+            return reports.Dequeue();
+        };
+
+        // The second is behind a cooler that has answered: a request that takes just the limit is not slow.
+        for (int i = 0; i < 2; i++) {
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+        }
+
+        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Equal(new[] { 100, 70, 100 }, transport.AnswerWaits);
+        handoff.OfferFrame(Jpeg(10));
+        transport.Answer = null;
+        controller.ApplyPending();
+        Assert.Equal(3, BPackets(transport).Count); // no pause
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("status request"));
+
+        clock.Advance(ScreenFrameTally.Interval);
+        controller.ApplyPending();
+        Assert.Single(logger.Messages, m => m.EndsWith("3 answered after 130.0 ms on average and 160.0 ms at most", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AStatusRequestSlowToWrite_StopsFramesForASecond_ThoughItIsAnswered_LoggedAtMostOnceAMinute() {
+        const string Slow = "G0: the status request after a screen frame took longer than 100 ms to write (101 ms), so no frames are sent for 1 s after each one like it (logged at most once a minute)";
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        TakeToWriteStatusRequest(transport, clock, TimeSpan.FromMilliseconds(101));
+
+        // Its first answer ever: nothing to compare it with yet, so the next frame goes out at once.
+        for (int i = 0; i < 2; i++) {
+            Assert.DoesNotContain(Slow, logger.Messages);
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+            Assert.Equal(i + 1, BPackets(transport).Count);
+        }
+
+        Assert.Single(logger.Messages, m => m == Slow);
+        clock.Advance(Galahad2Controller.UnansweredFramePause - TimeSpan.FromMilliseconds(1));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(2, BPackets(transport).Count);
+
+        // Slow again after the pause: paused again, and not logged again until a minute has passed.
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        controller.ApplyPending();
+        Assert.Equal(3, BPackets(transport).Count);
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(3, BPackets(transport).Count);
+        Assert.Single(logger.Messages, m => m == Slow);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Equal(4, BPackets(transport).Count);
+        Assert.Equal(2, logger.Messages.Count(m => m == Slow));
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("did not answer"));
+    }
+
+    // A clock that steps back while the request is written says nothing about how long it took.
+    [Fact]
+    public void AClockThatStepsBackWhileTheStatusRequestIsWritten_StopsNoFrames() {
+        var (controller, transport, clock, handoff, logger) = NewScreen();
+        TakeToWriteStatusRequest(transport, clock, TimeSpan.FromSeconds(-1));
+
+        for (int i = 0; i < 3; i++) {
+            handoff.OfferFrame(Jpeg(10));
+            controller.ApplyPending();
+        }
+
+        Assert.Equal(3, BPackets(transport).Count);
+        Assert.Equal(new[] { 100, 100, 100 }, transport.AnswerWaits);
+        Assert.DoesNotContain(logger.Messages, m => m.Contains("status request"));
+    }
+
+    private static bool IsStatusRequest(byte[] report) => report[0] == 0x01 && report[1] == 0x81;
+
+    private static void TakeToWriteStatusRequest(FakeDeviceTransport transport, FakeClock clock, TimeSpan time)
+        => transport.OnWrite = report => {
+            if (IsStatusRequest(report)) {
+                clock.Advance(time);
+            }
+        };
+
     // The log is the evidence when a cooler hangs, so one that answers now and then must not fill it.
     [Fact]
     public void ACoolerThatAnswersEverySecondFrame_IsLoggedAtMostOnceAMinute() {

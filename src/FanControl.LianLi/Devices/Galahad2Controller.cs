@@ -86,23 +86,26 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     public static readonly TimeSpan SlowFramePause = TimeSpan.FromSeconds(15);
 
     /// <summary>
-    /// How long the cooler has to answer the status request that follows a frame before the loop goes on
-    /// without. The answer is what paces the frames: a cooler still busy with one is not handed the next.
-    /// Short enough that a cooler that never answers holds up the duties and the status poll by about a
-    /// tenth of a second a frame. (A driver that does not take the read back holds it for up to the
-    /// transport's own second, once: that faults the handle.)
+    /// How long the cooler has to answer the status request that follows a frame, from when the request is
+    /// written, before the loop goes on without. The answer is what paces the frames: the next one waits for
+    /// it, on the inference that a cooler which answers has taken the frame before it. Short enough that a
+    /// cooler that never answers holds up the duties and the status poll by about a tenth of a second a
+    /// frame. A request that takes longer than this to write is a sign that the cooler is behind, as no
+    /// answer is (<see cref="UnansweredFramePause"/>). (A write, or a driver that does not take the read
+    /// back, holds the loop for up to the transport's own second.)
     /// </summary>
     public static readonly TimeSpan FrameAnswerTimeLimit = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
-    /// How long no frames are sent after one that a cooler which has answered others left unanswered: a
-    /// sign that it is behind, and its USB side has been seen to hang for good under a steady stream of
+    /// How long no frames are sent after one that a cooler which has answered others left unanswered, or
+    /// whose status request took longer than <see cref="FrameAnswerTimeLimit"/> to write: a sign that it
+    /// is behind, and its USB side has been seen to hang for good under a steady stream of
     /// frames sent without waiting. A cooler that has never answered one is not held back by this.
     /// </summary>
     public static readonly TimeSpan UnansweredFramePause = TimeSpan.FromSeconds(1);
 
-    // A cooler that answers some frames and not others is logged at most this often; the tally's line has
-    // the numbers.
+    // A cooler that answers some frames and not others, or is slow to take the request, is logged at most
+    // this often; the tally's line has the numbers.
     private static readonly TimeSpan UnansweredFrameLogInterval = TimeSpan.FromMinutes(1);
 
     // The most reports read while waiting for the answer after a frame: another program's may come before it.
@@ -113,8 +116,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private const long FrameCost = TimeSpan.TicksPerSecond;
     private const long FrameCreditLimit = FrameBurst * FrameCost;
 
-    // A cooler woken for each frame still polls its status no more than twice a second: L-Connect
-    // asks once a second, and nothing shows that a cooler wants to be asked more often.
+    // A cooler woken for each frame still has its status polled no more than twice a second, since the
+    // readings need no more: L-Connect asks once a second. This holds for the poll only: the cooler gets a
+    // status request behind every frame as well (AwaitFrameTaken), and answered each of them at 28.6 frames
+    // a second, after 27 ms on average and 49 ms at most (dev PC, 2026-12-24).
     private static readonly TimeSpan MinimumHandshakeGap = TimeSpan.FromMilliseconds(500);
 
     // Polls come every second; with none for this long the PC slept, and the time before the sleep says
@@ -194,7 +199,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     private TimeSpan _framesPause;                 // and for how long
     private bool _frameAnswered;                   // the cooler has answered a frame, ever
     private bool _frameAnswerMissing;              // the log's last word is that a frame went unanswered
-    private DateTime? _frameAnswerMissingLoggedUtc; // and when it last said so
+    private DateTime? _frameAnswerLateLoggedUtc;   // when it last said that, or that a request was slow to write
     private bool _frameAnswerFailing;              // reading an answer failed, logged once until one is read
     private readonly ScreenFrameTally _frameTally = new ScreenFrameTally();
 #if ENABLE_LIGHTING
@@ -623,20 +628,23 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     }
 
     // Write a status request behind the frame just written and read to its answer, past whatever else
-    // arrives before it, for up to FrameAnswerTimeLimit: the cooler takes what it is sent in order, so it
-    // has read the frame once it answers (that it does is inferred, not documented). A GA II LCD on
-    // firmware 1.6 sends nothing back for 0x0E itself, though other programs read for it. The answer's
-    // readings are left to the poll, which keeps its own schedule. No answer is not a fault: the frame went
-    // out, and the poll is what says whether the cooler still answers. A transfer that fails has
-    // faulted the transport, which reopens it on its own schedule; it costs nothing more here.
+    // arrives before it, for up to FrameAnswerTimeLimit from when the request is
+    // written: the cooler takes what it is sent in order, so it has read the frame once it answers (that it
+    // does is inferred, not documented). A GA II LCD on firmware 1.6 sends nothing back for 0x0E itself,
+    // though other programs read for it. The answer's readings are left to the poll, which keeps its own schedule. No answer is not a fault: the frame went
+    // out, and the poll is what says whether the cooler still answers. A request that took longer than the
+    // limit to write pauses the frames as no answer does, even when its answer comes. A transfer that fails
+    // has faulted the transport, which reopens it on its own schedule; it costs nothing more here.
     private void AwaitFrameTaken() {
-        DateTime now = _lastFrameEndedUtc;
+        DateTime now;
         try {
             _transport.Write(Galahad2Protocol.EncodeHandshakeRequest());
+            DateTime asked = _clock.UtcNow;
+            now = asked;
             for (int read = 0; read < MaxReportsPerFrameAnswer; read++) {
                 // Rounded up, so a remainder under a millisecond is still waited for; a clock that stepped
                 // back ends the wait.
-                int left = (int)Math.Ceiling((FrameAnswerTimeLimit - ClockSpan.Since(now, _lastFrameEndedUtc)).TotalMilliseconds);
+                int left = (int)Math.Ceiling((FrameAnswerTimeLimit - ClockSpan.Since(now, asked)).TotalMilliseconds);
                 if (left <= 0 || _transport.ReadIfAnswered(HandshakeReplyLength, left) is not byte[] report) {
                     break;
                 }
@@ -644,7 +652,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
                 now = _clock.UtcNow;
                 if (Galahad2Protocol.IsHandshakeReply(report)) {
                     _frameTally.Answered(_lastFrameEndedUtc, now);
-                    RecordFrameAnswer();
+                    RecordFrameAnswer(now, asked - _lastFrameEndedUtc);
                     return;
                 }
             }
@@ -667,10 +675,9 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _framesPause = UnansweredFramePause;
         }
 
-        if (!_frameAnswerMissing
-            && (_frameAnswerMissingLoggedUtc is not DateTime logged || ClockSpan.Since(now, logged) >= UnansweredFrameLogInterval)) {
+        if (!_frameAnswerMissing && FrameAnswerLogIsDue(now)) {
             _frameAnswerMissing = true;
-            _frameAnswerMissingLoggedUtc = now;
+            _frameAnswerLateLoggedUtc = now;
             _log.Write(string.Format(
                 CultureInfo.InvariantCulture,
                 _frameAnswered
@@ -682,14 +689,37 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
         }
     }
 
-    private void RecordFrameAnswer() {
+    // An answer read at now to a request that took asking to write; a clock that stepped back meanwhile
+    // makes that negative, which is not slow.
+    private void RecordFrameAnswer(DateTime now, TimeSpan asking) {
+        bool answeredBefore = _frameAnswered;
         _frameAnswerFailing = false;
         _frameAnswered = true;
         if (_frameAnswerMissing) {
             _frameAnswerMissing = false;
             _log.Write(string.Format(CultureInfo.InvariantCulture, "G{0}: the cooler answers after screen frames again", _index));
         }
+
+        if (!answeredBefore || asking <= FrameAnswerTimeLimit) {
+            return;
+        }
+
+        _framesPausedUtc = now;
+        _framesPause = UnansweredFramePause;
+        if (FrameAnswerLogIsDue(now)) {
+            _frameAnswerLateLoggedUtc = now;
+            _log.Write(string.Format(
+                CultureInfo.InvariantCulture,
+                "G{0}: the status request after a screen frame took longer than {1:0} ms to write ({2:0} ms), so no frames are sent for {3:0} s after each one like it (logged at most once a minute)",
+                _index,
+                FrameAnswerTimeLimit.TotalMilliseconds,
+                asking.TotalMilliseconds,
+                UnansweredFramePause.TotalSeconds));
+        }
     }
+
+    private bool FrameAnswerLogIsDue(DateTime now)
+        => _frameAnswerLateLoggedUtc is not DateTime logged || ClockSpan.Since(now, logged) >= UnansweredFrameLogInterval;
 
     // A clock that stepped back since the pause began ends it (ClockSpan.Since), rather than holding
     // frames back for as long as it went.

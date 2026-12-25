@@ -168,21 +168,26 @@ are a JPEG's.
   at up to thirty a second that come a timer tick early or late are all sent, and one without a token waits for a
   later tick, replaced by any newer one. A strict thirtieth of a second between frames held back each frame that came
   a little early until the next replaced it. A frame is sent between two ticks' duties, so it delays a fan or pump
-  write by at most one frame's transfer. A frame still being written after 1 s has the rest of its packets dropped, and
-  the cut comes only between packets, so the worst delay is about 1 s plus one bounded HID write. Since a frame wakes the loop, the cooler's status is asked for at most every
-  half second however often it is woken. A frame is never the write that reopens a
-  cooler that is off the bus: it waits (and expires) instead. While the cooler does not answer, frames are dropped as
-  they come.
+  write by one frame's transfer plus the status request behind it and the wait for its answer (below). A frame still
+  being written after 1 s has the rest of its packets dropped, and the cut comes only between packets, so a frame's
+  transfer takes about 1 s plus one bounded HID write at worst; the request is one more bounded write, and the wait is
+  up to 100 ms. Since a frame wakes the loop, the status poll runs at most every half second however often the loop is
+  woken; that holds for the poll only, since the cooler gets a status request behind every frame as well. A frame is
+  never the write that reopens a cooler that is off the bus: it waits (and expires) instead. While the cooler
+  does not answer, frames are dropped as they come.
 - **Waiting for the cooler.** The cooler sends nothing back for a frame (listened to on the dev PC, `0x7395` firmware
   1.6, 2026-12-24: 40 seconds of frames, status replies only), though lian-li-linux and CaseHUD read for an answer. So
-  behind each frame the plugin sends the status request (0x81), which the cooler does answer, and waits up to 100 ms for
-  that before it sends anything else, reading past other reports: a cooler still busy with one frame is not handed the
-  next. Until 2.0.180 frames went out blind: on the dev PC the cooler's USB side hung four times within 18 hours of
+  behind each frame the plugin sends the status request (0x81), which the cooler does answer, and waits up to 100 ms
+  from when the request is written for that before it sends anything else, reading past other reports. The next frame
+  thus waits for the answer; that a cooler which answers has finished with the frame before it is an inference, not
+  documented. Measured on the dev PC (2026-12-24): 28.6 frames a second, every one answered, 27 ms on average and 49 ms
+  at most. Until 2.0.180 frames went out blind: on the dev PC the cooler's USB side hung four times within 18 hours of
   moving pictures at 24 to 30 a second (2026-12-24), and not once in the 4 days before at one picture every two seconds.
   That sending blind was the cause is a guess that fits, not proven. A missing answer is not an error, since the status
   poll says whether the cooler answers; but once it has answered behind a frame, one it leaves unanswered stops frames
-  for a second. A cooler that never answers is sent them all, each after its wait. The readings in these answers are
-  not used: the poll keeps its own schedule.
+  for a second, and so does a status request that takes longer than 100 ms to write, even when its answer comes. A
+  cooler that never answers is sent them all, each after its wait. The readings in these answers are not used: the poll
+  keeps its own schedule.
 - **What it costs.** Once a minute while frames are sent, `plugin.log` has one line per cooler (`ScreenFrameTally`):
   `G0: screen frames in the last minute: 1740 sent, 12 dropped before sending (replaced by a newer one or expired),
   21.4 ms average and 48.0 ms longest to write one, 38211 bytes average, 1740 answered after 9.8 ms on average and 31.0

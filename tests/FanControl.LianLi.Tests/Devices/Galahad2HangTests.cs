@@ -27,7 +27,9 @@ public sealed class Galahad2HangTests : IDisposable {
     private readonly CoolerHandoff _handoff;
     private readonly Galahad2Controller _controller;
     private readonly ControllerLoop _loop;
-    private bool _hung;
+    private bool _hung;              // no transfer completes
+    private bool _readsHung;         // writes go through, and no read completes
+    private bool _hangsAfterFrame;   // the next frame's last packet is the last transfer to complete
 
     public Galahad2HangTests() {
         _handoff = new CoolerHandoff(_clock);
@@ -40,10 +42,13 @@ public sealed class Galahad2HangTests : IDisposable {
             if (call.StartsWith("WriteFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
                 _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung });
+                if (_hangsAfterFrame && call.EndsWith(" 1024", StringComparison.Ordinal)) {
+                    _hung = true; // the test's frame is one packet, the only report this long
+                }
             } else if (call.StartsWith("ReadFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
                 byte[] reply = CommandPacket.Build(0x81, 0x04, 0xB0, 0x0A, 0xF0, 1, 30, 5);
-                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung, Reply = reply });
+                _hid.Transfers.Enqueue(new FakeHidTransfer { Pending = _hung || _readsHung, Reply = reply });
             }
         };
     }
@@ -104,6 +109,55 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet.Take(64).SequenceEqual(Galahad2Protocol.EncodeFollowMotherboardPump()));
         Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
         Assert.Equal("G0: the cooler answers again", _log.Faults.First(line => line.Contains("answers again", StringComparison.Ordinal)));
+    }
+
+    // The cooler takes every packet and answers nothing.
+    [Fact]
+    public void AHangOfReadsOnly_StopsTheFrames_ClearsTheReadings_AndEndsByItself() {
+        _controller.SetTarget(0, 40);
+        Run(20);
+        _readsHung = true;
+        Run(20);
+        Assert.Null(_controller.GetTemperature(0));
+        Assert.Equal(DeviceHealth.NotAnswering, _controller.Condition.Health);
+
+        int writtenWhenSilent = _hid.Written.Count;
+        int linesWhenSilent = _log.Messages.Count;
+        Run(600);
+        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x02);
+        Assert.InRange(_log.Messages.Count - linesWhenSilent, 0, 15);
+
+        _readsHung = false;
+        writtenWhenSilent = _hid.Written.Count;
+        Run(45);
+        Assert.Equal(30.5f, _controller.GetTemperature(0));
+        Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
+        Assert.Contains(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x02);
+    }
+
+    // The frame went out whole, so it is the status request behind it that finds the hang.
+    [Fact]
+    public void AHangRightAfterAFrame_IsFoundByTheStatusRequest_AndStopsTheFrames() {
+        _controller.SetTarget(0, 40);
+        Run(20);
+        int writtenBefore = _hid.Written.Count;
+        _hangsAfterFrame = true;
+        Run(20);
+
+        Assert.Single(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
+        byte[] next = _hid.Written.Skip(writtenBefore).SkipWhile(packet => packet[0] != 0x02).ElementAt(1);
+        Assert.Equal(Galahad2Protocol.EncodeHandshakeRequest(), next.Take(64));
+        Assert.Single(_log.Messages, line => line.StartsWith("G0: the status after a screen frame could not be asked for or read", StringComparison.Ordinal));
+        Assert.DoesNotContain(_log.Messages, line => line.Contains("a screen frame could not be sent", StringComparison.Ordinal));
+        Assert.Null(_controller.GetTemperature(0));
+        Assert.Equal(DeviceHealth.NotAnswering, _controller.Condition.Health);
+
+        _hangsAfterFrame = false;
+        _hung = false;
+        writtenBefore = _hid.Written.Count;
+        Run(45);
+        Assert.Equal(30.5f, _controller.GetTemperature(0));
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x02);
     }
 
     // The commands that could change the cooler for good, or reset it and stop its pump for a moment:
