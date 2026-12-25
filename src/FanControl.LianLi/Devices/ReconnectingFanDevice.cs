@@ -310,7 +310,17 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
             _attempts++;
         }
 
-        _runInBackground(Rebuild);
+        try {
+            _runInBackground(Rebuild);
+        } catch {
+            // No thread to be had: the next try is not held back by a rebuild that never began.
+            lock (_lock) {
+                _building = false;
+            }
+
+            throw;
+        }
+
         return null;
     }
 
@@ -364,7 +374,23 @@ internal sealed class ReconnectingFanDevice : IFanDevice, ITemperatureSource, IF
             return;
         }
 
-        if (!Adopt(built)) {
+        bool adopted;
+        try {
+            adopted = Adopt(built);
+        }
+#pragma warning disable CA1031 // resilience: an exception escaping this thread would end FanControl's process
+        catch (Exception ex) {
+            // The controller is in use already when it is only the telling of it that failed.
+            lock (_lock) {
+                _building = false;
+                adopted = ReferenceEquals(_connection?.Inner, built);
+            }
+
+            _log.Write(string.Format(CultureInfo.InvariantCulture, "C{0} taking over the rebuilt controller failed: {1}", _index, ex));
+        }
+#pragma warning restore CA1031
+
+        if (!adopted) {
             DisposeUnadopted(built);
         }
     }

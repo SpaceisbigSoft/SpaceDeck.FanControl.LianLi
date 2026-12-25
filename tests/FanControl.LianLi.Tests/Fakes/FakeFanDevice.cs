@@ -66,7 +66,10 @@ internal sealed class FakeFanDevice : IFanDevice, ITemperatureSource {
 
     public bool IsChannelPopulated(int channel) => PopulationFault is null ? !UnpopulatedChannels.Contains(channel) : throw PopulationFault;
 
-    public ChannelDescriptor Describe(int channel) => _channels[channel];
+    /// <summary>When set, <see cref="Describe"/> throws this.</summary>
+    public Exception? DescribeFault { get; set; }
+
+    public ChannelDescriptor Describe(int channel) => DescribeFault is null ? _channels[channel] : throw DescribeFault;
 
     public TemperatureDescriptor DescribeTemperature(int index) => _temperatures[index];
 

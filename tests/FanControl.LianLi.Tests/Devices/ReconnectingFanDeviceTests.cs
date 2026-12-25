@@ -767,4 +767,40 @@ public class ReconnectingFanDeviceTests {
 
         LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device feature-report failure"), LongRun.Since(logger, startup));
     }
+
+    // The rebuild runs on a thread of the plugin's own, where an escaping exception ends FanControl's
+    // process: one thrown while the rebuilt controller is taken over is logged, and the controller let go.
+    [Fact]
+    public void ARebuiltControllerThatCannotBeTakenOver_IsLoggedAndReleased_AndTriedAgain() {
+        var logger = new FakeLogger();
+        var clock = new FakeDeviceCallClock();
+        var broken = new FakeFanDevice("ctl/0", "ctl/1") { DescribeFault = new InvalidOperationException("no such channel") };
+        var working = new FakeFanDevice("ctl/0", "ctl/1");
+        var built = new Queue<IFanDevice>(new[] { broken, working });
+        var device = NewDevice(() => built.Dequeue(), logger, clock: clock);
+
+        device.ApplyPending();
+        Assert.True(broken.IsDisposed);
+        Assert.False(device.IsConnected);
+        Assert.Contains(logger.Messages, m => m.StartsWith("C0 taking over the rebuilt controller failed: System.InvalidOperationException: no such channel", StringComparison.Ordinal));
+
+        clock.NowMilliseconds += DoublingBackoff.DeviceMaximumGapMilliseconds;
+        device.ApplyPending();
+        Assert.True(device.IsConnected);
+        Assert.False(working.IsDisposed);
+    }
+
+    [Fact]
+    public void ASubscriberThatFails_LeavesTheRebuiltControllerInUse() {
+        var logger = new FakeLogger();
+        var working = new FakeFanDevice("ctl/0", "ctl/1");
+        var device = NewDevice(() => working, logger);
+        device.Adopted += (_, _) => throw new InvalidOperationException("subscriber");
+
+        device.ApplyPending();
+
+        Assert.True(device.IsConnected);
+        Assert.False(working.IsDisposed);
+        Assert.Contains(logger.Messages, m => m.Contains("subscriber", StringComparison.Ordinal));
+    }
 }
