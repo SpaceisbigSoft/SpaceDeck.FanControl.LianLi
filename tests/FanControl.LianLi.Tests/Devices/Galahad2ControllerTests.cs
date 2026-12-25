@@ -569,8 +569,8 @@ public class Galahad2ControllerTests {
         controller.ApplyPending();
 
         Assert.Equal(2, transport.Writes.Count);
-        Assert.Equal(Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40), transport.Writes[0]);
-        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), transport.Writes[1]);
+        Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), transport.Writes[0]); // before a fan write that may fail
+        Assert.Equal(Galahad2Protocol.EncodeSetFan(VisionProductId, motherboardSync: false, dutyPercent: 40), transport.Writes[1]);
         Assert.Single(logger.Messages, m => m.Contains("follow the motherboard"));
         Assert.Contains("Set G0:fan = 40%", logger.Messages);
     }
@@ -1204,33 +1204,29 @@ public class Galahad2ControllerTests {
         var (controller, transport, clock, handoff, logger) = NewScreen();
         TakeToWriteStatusRequest(transport, clock, TimeSpan.FromMilliseconds(101));
 
-        // Its first answer ever: nothing to compare it with yet, so the next frame goes out at once.
-        for (int i = 0; i < 2; i++) {
-            Assert.DoesNotContain(Slow, logger.Messages);
-            handoff.OfferFrame(Jpeg(10));
-            controller.ApplyPending();
-            Assert.Equal(i + 1, BPackets(transport).Count);
-        }
+        handoff.OfferFrame(Jpeg(10));
+        controller.ApplyPending();
+        Assert.Single(BPackets(transport));
 
         Assert.Single(logger.Messages, m => m == Slow);
         clock.Advance(Galahad2Controller.UnansweredFramePause - TimeSpan.FromMilliseconds(1));
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
-        Assert.Equal(2, BPackets(transport).Count);
+        Assert.Single(BPackets(transport));
 
         // Slow again after the pause: paused again, and not logged again until a minute has passed.
         clock.Advance(TimeSpan.FromMilliseconds(1));
         controller.ApplyPending();
-        Assert.Equal(3, BPackets(transport).Count);
+        Assert.Equal(2, BPackets(transport).Count);
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
-        Assert.Equal(3, BPackets(transport).Count);
+        Assert.Equal(2, BPackets(transport).Count);
         Assert.Single(logger.Messages, m => m == Slow);
 
         clock.Advance(TimeSpan.FromMinutes(1));
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
-        Assert.Equal(4, BPackets(transport).Count);
+        Assert.Equal(3, BPackets(transport).Count);
         Assert.Equal(2, logger.Messages.Count(m => m == Slow));
         Assert.DoesNotContain(logger.Messages, m => m.Contains("did not answer"));
     }
@@ -1887,12 +1883,12 @@ public class Galahad2ControllerTests {
             "poll err C0: simulated device write failure",
             "G0: the cooler is not answering (NoReply), for 15 s now, so its readings are cleared and no screen frames are sent until it answers; last frame: none",
             "G0 reconnected: setup replayed (transport generation 1)",
-            "Set G0:fan = 50%",
         };
         if (productId == VisionProductId) {
             expected.Add("Set G0:pump to follow the motherboard's PWM header");
         }
 
+        expected.Add("Set G0:fan = 50%");
         expected.Add("G0: the cooler answers again");
         expected.Add("apply C0 recovered after 3587 failed tick(s)");
         expected.Add("poll C0 recovered after 3600 failed tick(s)");
@@ -1920,11 +1916,11 @@ public class Galahad2ControllerTests {
             string g = generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
             firstRuns.Add("poll err C0: simulated device write failure");
             firstRuns.Add("G0 reconnected: setup replayed (transport generation " + g + ")");
-            firstRuns.Add("Set G0:fan = 50%");
             if (productId == VisionProductId) {
                 firstRuns.Add("Set G0:pump to follow the motherboard's PWM header");
             }
 
+            firstRuns.Add("Set G0:fan = 50%");
             firstRuns.Add("poll C0 recovered after 1 failed tick(s)");
         }
         LongRun.AssertLines(LongRun.FlappingDayLines(firstRuns, "poll: simulated device write failure"), LongRun.Since(log, startup));

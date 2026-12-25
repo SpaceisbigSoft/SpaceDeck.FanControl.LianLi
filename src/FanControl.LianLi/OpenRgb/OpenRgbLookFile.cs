@@ -125,6 +125,11 @@ internal sealed class OpenRgbLookFile {
 
         lock (_gate) {
             SortedDictionary<string, Galahad2RingLook> looks = Looks(log);
+            if (_unread) {
+                Note(log, "OpenRGB: the screen ring's look for " + id + " could not be forgotten in " + _path + ": it could not be read just now");
+                return;
+            }
+
             if (!looks.Remove(id)) {
                 Note(log, "OpenRGB: no screen ring look was saved for " + id + "; L-Connect's look is replayed at the next start");
                 return;

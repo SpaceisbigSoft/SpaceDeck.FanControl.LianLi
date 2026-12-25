@@ -29,7 +29,7 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
     private static readonly string[] Controls = { "LianLi/1/ch0/ctl", Group + "/ctl" };
 
     private static readonly string[] Readings = {
-        "LianLi/1/ch0/fan", "LianLi/1/ch1/fan", "LianLi/1/coolant/temp", Group + "/fan",
+        "LianLi/1/ch0/fan", "LianLi/1/ch1/fan", "LianLi/1/coolant/temp", Group + "/f0/fan", Group + "/f1/fan", Group + "/f2/fan",
     };
 
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "lianli-oldstate-" + Guid.NewGuid().ToString("N"));
@@ -44,29 +44,28 @@ public sealed class LianLiPluginOldStateTests : IDisposable {
 
     public void Dispose() => TempDirectory.Delete(_directory);
 
-    // The earlier version's layout, member for member: no time it was saved, and no kept indices.
+    // Written by the earlier version itself (f6036df), run on these three devices. It has no time it was
+    // saved and no kept indices.
+    private const string WrittenByTheOldVersion = """
+        {"version":1,"controllers":[{"key":"\\\\?\\usb#vid_0416&pid_8040#6&1&0&2#{dee824ef-729b-4a0e-9c14-b7117d33a817}","lastSeen":"2026-12-24T20:00:00.0000000Z","kind":"WirelessTransmitter","index":0,"devices":[{"vendorId":1046,"productId":32832,"path":"\\\\?\\usb#vid_0416&pid_8040#6&1&0&2#{dee824ef-729b-4a0e-9c14-b7117d33a817}","containerId":null,"maxOutputReportLength":0},{"vendorId":1046,"productId":32833,"path":"\\\\?\\usb#vid_0416&pid_8041#6&1&0&3#{dee824ef-729b-4a0e-9c14-b7117d33a817}","containerId":null,"maxOutputReportLength":0}],
+        "channels":[{"controlId":"LianLi/wa00000000001/ctl","controlName":"Lian Li UNI FAN Wireless 000001","rpmId":"LianLi/wa00000000001/f0/fan","rpmName":"Lian Li UNI FAN Wireless 000001 Fan 1 RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"}],
+        "fanSpeeds":[{"id":"LianLi/wa00000000001/f0/fan","name":"Lian Li UNI FAN Wireless 000001 Fan 1 RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"},{"id":"LianLi/wa00000000001/f1/fan","name":"Lian Li UNI FAN Wireless 000001 Fan 2 RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"},{"id":"LianLi/wa00000000001/f2/fan","name":"Lian Li UNI FAN Wireless 000001 Fan 3 RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"}],
+        "temperatures":[]},
+        {"key":"\\\\?\\hid#vid_0416&pid_7395&mi_01#8&1a2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}","lastSeen":"2026-12-24T20:00:00.0000000Z","kind":"Galahad2","index":1,"devices":[{"vendorId":1046,"productId":29589,"path":"\\\\?\\hid#vid_0416&pid_7395&mi_01#8&1a2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}","containerId":null,"maxOutputReportLength":1024}],
+        "channels":[{"controlId":"LianLi/1/ch0/ctl","controlName":"Lian Li GA II LCD Fan","rpmId":"LianLi/1/ch0/fan","rpmName":"Lian Li GA II LCD Fan RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"}],
+        "fanSpeeds":[{"id":"LianLi/1/ch0/fan","name":"Lian Li GA II LCD Fan RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"},{"id":"LianLi/1/ch1/fan","name":"Lian Li GA II LCD Pump RPM","lastSeen":"2026-12-24T20:00:00.0000000Z"}],
+        "temperatures":[{"id":"LianLi/1/coolant/temp","name":"Lian Li GA II LCD Coolant","lastSeen":"2026-12-24T20:00:00.0000000Z"}]}]}
+        """;
+
+    // As it is on a PC whose first version still showed the pump's control, before the pump was handed to
+    // the board's header.
+    private const string PumpControl =
+        """,{"controlId":"LianLi/1/ch1/ctl","controlName":"Lian Li Galahad #2 Pump","rpmId":"LianLi/1/ch1/fan","rpmName":"Lian Li Galahad #2 Pump RPM","lastSeen":"2026-12-24T18:00:00.0000000Z"}""";
+
     private static string OldFile {
         get {
-            const string Seen = "\"2026-12-24T20:00:00.0000000Z\"";
-            string Sensor(string id, string name) => "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"lastSeen\":" + Seen + "}";
-            string Channel(string id, string name) => "{\"controlId\":\"" + id + "/ctl\",\"controlName\":\"" + name + "\",\"rpmId\":\"" + id
-                + "/fan\",\"rpmName\":\"" + name + " RPM\",\"lastSeen\":" + Seen + "}";
-            string Device(int product, string path) => "{\"vendorId\":1046,\"productId\":" + product + ",\"path\":\"" + path.Replace("\\", "\\\\", StringComparison.Ordinal)
-                + "\",\"containerId\":null,\"maxOutputReportLength\":" + (product == 0x7395 ? 1024 : 0) + "}";
-            string Controller(string key, string kind, int index, string devices, string channels, string speeds, string temperatures)
-                => "{\"key\":\"" + key.Replace("\\", "\\\\", StringComparison.Ordinal) + "\",\"lastSeen\":" + Seen + ",\"kind\":\"" + kind + "\",\"index\":" + index
-                    + ",\"devices\":[" + devices + "],\"channels\":[" + channels + "],\"fanSpeeds\":[" + speeds + "],\"temperatures\":[" + temperatures + "]}";
-            return "{\"version\":1,\"controllers\":["
-                + Controller(
-                    TransmitterPath, "WirelessTransmitter", 0, Device(0x8040, TransmitterPath) + "," + Device(0x8041, ReceiverPath),
-                    Channel(Group, "Lian Li UNI FAN TL V2 Wireless 000001"), Sensor(Group + "/fan", "Lian Li UNI FAN TL V2 Wireless 000001 RPM"), string.Empty)
-                + ","
-                + Controller(
-                    CoolerPath, "Galahad2", 1, Device(0x7395, CoolerPath),
-                    Channel("LianLi/1/ch0", "Lian Li GA II LCD Fan") + "," + Channel("LianLi/1/ch1", "Lian Li GA II LCD Pump"),
-                    Sensor("LianLi/1/ch0/fan", "Lian Li GA II LCD Fan RPM") + "," + Sensor("LianLi/1/ch1/fan", "Lian Li GA II LCD Pump RPM"),
-                    Sensor("LianLi/1/coolant/temp", "Lian Li GA II LCD Coolant"))
-                + "]}";
+            int cooler = WrittenByTheOldVersion.IndexOf("LianLi/1/ch0/ctl", StringComparison.Ordinal);
+            return WrittenByTheOldVersion.Insert(WrittenByTheOldVersion.IndexOf('}', cooler) + 1, PumpControl);
         }
     }
 

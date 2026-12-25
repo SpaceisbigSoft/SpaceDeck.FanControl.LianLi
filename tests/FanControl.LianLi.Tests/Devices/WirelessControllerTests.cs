@@ -1163,12 +1163,11 @@ public sealed class WirelessControllerTests : IDisposable {
         Assert.False(_processState.IsBoundToMaster(MacText(2)));
     }
 
-    // WinUsb.RfRead: L-Connect's iReadErr is one static count across both dongles, reset by any
-    // read that carries something. A receiver that answers nothing while the transmitter answers
-    // the master query each second is never reset by it; once both go quiet, the fifth empty read
-    // in a row resets the dongle it was read from through its partner.
+    // WinUsb.RfRead: L-Connect's iReadErr is one static count across both dongles, reset by any read that
+    // carries something, so it never resets a receiver that answers nothing while the transmitter answers
+    // the master query each second. The plugin counts each dongle's own as well and does.
     [Fact]
-    public void ASilentReceiver_IsNotResetWhileTheTransmitterAnswers_AndTheFifthEmptyReadAcrossBothResetsItsDongle() {
+    public void ASilentReceiver_IsResetThoughTheTransmitterAnswers_AndTheRunEndsWhenItAnswers() {
         _rig.Records.Add(Group(1));
         Build();
         _rig.ReceiverSilent = true;
@@ -1178,33 +1177,24 @@ public sealed class WirelessControllerTests : IDisposable {
             Tick();
         }
 
-        Assert.DoesNotContain(_rig.Transmitter.Writes, w => w[0] == 0x15);
+        Assert.Equal(2, _rig.Transmitter.Writes.Count(w => w[0] == 0x15));
         Assert.DoesNotContain(_rig.Receiver.Writes, w => w[0] == 0x15);
+        Assert.Single(_log.Messages, m => m == "W4: receiver read nothing 5 times in a row while the transmitter answers; reset it through the transmitter");
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("answered again", StringComparison.Ordinal));
 
-        // Both quiet, the count at one from the last list read: the master query's read (2), the
-        // list's (3), the query's (4), then the list's again is the fifth, so the receiver is reset.
+        // Both quiet: the transmitter is reset too, through the receiver.
         _rig.MasterAnswers = false;
-        Tick();
-        Assert.DoesNotContain(_rig.Transmitter.Writes, w => w[0] == 0x15);
-        Tick();
+        for (int second = 0; second < 6; second++) {
+            Tick();
+        }
 
-        Assert.Single(_rig.Transmitter.Writes, w => w[0] == 0x15);
-        Assert.DoesNotContain(_rig.Receiver.Writes, w => w[0] == 0x15);
-        Assert.Contains("W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter", _log.Messages);
-
-        // The count starts again: two more ticks bring it to four, and the query's read is the fifth.
-        Tick();
-        Tick();
-        Assert.DoesNotContain(_rig.Receiver.Writes, w => w[0] == 0x15);
-        Tick();
-        Assert.Single(_rig.Receiver.Writes, w => w[0] == 0x15);
-
-        // Each dongle's first reset of a run is logged, and the answer that ends it says how many
-        // each took.
-        Assert.Contains("W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver", _log.Messages);
+        Assert.Contains(_rig.Receiver.Writes, w => w[0] == 0x15);
         _rig.MasterAnswers = true;
         Tick();
-        Assert.Contains("W4: transmitter answered again after 1 reset(s) of the transmitter and 1 of the receiver for reading nothing", _log.Messages);
+        Assert.DoesNotContain(_log.Messages, m => m.Contains("answered again", StringComparison.Ordinal));
+        _rig.ReceiverSilent = false;
+        Tick();
+        Assert.Single(_log.Messages, m => m.StartsWith("W4: receiver answered again after ", StringComparison.Ordinal));
     }
 
     // A master query answered with a running clock but no address leaves the controller without
@@ -4737,8 +4727,8 @@ public sealed class WirelessControllerTests : IDisposable {
             "W4: transmitter read nothing for the 5th time in a row across both dongles; reset it through the receiver",
             "W4: receiver read nothing for the 5th time in a row across both dongles; reset it through the transmitter",
             "W4:a00000000001 not heard for 30 list reads; dropped from the device list as L-Connect drops it, reading no speed until it returns",
-            "W4: receiver answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
             "W4 master recovered",
+            "W4: receiver answered again after 720 reset(s) of the transmitter and 720 of the receiver for reading nothing",
             "W4 list recovered",
             "W4:a00000000001 heard again",
             "W4:a00000000001 bound to this master: type 0, 2 fan(s), receiver slot 1, channel 8",

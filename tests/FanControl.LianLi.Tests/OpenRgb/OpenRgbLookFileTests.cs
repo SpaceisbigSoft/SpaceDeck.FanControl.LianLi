@@ -123,10 +123,10 @@ public sealed class OpenRgbLookFileTests : IDisposable {
         using (new FileStream(looks.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
             Assert.Empty(looks.Load(_log));
             looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log);
+            looks.Remove("LianLi/0", _log);
             looks.Flush(_log);
         }
 
-        Assert.Contains(_log.Messages, m => m.EndsWith("it could not be read just now, so it is left as it is", StringComparison.Ordinal));
         Assert.Equal(new[] { "LianLi/0" }, Looks().Load(_log).Keys);
 
         looks.Save("LianLi/1", Galahad2RingLook.DirectOf(Red), _log);
@@ -206,12 +206,16 @@ public sealed class OpenRgbLookFileTests : IDisposable {
     [Fact]
     public void ARemoveThatCannotWrite_IsLogged() {
         Looks().Save("LianLi/0", Galahad2RingLook.DirectOf(Red), _log);
-        Directory.CreateDirectory(Looks().FilePath); // no file can be put where a folder is
+        OpenRgbLookFile looks = Looks();
+        _ = looks.Load(_log);
+        File.Delete(looks.FilePath);
+        Directory.CreateDirectory(looks.FilePath); // no file can be put where a folder is
+        _clock.NowMilliseconds += OpenRgbLookFile.MinimumLineGapMilliseconds;
 
-        Looks().Remove("LianLi/0", _log);
+        looks.Remove("LianLi/0", _log);
 
         Assert.Contains(_log.Messages, m => m.StartsWith("OpenRGB: the screen ring's look for LianLi/0 could not be forgotten in ", StringComparison.Ordinal));
-        Assert.Equal(new[] { "LianLi/0" }, Looks().Load(_log).Keys);
+        Assert.Empty(Directory.GetFiles(_directory)); // nor is a temporary file left
     }
 
     private Galahad2RingLook SavedLook() => new OpenRgbLookFile(_directory, new FakeDeviceCallClock()).Load(new FakeLogger())["LianLi/0"];

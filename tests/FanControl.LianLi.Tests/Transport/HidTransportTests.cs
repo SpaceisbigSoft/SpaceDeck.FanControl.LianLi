@@ -1132,6 +1132,7 @@ public class HidTransportTests {
 
             try {
                 transport.SetFeature(new byte[] { 0xE0 });
+                _ = transport.GetInputReport(0xE0, 65); // the answer that says it works, as a hub's speed is
                 run = 0;
             } catch (IOException) {
                 failed++;
