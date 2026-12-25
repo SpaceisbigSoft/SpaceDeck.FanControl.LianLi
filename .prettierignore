@@ -9,3 +9,7 @@ TestResults/
 # Worktrees and the vendored host-contract assemblies (FanControl.Plugins.dll + .xml)
 .worktrees/
 src/FanControl.LianLi/dlls/
+
+# SpaceDeck's own pages are wrapped by hand; Prettier would join every paragraph into one line.
+SPACEDECK.md
+docs/spacedeck-findings-for-upstream.md

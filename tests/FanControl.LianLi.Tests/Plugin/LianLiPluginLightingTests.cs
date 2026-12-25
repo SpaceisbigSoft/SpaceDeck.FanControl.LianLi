@@ -357,8 +357,7 @@ public sealed class LianLiPluginLightingTests : IDisposable {
     // FanControl may read L-Connect's folder as SYSTEM, and any standard user can add to it: a look
     // saved in a folder L-Connect did not make is logged with its owner and not replayed.
     [Fact]
-    public void Initialize_ALookInAFolderNotOwnedBySystemOrAdministrators_IsNotReplayed()
-    {
+    public void Initialize_ALookInAFolderNotOwnedBySystemOrAdministrators_IsNotReplayed() {
         WriteSavedLook();
         string folder = Path.Combine(_configDir, "controller");
         _lConnect.Owners.Owners[folder] = FakeFileOwnerApi.UserSid;
