@@ -363,7 +363,10 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     public void ApplyPending() {
         ReplaySetupIfReconnected();
 
-        for (int ch = 0; ch < Channels; ch++) {
+        for (int i = 0; i < Channels; i++) {
+            // A pump that follows the motherboard's header is handed to it before the fan is written, so a
+            // fan write that keeps failing never leaves the pump on an earlier source.
+            int ch = _pumpFollowsMotherboard ? Channels - 1 - i : i;
             int target;
             int lastWritten;
             DateTime lastWrite;
@@ -644,7 +647,8 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     }
 
     // Write a status request behind the frame just written and read to its answer, past whatever else
-    // arrives before it, for up to FrameAnswerTimeLimit from when the request is
+    // arrives before it (an answer carries no number to tie it to its request, so a late one to an earlier
+    // request counts too), for up to FrameAnswerTimeLimit from when the request is
     // written: the cooler takes what it is sent in order, so it has read the frame once it answers (that it
     // does is inferred, not documented). A GA II LCD on firmware 1.6 sends nothing back for 0x0E itself,
     // though other programs read for it. The answer's readings are left to the poll, which keeps its own schedule. No answer is not a fault: the frame went
@@ -708,7 +712,6 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
     // An answer read at now to a request that took asking to write; a clock that stepped back meanwhile
     // makes that negative, which is not slow.
     private void RecordFrameAnswer(DateTime now, TimeSpan asking) {
-        bool answeredBefore = _frameAnswered;
         _frameAnswerFailing = false;
         _frameAnswered = true;
         if (_frameAnswerMissing) {
@@ -716,7 +719,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             _log.Write(string.Format(CultureInfo.InvariantCulture, "G{0}: the cooler answers after screen frames again", _index));
         }
 
-        if (!answeredBefore || asking <= FrameAnswerTimeLimit) {
+        if (asking <= FrameAnswerTimeLimit) {
             return;
         }
 
@@ -816,7 +819,8 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             }
         }
 
-        if (_silent || _transport.IsFaulted || _handoff.PeekLook() is not Galahad2RingLook look) {
+        // A pause after a slow or unanswered frame spares the cooler everything but its duties and polls.
+        if (_silent || _transport.IsFaulted || FramesPaused(now) || _handoff.PeekLook() is not Galahad2RingLook look) {
             return;
         }
 
