@@ -5,11 +5,10 @@ namespace FanControl.LianLi.Protocol;
 
 /// <summary>
 /// Pure encoder for the Galahad II Vision LCD's screen commands. They go out as "B packets", whole
-/// 1024-byte output reports with report id 0x02, or as "C packets", 512-byte ones with report id 0x03:
-/// the same 11-byte header, then up to 1013 or 501 bytes of payload each, a longer payload split across
-/// as many packets as it takes. The ring's colors use B packets. A JPEG uses C packets, on trial since the
-/// cooler hung on USB in the middle of frames sent as B packets. 0x0E SendJpeg shows one JPEG on
-/// the screen; its payload is the JPEG itself, with no header or flag of its own. The screen keeps
+/// 1024-byte output reports with report id 0x02: an 11-byte header, then up to 1013 bytes of payload each,
+/// a longer payload split across as many packets as it takes. Not as "C packets" (512 bytes, report id
+/// 0x03): 0x7395 with firmware 1.6 takes a JPEG in those without an error and never shows it (tried
+/// 2026-12-25). 0x0E SendJpeg shows one JPEG on the screen; its payload is the JPEG itself, with no header or flag of its own. The screen keeps
 /// the last frame it was sent (measured on 0x7395, firmware 1.6: five minutes and more); it does not go
 /// back to its own display by itself, and what a power cut leaves was not measured. No I/O and no state.
 /// </summary>
@@ -17,17 +16,11 @@ internal static class Galahad2ScreenEncoder {
     /// <summary>The length of every B packet: the Vision's whole output report.</summary>
     public const int PacketLength = 1024;
 
-    /// <summary>The length of a C packet, report 0x03 (the transport pads every write to the longest report).</summary>
-    public const int SmallPacketLength = 512;
-
     /// <summary>The header in front of each packet's payload.</summary>
     public const int HeaderLength = 11;
 
     /// <summary>The most payload one B packet carries.</summary>
     public const int MaximumChunkLength = PacketLength - HeaderLength;
-
-    /// <summary>The most payload one C packet carries.</summary>
-    public const int MaximumSmallChunkLength = SmallPacketLength - HeaderLength;
 
     /// <summary>
     /// The largest JPEG encoded, the screen pipe's own limit (256 KiB): a 480x480 frame is 20 to 60 KB,
@@ -38,13 +31,12 @@ internal static class Galahad2ScreenEncoder {
     // Report id of the B packets (L-Connect's BCommandPacket), and the only two B commands the plugin
     // sends: SendJpeg, and SetLedColors (the screen ring's direct look, from Galahad2RingEncoder).
     private const byte ReportId = 0x02;
-    private const byte SmallReportId = 0x03;
     private const byte SendJpegCommand = 0x0E;
     private const byte SetLedColorsCommand = 0x14;
 
     /// <summary>
-    /// The C packets of 0x0E SendJpeg for <paramref name="jpeg"/>, in the order they are written: one
-    /// per 501 bytes, the last one holding what is left.
+    /// The B packets of 0x0E SendJpeg for <paramref name="jpeg"/>, in the order they are written: one
+    /// per 1013 bytes, the last one holding what is left.
     /// </summary>
     public static IReadOnlyList<byte[]> EncodeJpeg(byte[] jpeg) {
         if (jpeg is null) {
@@ -59,7 +51,7 @@ internal static class Galahad2ScreenEncoder {
             throw new ArgumentException("A JPEG for the screen is at least one byte.", nameof(jpeg));
         }
 
-        return Split(SmallReportId, SmallPacketLength, SendJpegCommand, jpeg);
+        return Split(SendJpegCommand, jpeg);
     }
 
     /// <summary>
@@ -82,18 +74,18 @@ internal static class Galahad2ScreenEncoder {
             throw new ArgumentException("A B command carries at least one byte.", nameof(payload));
         }
 
-        return Split(ReportId, PacketLength, command, payload);
+        return Split(command, payload);
     }
 
-    private static List<byte[]> Split(byte reportId, int packetLength, byte command, byte[] payload) {
-        int chunk = packetLength - HeaderLength;
+    private static List<byte[]> Split(byte command, byte[] payload) {
+        const int chunk = MaximumChunkLength;
         int count = (payload.Length + chunk - 1) / chunk;
         var packets = new List<byte[]>(count);
         for (int number = 0; number < count; number++) {
             int offset = number * chunk;
             int length = Math.Min(chunk, payload.Length - offset);
-            var packet = new byte[packetLength];
-            packet[0] = reportId;
+            var packet = new byte[PacketLength];
+            packet[0] = ReportId;
             packet[1] = command;
             packet[2] = (byte)(payload.Length >> 24); // bytes 2-5: the whole payload's length, big-endian
             packet[3] = (byte)(payload.Length >> 16);

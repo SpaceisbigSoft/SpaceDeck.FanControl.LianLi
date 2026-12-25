@@ -702,24 +702,24 @@ public class Galahad2ControllerTests {
     private static string FramesSoFar(int framesSinceFailure, int packets, int framesSinceStart)
         => $"since the last failure: {framesSinceFailure} frames, {packets} packets; since the plugin started: {framesSinceStart} frames; plugin {PluginVersion.Of(typeof(Galahad2Controller).Assembly)}";
 
-    private static List<byte[]> FramePackets(FakeDeviceTransport transport) => transport.Writes.Where(w => w[0] == 0x03).ToList();
+    private static List<byte[]> FramePackets(FakeDeviceTransport transport) => transport.Writes.Where(w => w[1] == 0x0E).ToList();
 
     // The writes without the status request that goes out behind each frame: what is left of the status
     // requests are the poll's.
     private static List<byte[]> WithoutFrameRequests(FakeDeviceTransport transport)
-        => transport.Writes.Where((w, i) => i == 0 || w[1] != 0x81 || transport.Writes[i - 1][0] != 0x03).ToList();
+        => transport.Writes.Where((w, i) => i == 0 || w[1] != 0x81 || transport.Writes[i - 1][1] != 0x0E).ToList();
 
     [Fact]
     public void ApplyPending_SendsTheWaitingFrame_AfterTheDuties_AsSendJpegPackets_AndNeverAgain() {
         var (controller, transport, _, handoff, logger) = NewScreen();
-        byte[] jpeg = Jpeg(2100);
+        byte[] jpeg = Jpeg(4200);
         handoff.OfferFrame(jpeg);
 
         controller.ApplyPending();
 
         Assert.Equal(Galahad2Protocol.EncodeFollowMotherboardPump(), transport.Writes[0]);
         Assert.Equal(Galahad2ScreenEncoder.EncodeJpeg(jpeg).Append(Galahad2Protocol.EncodeHandshakeRequest()), transport.Writes.Skip(1));
-        Assert.Single(logger.Messages, m => m == "G0: showing SpaceDeck's screen frames (2100 bytes in 5 packets)");
+        Assert.Single(logger.Messages, m => m == "G0: showing SpaceDeck's screen frames (4200 bytes in 5 packets)");
 
         transport.Clear();
         controller.ApplyPending();
@@ -788,7 +788,7 @@ public class Galahad2ControllerTests {
     [Fact]
     public void AFrameThatCannotBeWritten_CostsOnlyThatFrame_AndIsLoggedOnceUntilOneIsSent() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
-        transport.FailWrite = report => report[0] == 0x03;
+        transport.FailWrite = report => report[1] == 0x0E;
         controller.SetTarget(FanChannel, 40);
 
         handoff.OfferFrame(Jpeg(10));
@@ -819,20 +819,20 @@ public class Galahad2ControllerTests {
     [Fact]
     public void AFrameThatBreaksOffHalfway_IsLoggedWithThePacketThatFailed() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
-        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x03 ? 1 : 0));
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[1] == 0x0E ? 1 : 0));
         transport.Answer = _ => FrameAnswer;
-        handoff.OfferFrame(Jpeg(1500)); // three packets
+        handoff.OfferFrame(Jpeg(3000)); // three packets
         controller.ApplyPending();
 
         clock.Advance(TimeSpan.FromMilliseconds(40));
-        transport.FailWrite = report => report[0] == 0x03 && report[8] == 2;
-        handoff.OfferFrame(Jpeg(2100)); // five packets, the third fails
+        transport.FailWrite = report => report[1] == 0x0E && report[8] == 2;
+        handoff.OfferFrame(Jpeg(4200)); // five packets, the third fails
         controller.ApplyPending();
 
-        Assert.Single(logger.Faults, m => m == "G0: packet 3 of 5 (a 512-byte report handed to Windows as 1024 bytes; frame of 2100 bytes) failed 2 ms into the frame: simulated device write failure; 40 ms after the frame before; last status answer 42 ms before; " + FramesSoFar(1, 5, 1));
+        Assert.Single(logger.Faults, m => m == "G0: packet 3 of 5 (a 1024-byte report handed to Windows as 1024 bytes; frame of 4200 bytes) failed 2 ms into the frame: simulated device write failure; 40 ms after the frame before; last status answer 42 ms before; " + FramesSoFar(1, 5, 1));
 
         AnswerStatus(controller, transport, clock);
-        handoff.OfferFrame(Jpeg(2100));
+        handoff.OfferFrame(Jpeg(4200));
         controller.ApplyPending();
         Assert.Single(logger.Messages, m => m.StartsWith("G0: packet", StringComparison.Ordinal));
     }
@@ -841,11 +841,11 @@ public class Galahad2ControllerTests {
     [Fact]
     public void AFrameThatFailsAfterASlowOne_IsStillLoggedWithItsPacket() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
-        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x03 ? 1200 : 0));
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[1] == 0x0E ? 1200 : 0));
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
         clock.Advance(Galahad2Controller.SlowFramePause);
-        transport.FailWrite = report => report[0] == 0x03;
+        transport.FailWrite = report => report[1] == 0x0E;
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
 
@@ -856,7 +856,7 @@ public class Galahad2ControllerTests {
 
     // Frames that fail, each followed by an answered status, until frames are stopped.
     private static void FailFramesUntilHeld(Galahad2Controller controller, FakeDeviceTransport transport, FakeClock clock, CoolerHandoff handoff) {
-        transport.FailWrite = report => report[0] == 0x03;
+        transport.FailWrite = report => report[1] == 0x0E;
         for (int i = 0; i < Galahad2Controller.FrameFaultLimit; i++) {
             Assert.True(TryFrame(controller, transport, clock, handoff));
         }
@@ -867,7 +867,7 @@ public class Galahad2ControllerTests {
         Func<byte[], bool>? fail = transport.FailWrite;
         bool tried = false;
         transport.FailWrite = report => {
-            tried |= report[0] == 0x03;
+            tried |= report[1] == 0x0E;
             return fail?.Invoke(report) ?? false;
         };
         handoff.OfferFrame(Jpeg(10));
@@ -912,12 +912,12 @@ public class Galahad2ControllerTests {
     [Fact]
     public void AFrameWhoseStatusRequestFails_IsNotSaidToBeSentAgain() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
-        transport.FailWrite = report => report[0] == 0x03;
+        transport.FailWrite = report => report[1] == 0x0E;
         Assert.True(TryFrame(controller, transport, clock, handoff));
 
         byte before = 0;
         transport.FailWrite = report => {
-            bool behindAFrame = before == 0x03 && report[1] == 0x81;
+            bool behindAFrame = before == 0x02 && report[1] == 0x81;
             before = report[0];
             return behindAFrame;
         };
@@ -978,7 +978,7 @@ public class Galahad2ControllerTests {
     public void AGoodFrameBetweenTwoThatFail_DoesNotStartTheCountAgain_ButTenGoodSecondsDo() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
         for (int i = 0; i < 5; i++) {
-            transport.FailWrite = i % 2 == 0 ? report => report[0] == 0x03 : null;
+            transport.FailWrite = i % 2 == 0 ? report => report[1] == 0x0E : null;
             Assert.True(TryFrame(controller, transport, clock, handoff));
         }
 
@@ -986,7 +986,7 @@ public class Galahad2ControllerTests {
 
         (controller, transport, clock, handoff, logger) = NewScreen();
         for (int i = 0; i < 6; i++) {
-            transport.FailWrite = report => report[0] == 0x03;
+            transport.FailWrite = report => report[1] == 0x0E;
             Assert.True(TryFrame(controller, transport, clock, handoff));
             transport.FailWrite = null;
             clock.Advance(Galahad2Controller.FramesHealthyAfter);
@@ -1005,7 +1005,7 @@ public class Galahad2ControllerTests {
         clock.Advance(Galahad2Controller.FirstFrameHold);
         AnswerStatus(controller, transport, clock);
 
-        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x03 ? 1200 : 0));
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[1] == 0x0E ? 1200 : 0));
         Assert.True(TryFrame(controller, transport, clock, handoff));
         transport.OnWrite = null;
         clock.Advance(Galahad2Controller.SlowFramePause);
@@ -1021,7 +1021,7 @@ public class Galahad2ControllerTests {
     [Fact]
     public void AfterAFrameThatFailed_NoneIsSentUntilTheStatusIsAnswered() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
-        transport.FailWrite = report => report[0] == 0x03;
+        transport.FailWrite = report => report[1] == 0x0E;
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
         transport.FailWrite = null;
@@ -1042,11 +1042,11 @@ public class Galahad2ControllerTests {
     [Fact]
     public void TheVeryFirstFrameThatFails_SaysThatNothingWentBefore() {
         var (controller, transport, _, handoff, logger) = NewScreen();
-        transport.FailWrite = report => report[0] == 0x03;
+        transport.FailWrite = report => report[1] == 0x0E;
         handoff.OfferFrame(Jpeg(10));
         controller.ApplyPending();
 
-        Assert.Single(logger.Faults, m => m == "G0: packet 1 of 1 (a 512-byte report handed to Windows as 1024 bytes; frame of 10 bytes) failed 0 ms into the frame: simulated device write failure; unknown after the frame before; last status answer unknown before; " + FramesSoFar(0, 0, 0));
+        Assert.Single(logger.Faults, m => m == "G0: packet 1 of 1 (a 1024-byte report handed to Windows as 1024 bytes; frame of 10 bytes) failed 0 ms into the frame: simulated device write failure; unknown after the frame before; last status answer unknown before; " + FramesSoFar(0, 0, 0));
     }
 
     // A frame whose packets are each slow but none fails would hold the duties and the status poll
@@ -1056,7 +1056,7 @@ public class Galahad2ControllerTests {
     public void AFrameThatRunsOverItsTimeLimit_IsCut_AndFramesPause() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
         transport.OnWrite = report => {
-            if (report[0] == 0x03) {
+            if (report[1] == 0x0E) {
                 clock.Advance(TimeSpan.FromMilliseconds(600));
             }
         };
@@ -1098,7 +1098,7 @@ public class Galahad2ControllerTests {
     public void AFrameThatRunsOverOnItsLastPacket_IsWhole_AndFramesPause() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
         transport.OnWrite = report => {
-            if (report[0] == 0x03) {
+            if (report[1] == 0x0E) {
                 clock.Advance(TimeSpan.FromMilliseconds(1200));
             }
         };
@@ -1117,12 +1117,12 @@ public class Galahad2ControllerTests {
 
         // Two packets whose second runs over: whole, paused again, not logged again.
         transport.OnWrite = report => {
-            if (report[0] == 0x03) {
+            if (report[1] == 0x0E) {
                 clock.Advance(TimeSpan.FromMilliseconds(600));
             }
         };
         clock.Advance(Galahad2Controller.SlowFramePause);
-        handoff.OfferFrame(Jpeg(1000)); // two packets
+        handoff.OfferFrame(Jpeg(2000)); // two packets
         controller.ApplyPending();
         Assert.Equal(2, FramePackets(transport).Count);
         Assert.Single(logger.Messages, m => m.StartsWith("G0: a screen frame took longer", StringComparison.Ordinal));
@@ -1148,7 +1148,7 @@ public class Galahad2ControllerTests {
     public void AFrameWriteThatFailsWithAnythingButAnIoFault_IsNotSwallowed() {
         var (controller, transport, _, handoff, logger) = NewScreen();
         transport.OnWrite = report => {
-            if (report[0] == 0x03) {
+            if (report[1] == 0x0E) {
                 throw new InvalidOperationException("simulated bug");
             }
         };
@@ -1244,7 +1244,7 @@ public class Galahad2ControllerTests {
             clock.Advance(TimeSpan.FromMilliseconds(12));
             return FrameAnswer;
         };
-        handoff.OfferFrame(Jpeg(2100));
+        handoff.OfferFrame(Jpeg(4200));
 
         controller.ApplyPending();
 
@@ -1600,16 +1600,16 @@ public class Galahad2ControllerTests {
     public void OnceAMinuteWhileFramesAreSent_OneLineSaysWhatTheyCost() {
         var (controller, transport, clock, handoff, logger) = NewScreen();
         transport.OnWrite = report => {
-            if (report[0] == 0x03) {
+            if (report[1] == 0x0E) {
                 clock.Advance(TimeSpan.FromMilliseconds(5));
             }
         };
 
         // A frame of two packets each second, and one replaced before it could be sent.
         for (int second = 0; second < 60; second++) {
-            handoff.OfferFrame(Jpeg(1000));
+            handoff.OfferFrame(Jpeg(2000));
             if (second == 10) {
-                handoff.OfferFrame(Jpeg(1000));
+                handoff.OfferFrame(Jpeg(2000));
             }
 
             controller.ApplyPending();
@@ -1621,7 +1621,7 @@ public class Galahad2ControllerTests {
 
         Assert.Single(
             logger.Messages,
-            m => m == "G0: screen frames in the last minute: 60 sent, 1 dropped before sending (replaced by a newer one or expired), 10.0 ms average and 10.0 ms longest to write one, 1000 bytes average, 60 answered after 0.0 ms on average and 0.0 ms at most");
+            m => m == "G0: screen frames in the last minute: 60 sent, 1 dropped before sending (replaced by a newer one or expired), 10.0 ms average and 10.0 ms longest to write one, 2000 bytes average, 60 answered after 0.0 ms on average and 0.0 ms at most");
 
         // Nothing more is sent, so nothing more is logged.
         clock.Advance(TimeSpan.FromMinutes(5));
@@ -1986,8 +1986,8 @@ public class Galahad2ControllerTests {
         transport.ReplyFor = _ => CoolerHandshakeReply(1200, 2800, 1, 30, 5);
         int wakes = 0;
         handoff.WakeWith(() => wakes++);
-        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[0] == 0x03 ? 4 : 0));
-        handoff.OfferFrame(Jpeg(1000));
+        transport.OnWrite = report => clock.Advance(TimeSpan.FromMilliseconds(report[1] == 0x0E ? 4 : 0));
+        handoff.OfferFrame(Jpeg(2000));
         controller.ApplyPending();
         controller.PollRpm();
         transport.Clear();
@@ -2006,7 +2006,7 @@ public class Galahad2ControllerTests {
         Assert.Equal(1, wakes);
         Assert.Equal(24, handoff.TakeDroppedFrames());
         Assert.Equal(
-            "G0: the cooler is not connected (NotFound), for 20 s now, so its readings are cleared and no screen frames are sent until it answers; last frame: 1000 bytes, 8 ms to write, 3 s ago",
+            "G0: the cooler is not connected (NotFound), for 20 s now, so its readings are cleared and no screen frames are sent until it answers; last frame: 2000 bytes, 8 ms to write, 3 s ago",
             Assert.Single(logger.Faults));
 
         transport.Condition = DeviceCondition.Ok;

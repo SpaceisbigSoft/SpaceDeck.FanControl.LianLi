@@ -630,7 +630,7 @@ internal sealed class Galahad2Controller : IFanDevice, ITemperatureSource, IFanS
             && ClockSpan.Since(_clock.UtcNow, last) < MinimumHandshakeGap;
 
     // Send the newest frame waiting for the screen, between two status polls, as 0x0E SendJpeg in
-    // C packets, and never again: the handoff gives a frame out once, and a tick sends at most one. A
+    // B packets, and never again: the handoff gives a frame out once, and a tick sends at most one. A
     // frame that arrives while the screen's token bucket is empty stays waiting for a later tick - the
     // next frame's wake, or the one-second tick - replaced by any newer one (and is dropped if it waits
     // five seconds); one that arrives while the cooler is off the bus waits the same way, so a frame is

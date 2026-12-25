@@ -44,7 +44,7 @@ public sealed class Galahad2HangTests : IDisposable {
         _hid.OnCall = call => {
             if (call.StartsWith("WriteFile", StringComparison.Ordinal)) {
                 _hid.Transfers.Clear();
-                bool picture = _hid.Written[^1][0] == 0x03;
+                bool picture = _hid.Written[^1][1] == 0x0E;
                 bool fails = _failsAtPacket > 0 && picture && --_failsAtPacket == 0;
                 _hid.Transfers.Enqueue(_hung || fails || _answerWrite is null
                     ? new FakeHidTransfer { Pending = _hung, Error = fails ? 31 : 0 }
@@ -85,7 +85,7 @@ public sealed class Galahad2HangTests : IDisposable {
         _controller.SetTarget(0, 40);
         Run(60);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
-        Assert.Contains(_hid.Written, packet => packet[0] == 0x03);
+        Assert.Contains(_hid.Written, packet => packet[1] == 0x0E);
         Assert.DoesNotContain(_log.Messages, line => line.Contains("did not answer", StringComparison.Ordinal));
         int linesBefore = _log.Messages.Count;
 
@@ -100,7 +100,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Run(3580);
 
         Assert.InRange(_hid.Written.Count - writtenWhenSilent, 1, 125); // a try every thirty seconds
-        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x03);
+        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[1] == 0x0E);
         string[] lines = _log.Messages.Skip(linesBefore).ToArray();
         Assert.DoesNotContain(lines, line => line.Contains("recovered", StringComparison.Ordinal) || line.Contains("again after", StringComparison.Ordinal));
         Assert.InRange(lines.Length, 3, 15);
@@ -112,7 +112,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
         Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet[1] == 0x8B);
         Assert.Contains(_hid.Written.Skip(writtenBefore).Take(5), packet => packet.Take(64).SequenceEqual(Galahad2Protocol.EncodeFollowMotherboardPump()));
-        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x03);
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[1] == 0x0E);
         Assert.Equal("G0: the cooler answers again", _log.Faults.First(line => line.Contains("answers again", StringComparison.Ordinal)));
     }
 
@@ -129,7 +129,7 @@ public sealed class Galahad2HangTests : IDisposable {
         int writtenWhenSilent = _hid.Written.Count;
         int linesWhenSilent = _log.Messages.Count;
         Run(600);
-        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x03);
+        Assert.DoesNotContain(_hid.Written.Skip(writtenWhenSilent), packet => packet[1] == 0x0E);
         Assert.InRange(_log.Messages.Count - linesWhenSilent, 0, 15);
 
         _readsHung = false;
@@ -137,7 +137,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Run(45);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
         Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
-        Assert.Contains(_hid.Written.Skip(writtenWhenSilent), packet => packet[0] == 0x03);
+        Assert.Contains(_hid.Written.Skip(writtenWhenSilent), packet => packet[1] == 0x0E);
     }
 
     // The frame went out whole, so it is the status request behind it that finds the hang.
@@ -149,8 +149,8 @@ public sealed class Galahad2HangTests : IDisposable {
         _hangsAfterFrame = true;
         Run(20);
 
-        Assert.Single(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x03);
-        byte[] next = _hid.Written.Skip(writtenBefore).SkipWhile(packet => packet[0] != 0x03).ElementAt(1);
+        Assert.Single(_hid.Written.Skip(writtenBefore), packet => packet[1] == 0x0E);
+        byte[] next = _hid.Written.Skip(writtenBefore).SkipWhile(packet => packet[1] != 0x0E).ElementAt(1);
         Assert.Equal(Galahad2Protocol.EncodeHandshakeRequest(), next.Take(64));
         Assert.Single(_log.Messages, line => line.StartsWith("G0: the status after a screen frame could not be asked for or read", StringComparison.Ordinal));
         Assert.DoesNotContain(_log.Messages, line => line.Contains("a screen frame could not be sent", StringComparison.Ordinal));
@@ -162,7 +162,7 @@ public sealed class Galahad2HangTests : IDisposable {
         writtenBefore = _hid.Written.Count;
         Run(45);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
-        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x03);
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[1] == 0x0E);
     }
 
     // The order the log showed on 2026-12-24: a packet in the middle of a picture fails with error 31
@@ -171,7 +171,7 @@ public sealed class Galahad2HangTests : IDisposable {
     [Fact]
     public void AHangInMidFrame_WithError31ThenTimeouts_StopsTheFrame_ClearsTheReadings_AndEndsWhenTheDeviceIsRestarted() {
         _controller.SetTarget(0, 40);
-        _frame = new byte[(Galahad2ScreenEncoder.MaximumSmallChunkLength * 4) + 10]; // five packets
+        _frame = new byte[(Galahad2ScreenEncoder.MaximumChunkLength * 4) + 10]; // five packets
         _frame[0] = 0xFF;
         _frame[1] = 0xD8;
         _frame[^2] = 0xFF;
@@ -181,7 +181,7 @@ public sealed class Galahad2HangTests : IDisposable {
         int writtenBefore = _hid.Written.Count;
         _failsAtPacket = 3;
         Run(20);
-        Assert.Equal(3, _hid.Written.Skip(writtenBefore).Count(packet => packet[0] == 0x03));
+        Assert.Equal(3, _hid.Written.Skip(writtenBefore).Count(packet => packet[1] == 0x0E));
         Assert.Single(_log.Messages, line => line.Contains("a screen frame could not be sent", StringComparison.Ordinal) && line.Contains("error 31", StringComparison.Ordinal));
         Assert.Null(_controller.GetTemperature(0));
         Assert.Equal(DeviceHealth.NotAnswering, _controller.Condition.Health);
@@ -193,7 +193,7 @@ public sealed class Galahad2HangTests : IDisposable {
         Run(45);
         Assert.Equal(30.5f, _controller.GetTemperature(0));
         Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet.Take(64).SequenceEqual(Galahad2Protocol.EncodeFollowMotherboardPump()));
-        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[0] == 0x03);
+        Assert.Contains(_hid.Written.Skip(writtenBefore), packet => packet[1] == 0x0E);
     }
 
     // The commands that could change the cooler for good, or reset it and stop its pump for a moment:
@@ -209,7 +209,7 @@ public sealed class Galahad2HangTests : IDisposable {
 
         var commands = new HashSet<(byte Report, byte Command)>(_hid.Written.Select(packet => (packet[0], packet[1])));
         Assert.Equal(
-            new[] { ((byte)0x01, (byte)0x81), ((byte)0x01, (byte)0x8A), ((byte)0x01, (byte)0x8B), ((byte)0x03, (byte)0x0E) },
+            new[] { ((byte)0x01, (byte)0x81), ((byte)0x01, (byte)0x8A), ((byte)0x01, (byte)0x8B), ((byte)0x02, (byte)0x0E) },
             commands.OrderBy(sent => sent.Report).ThenBy(sent => sent.Command));
     }
 
@@ -272,7 +272,7 @@ public sealed class Galahad2HangTests : IDisposable {
     public void WithEveryFrameRefused_TheCoolantStaysReadable_AndFramesStop(int error, int frameGapMilliseconds, bool curveMoves) {
         _controller.SetTarget(0, 40);
         _answerWrite = written => {
-            if (written[0] != 0x03) {
+            if (written[1] != 0x0E) {
                 return new FakeHidTransfer();
             }
 
@@ -288,10 +288,10 @@ public sealed class Galahad2HangTests : IDisposable {
         double share = ShareOfTimeTheCoolantIsReadable(frameGapMilliseconds, curveMoves);
 
         Assert.True(share > 0.99, $"the coolant was readable {share:P1} of the time");
-        Assert.InRange(_hid.Written.Count(packet => packet[0] == 0x03), 3, 4);
+        Assert.InRange(_hid.Written.Count(packet => packet[1] == 0x0E), 3, 4);
         Assert.Equal(DeviceHealth.Ok, _controller.Condition.Health);
         Assert.Single(_log.Faults, line => line.Contains("3 screen frames failed without 10 s of working frames in between", StringComparison.Ordinal));
-        string packetLine = Assert.Single(_log.Faults, line => line.StartsWith("G0: packet 1 of 1 (a 512-byte report handed to Windows as 1024 bytes", StringComparison.Ordinal));
+        string packetLine = Assert.Single(_log.Faults, line => line.StartsWith("G0: packet 1 of 1 (a 1024-byte report handed to Windows as 1024 bytes", StringComparison.Ordinal));
         Assert.Contains(error == 0 ? "timed out after 500 ms" : $"(error {error})", packetLine);
         Assert.Equal(2, _log.Faults.Count);
 
@@ -305,7 +305,7 @@ public sealed class Galahad2HangTests : IDisposable {
     public void WithEveryStatusBehindAFrameRefused_TheCoolantStaysReadable() {
         byte before = 0;
         _answerWrite = written => {
-            bool refused = before == 0x03 && written[1] == 0x81;
+            bool refused = before == 0x02 && written[1] == 0x81;
             before = written[0];
             return new FakeHidTransfer { Error = refused ? 31 : 0 };
         };

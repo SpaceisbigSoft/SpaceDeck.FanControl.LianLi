@@ -172,7 +172,7 @@ are a JPEG's.
 - **How a frame reaches the screen.** The client puts the frame in the cooler's slot (`CoolerHandoff`, one per cooler
   for the life of the process): a newer frame replaces the one waiting, nothing queues, and one that has waited five
   seconds is dropped. Handing it over wakes that cooler's loop alone, which sends it after the duties and before the
-  status poll, as 0x0E SendJpeg in 512-byte C packets (report 0x03) of 501 payload bytes each (`Galahad2ScreenEncoder`), at most
+  status poll, as 0x0E SendJpeg in 1024-byte B packets (report 0x02) of 1013 payload bytes each (`Galahad2ScreenEncoder`), at most
   one a tick and never twice. The frames a cooler is sent are rationed by a token bucket of 3, refilled at thirty a
   second (on the injected clock; a clock that steps back fills it): a frame with a token goes out at once, so frames
   at up to thirty a second that come a timer tick early or late are all sent, and one without a token waits for a
@@ -185,16 +185,15 @@ are a JPEG's.
   woken; that holds for the poll only, since the cooler gets a status request behind every frame as well. A frame is
   never the write that reopens a cooler that is off the bus: it waits (and expires) instead. While the cooler
   does not answer, frames are dropped as they come.
-- **Small packets, on trial (2.0.184).** Up to 2.0.183 frames went out as 1024-byte B packets (report 0x02). The dev PC's
-  cooler hung on USB five times on 2026-12-24, the fifth time with the wait below in place, and the times in the log
-  suggest that a packet in the middle of a frame fails. C packets have the same header; other programs use them on
-  firmware 1.5 and up (lian-li-linux for H.264, CaseHUD for JPEGs, untested there). The plugin builds 512-byte reports,
-  but hands Windows 1024 bytes for each, padded with zeros, because a HID write is always as long as the interface's
-  longest output report; how many bytes then go over the wire has not been measured. When a frame breaks off,
-  `plugin.log` and `plugin-faults.log` say at which packet, after how many ms and with which Windows error, how long
-  after the frame before and the last status answer, how much went out since the last failure, how many frames since
-  the plugin started, and the plugin's version. When it is the status request right behind a frame that fails, they say
-  that instead. The ring's direct look (0x14) stays in B packets.
+- **1024-byte packets only.** The dev PC's cooler (0x7395, firmware 1.6) hung on USB five times on 2026-12-24 with
+  moving pictures in 1024-byte B packets (report 0x02), the fifth time with the wait below in place, and the times in
+  the log suggest that a packet in the middle of a frame fails. 512-byte C packets (report 0x03) are no way out: on
+  2026-12-25 the same cooler took about 1,500 frames in them, at one and at 23 a second, with every status request
+  answered, and showed its own logo throughout. The hang has no known cure. When a frame breaks off, `plugin.log` and
+  `plugin-faults.log` say at which packet, after how many ms and with which Windows error, how long after the frame
+  before and the last status answer, how much went out since the last failure, how many frames since the plugin
+  started, and the plugin's version. When it is the status request right behind a frame that fails, they say that
+  instead.
 - **A cooler that refuses frames.** A frame that fails costs the handle the readings come through. So the next frame
   waits until the cooler has answered its status, and after three failed frames in a row (with no ten good seconds in
   between), each with the status answered after it, no more are sent: the coolant, pump and fan readings and the duties go
